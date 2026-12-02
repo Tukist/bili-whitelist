@@ -9,12 +9,14 @@
 //
 // 不触网：合集页不发网络请求（登录门禁用注入的 openLogin 替身，导航用
 // openWatchLater 替身）；条数用 `cacheToViewCount` 直接种进会话缓存。
+import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:bili_whitelist_app/models/whitelist_video.dart';
+import 'package:bili_whitelist_app/pages/bili_cache_page.dart';
 import 'package:bili_whitelist_app/pages/playlist_page.dart';
 import 'package:bili_whitelist_app/pages/watch_later_page.dart';
 import 'package:bili_whitelist_app/pages/watch_stats_page.dart';
@@ -50,7 +52,27 @@ void _mockSecureStorage() {
 }
 
 /// 白名单同步不落真盘（主页 initState 会拉一次缓存）。
+///
+/// v2.80.0：可选 [data] —— 传了就返回一份**有内容**的白名单（合集页的
+/// 「本地缓存」卡在「有数据」时是列表头部，要测它的位置就得有数据）。
+/// 不传时行为与改动前逐字一致（走真实回退链，离线 → 空）。
 class _FakeSyncService extends WhitelistSyncService {
+  _FakeSyncService([this.data]) : super(dio: Dio());
+
+  final WhitelistData? data;
+
+  @override
+  Future<SyncResult> sync() async {
+    final d = data;
+    if (d == null) return super.sync();
+    return SyncResult(
+      data: d,
+      sourceName: 'fake',
+      fetchedAt: DateTime(2026, 1, 1),
+      fromNetwork: false,
+    );
+  }
+
   @override
   Future<void> saveToCache(WhitelistData data) async {}
 }
@@ -83,6 +105,34 @@ Future<void> _pumpHome(
     ),
   ));
   await tester.pump(); // 启动自动登录 / 数据加载
+  await tester.pump();
+}
+
+/// 带一份「有内容」的白名单打开合集页（本地缓存卡在列表头部的那条布局）。
+Future<void> _pumpHomeWithData(WidgetTester tester) async {
+  ServiceLocator.overrideSyncService(_FakeSyncService(WhitelistData(
+    version: 4,
+    updatedAt: '2026-08-20T00:00:00Z',
+    videos: [
+      WhitelistVideo(
+        bvid: 'BV1data00001',
+        cid: 1,
+        title: '数据测试视频',
+        cover: '',
+        duration: 60,
+        upName: 'UP',
+        addedAt: '2026-08-01',
+        collection: '测试合集',
+      ),
+    ],
+    collections: [
+      CollectionInfo(name: '测试合集', createdAt: '2026-08-01T00:00:00Z'),
+    ],
+  )));
+  await tester.pumpWidget(MaterialApp(
+    home: PlaylistPage(openLogin: (context, {banner}) async {}),
+  ));
+  await tester.pump();
   await tester.pump();
 }
 
@@ -236,6 +286,74 @@ void main() {
         find.text('稍后再看需要登录 B 站账号（稍后再看属于个人账号数据）'),
         findsNothing,
       );
+    });
+  });
+
+  // v2.80.0：「本地缓存」通栏卡（收藏夹 / 稍后再看两张卡**下面**单独一行）。
+  //
+  // 为什么不能塞进同一个 Row 变三列：360dp 屏每张只剩约 107dp，40dp 视觉 +
+  // 8 间隙一扣，标题只剩 ~20dp，「本地缓存」必然被省略号截断。所以这里断言
+  // 的是「在两张卡下面、而且比它们宽（通栏）」——同时也就证明了它不是同一个 Row
+  // 里的第三个孩子。
+  group('合集页：「本地缓存」通栏卡（v2.80.0）', () {
+    testWidgets('卡在两张账号卡下面、比它们宽（通栏，不同 Row）', (tester) async {
+      await _pumpHomeWithData(tester);
+
+      expect(find.byKey(kBiliCacheEntryKey), findsOneWidget);
+      expect(find.text('本地缓存'), findsOneWidget);
+      expect(find.text('B 站下载的视频'), findsOneWidget);
+
+      final favRect = tester.getRect(find
+          .ancestor(of: find.text('收藏夹'), matching: find.byType(AppBlock))
+          .first);
+      final cacheRect = tester
+          .getRect(find.descendant(
+            of: find.byKey(kBiliCacheEntryKey),
+            matching: find.byType(AppBlock),
+          )
+              .first);
+
+      expect(cacheRect.top, greaterThan(favRect.bottom),
+          reason: '在两张账号卡的下面（不是同一行）');
+      expect(cacheRect.width, greaterThan(favRect.width),
+          reason: '通栏：比半宽卡宽（同一 Row 的兄弟必然等宽）');
+      expect(cacheRect.left, moreOrLessEquals(favRect.left),
+          reason: '左右边距与上面两张卡对齐');
+    });
+
+    testWidgets('空名单也有入口（历史为空恰恰最想看本地缓存）', (tester) async {
+      // 同步**成功但白名单为空**（不是同步失败那两态：那两种画面语言不同，
+      // 也不给这个入口）
+      ServiceLocator.overrideSyncService(
+        _FakeSyncService(WhitelistData.empty()),
+      );
+      await tester.pumpWidget(MaterialApp(
+        home: PlaylistPage(openLogin: (context, {banner}) async {}),
+      ));
+      await tester.pump();
+      await tester.pump();
+      expect(find.text('白名单为空\n下拉刷新重新同步'), findsOneWidget);
+
+      // 空态内容比视口高，卡挂在末尾 → 往上拖一段才看到（真机 360×800 上
+      // 它本来就接近首屏底边）
+      await tester.drag(
+        find.text('白名单为空\n下拉刷新重新同步'),
+        const Offset(0, -300),
+      );
+      await tester.pump();
+      expect(find.byKey(kBiliCacheEntryKey), findsOneWidget);
+      expect(find.text('B 站下载的视频'), findsOneWidget);
+    });
+
+    testWidgets('点击进入「本地缓存视频」页（无登录门禁）', (tester) async {
+      await _pumpHomeWithData(tester);
+
+      await tester.tap(find.byKey(kBiliCacheEntryKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      expect(find.byType(BiliCachePage), findsOneWidget);
+      expect(find.text(kBiliCachePageTitle), findsOneWidget);
     });
   });
 }

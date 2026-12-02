@@ -189,7 +189,11 @@ class DashExoPlayer(
         if (url.contains("platform=android")) appStreamDataSourceFactory
         else dataSourceFactory
 
-    /** 本地文件数据源：`file://` / 本地绝对路径走本地读取，不设置防盗链头。 */
+    /**
+     * 本地数据源：[DefaultDataSource] 自己按 scheme 分派 —— `file:` 走
+     * FileDataSource、**`content:` 走 ContentDataSource**（media3 aar 自带，
+     * SAF 授权后的 URI 由它读），都不设置防盗链头。
+     */
     private val localDataSourceFactory = DefaultDataSource.Factory(appContext)
 
     /** 当前倍速（Dart 侧每次 setPlaybackSpeed 更新；prepare 兜底用，防止换源后被重置）。 */
@@ -370,10 +374,25 @@ class DashExoPlayer(
         return MediaItem.Builder().setUri(url).setMediaMetadata(metadata).build()
     }
 
-    /** 是否为本地文件地址：`file:` scheme，或不存在 scheme 的绝对路径。 */
+    /**
+     * 是否为**本地**地址（走 [localDataSourceFactory]，不带防盗链头）。
+     *
+     * 认三种（v2.80.0 加 `content:`）：
+     * - `file:` scheme（App 自己下载的离线缓存）；
+     * - 不带 scheme 的绝对路径（`/data/user/0/…/x.m4s`）；
+     * - **`content:` scheme**（SAF 给的 `content://com.android.externalstorage…`
+     *   —— B 站客户端缓存视频那条路，URI 由 `BiliCachePlugin` 扫描得到）。
+     *
+     * 为什么 `content:` 必须显式认：不认就会落到 [networkFactoryFor] 的
+     * `DefaultHttpDataSource`，它对 `content://` 会直接报
+     * `Unsupported uri scheme`。而 [DefaultDataSource] 内部本来就能把
+     * `content:` 分派给 media3 自带的 `ContentDataSource`，所以这里只要让它
+     * 走本地工厂，播放链路不用动一行。
+     */
     private fun isLocalUri(url: String?): Boolean {
         if (url.isNullOrEmpty()) return false
         if (url.startsWith("file:")) return true
+        if (url.startsWith("content:")) return true
         return !url.contains("://") && url.startsWith("/")
     }
 

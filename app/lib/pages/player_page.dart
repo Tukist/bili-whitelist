@@ -1454,6 +1454,34 @@ enum _MoreAction {
   pip,
 }
 
+/// 外部本地媒体（v2.80.0）：本地缓存视频（B 站客户端下载的 `video.m4s` /
+/// `audio.m4s`）直接播放。
+///
+/// 与「App 内离线缓存」（[PlaySource.local] + `DownloadManager`）是两条独立的
+/// 路：那条的数据在 App 私有目录、按 `(bvid, pageIndex)` 索引；这条的数据在
+/// 用户选的 SAF 目录里、只认 URI。所以它不走下载索引，而是把 URI 直接交给
+/// 播放器（原生 `DefaultDataSource` 认 `content:`，见 `DashExoPlayer.isLocalUri`）。
+///
+/// [danmaku] 是**已经解析好**的弹幕（来自缓存目录里的 `danmaku.xml`）。播放页
+/// 进页时把它预塞进 `_danmakuCache[cid]`，`_loadDanmaku()` 就自然命中，
+/// 取弹幕那段逻辑一行都不用改。
+class LocalMedia {
+  /// 视频轨 URI（`content://…/video.m4s` 或 `file://…`）。
+  final String videoUri;
+
+  /// 音频轨 URI（`content://…/audio.m4s`）；null = 单流播放。
+  final String? audioUri;
+
+  /// 本地弹幕；null / 空列表 = 走原来的在线拉取（有网时照旧能看在线弹幕）。
+  final List<Danmaku>? danmaku;
+
+  const LocalMedia({
+    required this.videoUri,
+    this.audioUri,
+    this.danmaku,
+  });
+}
+
 class PlayerPage extends StatefulWidget {
   final WhitelistVideo video;
 
@@ -1522,6 +1550,13 @@ class PlayerPage extends StatefulWidget {
   @visibleForTesting
   final Future<PlayUrlResult> Function(String bvid, int cid)? playViewFetcher;
 
+  /// 外部本地媒体（v2.80.0，本地缓存视频页用）。
+  ///
+  /// 非空时播放页**完全不取网络流**：直接把这组 URI 交给播放器（音视频双轨 +
+  /// 本地弹幕）。网络播放 / App 内离线缓存两条既有路径一个字节都不变——它们
+  /// 传的都是 null。
+  final LocalMedia? localMedia;
+
   const PlayerPage({
     super.key,
     required this.video,
@@ -1532,6 +1567,7 @@ class PlayerPage extends StatefulWidget {
     this.playlistIndex = 0,
     this.api,
     this.playViewFetcher,
+    this.localMedia,
   });
 
   @override
@@ -2814,6 +2850,21 @@ class _PlayerPageState extends State<PlayerPage>
     _realtime.stage.addListener(_onRealtimeStageChanged);
     _realtime.sentences.addListener(_onRealtimeSentencesChanged);
     _realtimeModelDirHint();
+    // 本地缓存视频（v2.80.0）：把 `danmaku.xml` 里解析好的弹幕**预塞进缓存**。
+    // _loadDanmaku() 第一步就是查 `_danmakuCache[cid]`，塞进去即"命中"——
+    // 取弹幕那条链路（含在途去重 / 热度曲线）一行都不用改，也不用为本地文件
+    // 单独造一条"从 XML 读弹幕"的分支。
+    //
+    // 只塞非空列表：本地没有弹幕（`danmaku.xml` 缺失 / 解析出 0 条）时**不塞**，
+    // 这样有网时仍会走原来的在线拉取（离线时静默空，与既有行为一致）。
+    // cid 用 [_currentCid]（= 单元素 pages[0].cid，见 BiliCachePage 构造的
+    // WhitelistVideo），保证与后续 _loadDanmaku 读的是同一个 key。
+    final localDanmaku = widget.localMedia?.danmaku;
+    if (localDanmaku != null && localDanmaku.isNotEmpty) {
+      _danmakuCache[_currentCid] = List<Danmaku>.unmodifiable(localDanmaku);
+      debugPrint('[player_page] 本地弹幕已预置 cid=$_currentCid '
+          '${localDanmaku.length} 条');
+    }
     _loadDanmakuSettings();
     // 应用内小窗（v2.65.0）：读一次上次的窗口大小/位置/锁定。读失败/坏值 →
     // store 内部回退默认（异步，进页面第一帧用的是默认窗口，读回来才校正）。
@@ -3544,8 +3595,11 @@ class _PlayerPageState extends State<PlayerPage>
       // 本地缓存命中这一集时跳过：缓存按 (bvid, pageIndex) 命中，cid 不参与
       // 取源（离线播放不必为一次网络请求白等一轮超时），分 P 列表交给顺路的
       // [_refreshUpownerMeta] 异步补。
-      final localFileHit = _playSource == PlaySource.local &&
-          _downloads.getCached(_video.bvid, _currentPageIndex) != null;
+      // 外部本地媒体（v2.80.0）同理跳过：它的 cid 由调用方在单元素 pages 里
+      // 钉死，既不需要、也不该让 view 请求去改它。
+      final localFileHit = widget.localMedia != null ||
+          (_playSource == PlaySource.local &&
+              _downloads.getCached(_video.bvid, _currentPageIndex) != null);
       if (!localFileHit) await _ensurePagesForInitialPage();
       // 跨端进度补查（v2.59.0）：本机没有这一集的进度记录时，问一次 B 站
       // 「上次播放到哪」。在这里发起纯粹是**提前量**——取流本身也要等网络，
@@ -3574,9 +3628,37 @@ class _PlayerPageState extends State<PlayerPage>
   /// v2.39.0+ 缓存命中多了一个前提 [PlaySource.local]：源为 [PlaySource.network]
   /// 时**跳过缓存、强制走取流**（这是「缓存了音频之后还能切回网络看画面」的
   /// 实现点——仅音频缓存本地源没有视频轨，只有网络流能出画面）。
+  ///
+  /// v2.80.0：构造时带了 [PlayerPage.localMedia] → **整段跳过取流**，直接把这组
+  /// 本地 URI 交给播放器（音视频双轨由原生 `MergingMediaSource` 合并）。
   Future<void> _loadStreamAndPlay({required int positionMs}) async {
     final player = _player;
     if (player == null) return;
+    // 外部本地媒体（v2.80.0，本地缓存视频页）：优先级最高——它既不是网络流也
+    // 不是 App 内离线缓存，两条既有分支都不该碰它（碰了就变成"明明有本地文件
+    // 还去取流"，离线时直接播不出来）。URI 原样交给原生：`content:` 由
+    // `DefaultDataSource` 分派到 `ContentDataSource`，`file:` 走 FileDataSource。
+    final local = widget.localMedia;
+    if (local != null) {
+      debugPrint('[player_page] 本地媒体播放 video=${local.videoUri} '
+          'audio=${local.audioUri}');
+      _setAudioOnlyPlayback(false);
+      await player.setDataSource(
+        local.videoUri,
+        audioUrl: local.audioUri,
+        positionMs: positionMs,
+        title: _video.title,
+        artist: _video.upName,
+        coverUrl: _video.cover,
+      );
+      // 与下面离线缓存分支同款：本地文件没有「换 CDN / 等 URL 过期」这回事，
+      // 候选线路与预取 deadline 全部清掉，防止上一次网络流的残留误触发换源。
+      _netStreamDeadlineMs = null;
+      _videoLines = const [];
+      _audioLines = const [];
+      _lineCursor = -1;
+      return;
+    }
     // 本地缓存优先：命中则不请求网络流（源为网络流时不查缓存，见上方注释）
     final cached = _playSource == PlaySource.local
         ? _downloads.getCached(_video.bvid, _currentPageIndex)

@@ -46,6 +46,11 @@ class MainActivity : FlutterActivity() {
     // 结果在这里转发给 FilePickerPlugin（requestCode 9050，与上面两条错开）。
     private lateinit var filePicker: FilePickerPlugin
 
+    // 选「B 站客户端缓存视频」的目录（v2.80.0）：走 SAF 的目录树
+    // （ACTION_OPEN_DOCUMENT_TREE），结果在这里转发给 BiliCachePlugin
+    // （requestCode 9052，与上面三条错开）。
+    private lateinit var biliCache: BiliCachePlugin
+
     // 画中画（小窗播放，v2.63.0）：通道 + 事件由 PipPlugin 负责，
     // 生命周期回调（onPictureInPictureModeChanged / onStop）只能在这里接。
     private lateinit var pip: PipPlugin
@@ -80,6 +85,11 @@ class MainActivity : FlutterActivity() {
         // 读成 UTF-8 字符串回传。不需要任何权限（SAF 就是为这个设计的）。
         filePicker = FilePickerPlugin(this)
         filePicker.register(flutterEngine)
+        // 选「B 站客户端缓存视频」的目录（v2.80.0）：ACTION_OPEN_DOCUMENT_TREE +
+        // 持久化读权限 → 扫描 entry.json / video.m4s / audio.m4s / danmaku.xml，
+        // 只回 content:// URI（大文件一个字节都不搬）。同样不需要任何权限。
+        biliCache = BiliCachePlugin(this)
+        biliCache.register(flutterEngine)
         // PDF 页渲染（v2.74.0，本地书 PDF）：系统 PdfRenderer 把一页画成 PNG 落盘，
         // 只回路径（位图走通道会超限 / OOM）。不持 Activity，也没有 onActivityResult，
         // 注册即走；渲染队列是插件自己的单线程（PdfRenderer 不能并发）。
@@ -173,6 +183,9 @@ class MainActivity : FlutterActivity() {
         if (::filePicker.isInitialized) {
             filePicker.onActivityResult(requestCode, resultCode, data)
         }
+        if (::biliCache.isInitialized) {
+            biliCache.onActivityResult(requestCode, resultCode, data)
+        }
     }
 
     // 选文件期间 Activity 被销毁 → 收尾挂起的 Dart 调用（否则那条 await 永远不返回）
@@ -185,6 +198,9 @@ class MainActivity : FlutterActivity() {
         }
         if (::filePicker.isInitialized) {
             filePicker.onActivityDestroyed()
+        }
+        if (::biliCache.isInitialized) {
+            biliCache.onActivityDestroyed()
         }
         super.onDestroy()
     }

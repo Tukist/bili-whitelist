@@ -41,6 +41,7 @@ import '../widgets/pgc_import_dialog.dart';
 import '../widgets/stale_sync_banner.dart';
 import '../widgets/swipe_action_box.dart';
 import 'collection_page.dart';
+import 'bili_cache_page.dart';
 import 'favorites_page.dart';
 import 'followings_import_page.dart';
 import 'history_page.dart';
@@ -1102,6 +1103,17 @@ class _PlaylistPageState extends State<PlaylistPage> {
     setState(() {});
   }
 
+  /// 打开「本地缓存」页（v2.80.0）：播放 B 站安卓客户端下载的缓存视频。
+  ///
+  /// **没有登录门禁**：这批文件全在本机，播放不依赖账号（与收藏夹 / 稍后再看
+  /// 那两张卡的区别就在这里——它们的数据在 B 站账号里）。
+  Future<void> _openBiliCache() async {
+    if (!mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => const BiliCachePage()),
+    );
+  }
+
   /// 打开导入对话框（解析分享链接 → 加入白名单）。
   void _openImport() {
     showDialog<void>(
@@ -1994,6 +2006,15 @@ class _PlaylistPageState extends State<PlaylistPage> {
         // outlinedButtonTheme（1px kRule + kRadiusMd + 主墨 inkText，无阴影），
         // materialTapTargetSize.padded 保证触摸目标 ≥ 48dp。
         // 空名单时改由空态里的醒目行动按钮承担（见 _EmptyView）。
+        //
+        // 「本地缓存」通栏卡（v2.80.0）**故意不在这个固定头部里**：这一摞是
+        // 首页的固定高度（信息条 / 缓存条 / 两张入口卡 / 新建合集），每加一行
+        // 都从下面的列表视口里抠。实测 800×600 的测试宿主上，多一张约 68dp 的
+        // 卡会把空态 / 加载态的标题顶出视口（AppStateView 里那两个 Text 根本
+        // 不构建）—— `stale_read_visibility_test` 的两条断言就是这么红的。
+        // 它改放在**列表头部**（有数据时，见下面 ReorderableListView 的
+        // `header`）与**空态内容末尾**（没数据时，见 _EmptyView）：视觉上仍
+        // 紧贴两张入口卡下方，但不占固定高度。
         if (_hasData)
           Padding(
             padding: const EdgeInsets.fromLTRB(kSpace12, kSpace8, kSpace12, 0),
@@ -2014,6 +2035,14 @@ class _PlaylistPageState extends State<PlaylistPage> {
                     padding: const EdgeInsets.all(12),
                     physics: const AlwaysScrollableScrollPhysics(),
                     buildDefaultDragHandles: false,
+                    // 通栏「本地缓存」卡：进列表一起滚（不占固定高度，理由见上）
+                    header: Padding(
+                      padding: const EdgeInsets.only(bottom: kSpace8),
+                      child: _BiliCacheEntryCard(
+                        key: kBiliCacheEntryKey,
+                        onTap: _openBiliCache,
+                      ),
+                    ),
                     itemCount: cards.length,
                     onReorder: _onReorderCollections,
                     itemBuilder: (context, i) {
@@ -2063,6 +2092,11 @@ class _PlaylistPageState extends State<PlaylistPage> {
                     error: _error,
                     onRetry: () => unawaited(_load()),
                     onCreateCollection: _showCreateCollectionDialog,
+                    // 空名单时「本地缓存」也留一条入口（真·空态的内容末尾）：
+                    // 白名单空不代表用户手机里没有 B 站缓存视频 —— 恰恰这种
+                    // 时候他更想看点本地的。不能放进上面的固定头部（理由见
+                    // _buildCollectionHome 里那段注释）。
+                    onOpenBiliCache: _openBiliCache,
                   ),
           ),
         ),
@@ -2948,6 +2982,34 @@ class _ToViewCard extends StatelessWidget {
   }
 }
 
+/// 通栏「本地缓存」入口卡（v2.80.0）：两张账号入口卡下方那一张。
+///
+/// 为什么是**通栏**而不是塞进上面那个 Row 变三列：360dp 屏减去两侧 12 边距与
+/// 两个 8 间隙后，三列每张只剩约 107dp —— [_AccountEntryCard] 的 40dp 视觉 +
+/// 8 间隙一扣，标题只剩 ~20dp，「本地缓存」四个字必然变成省略号。通栏一行
+/// 放得下完整标题与副标。
+///
+/// 为什么要单独抽一个类：它出现在**两处**（合集列表的 `header`、空态内容
+/// 末尾），两处文案 / 图标 / 配色必须逐字一致。
+class _BiliCacheEntryCard extends StatelessWidget {
+  final VoidCallback onTap;
+
+  const _BiliCacheEntryCard({super.key, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return _AccountEntryCard(
+      icon: Icons.folder_copy_outlined,
+      title: '本地缓存',
+      subtitle: 'B 站下载的视频',
+      gradient: [scheme.tertiaryContainer, scheme.surfaceContainerHighest],
+      iconColor: scheme.onTertiaryContainer,
+      onTap: onTap,
+    );
+  }
+}
+
 /// 首页账号入口卡的**唯一**版式（v2.59.0 从 [_FavoritesCard] 抽出）：
 /// 40dp 代表视觉（渐变 + 图标）+ 标题 + 副标，底板
 /// [AppBlockVariant.collectionCard]。
@@ -3278,11 +3340,16 @@ class _EmptyView extends StatelessWidget {
   /// 「重试」回调（重跑一次同步）；为空 → 失败态不给按钮。
   final VoidCallback? onRetry;
 
+  /// 「本地缓存」入口回调（v2.80.0）：只在**真·空名单**这一态给（同步中 /
+  /// 同步失败两态不给——那两种状态下用户要解决的是同步，不是找本地文件）。
+  final VoidCallback? onOpenBiliCache;
+
   const _EmptyView({
     required this.syncing,
     required this.onCreateCollection,
     this.error,
     this.onRetry,
+    this.onOpenBiliCache,
   });
 
   @override
@@ -3329,6 +3396,19 @@ class _EmptyView extends StatelessWidget {
             label: const Text('新建合集'),
           ),
         ),
+        // 本机缓存视频入口（v2.80.0）：挂在空态内容**末尾**，不改动上面几段
+        // 的既有排布（那几段的可见性有测试锚点，且 800×600 的测试宿主本来就
+        // 只够显示到按钮）。
+        if (onOpenBiliCache != null) ...[
+          const SizedBox(height: kSpace16),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: kSpace12),
+            child: _BiliCacheEntryCard(
+              key: kBiliCacheEntryKey,
+              onTap: onOpenBiliCache!,
+            ),
+          ),
+        ],
       ],
     );
   }
