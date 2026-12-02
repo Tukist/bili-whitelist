@@ -240,4 +240,80 @@ void main() {
       expect(BiliCacheEntry.fromJson(null), isNull);
     });
   });
+
+  group('删除入口字段（v2.81.0）', () {
+    const entryDir =
+        'content://com.android.externalstorage.documents/tree/primary%3ADownload%2FamoTV/document/primary%3ADownload%2FamoTV%2F96093419%2Fc_164041745';
+    const groupDir =
+        'content://com.android.externalstorage.documents/tree/primary%3ADownload%2FamoTV/document/primary%3ADownload%2FamoTV%2F96093419';
+
+    test('两个目录 URI 都解析出来 → canDelete / canDeleteGroup 为真', () {
+      final e = parseBiliEntry(
+        _kEntryP1,
+        videoUri: 'content://x/96093419/c_164041745/80/video.m4s',
+        dirName: 'c_164041745',
+        entryDirUri: entryDir,
+        groupDirUri: groupDir,
+      );
+      expect(e, isNotNull);
+      expect(e!.entryDirUri, entryDir);
+      expect(e.groupDirUri, groupDir);
+      expect(e.canDelete, isTrue);
+      expect(e.canDeleteGroup, isTrue);
+    });
+
+    test('缺这两个字段（老 last_scan / 手搓数据）→ 条目照常可用，只是不能删', () {
+      final e = parseBiliEntry(
+        _kEntryP1,
+        videoUri: 'content://x/video.m4s',
+        dirName: 'c_164041745',
+      );
+      expect(e, isNotNull);
+      // 播放依赖的字段一个没少
+      expect(e!.videoUri, 'content://x/video.m4s');
+      expect(e.cid, 164041745);
+      expect(e.entryDirUri, isNull);
+      expect(e.groupDirUri, isNull);
+      expect(e.canDelete, isFalse);
+      expect(e.canDeleteGroup, isFalse);
+    });
+
+    test('空串归一成 null（不把 "" 当成可删入口）', () {
+      final e = parseBiliEntry(
+        _kEntryP1,
+        videoUri: 'content://x/video.m4s',
+        dirName: 'c_164041745',
+        entryDirUri: '',
+      );
+      expect(e!.entryDirUri, isNull);
+      expect(e.canDelete, isFalse);
+      expect(e.canDeleteGroup, isFalse);
+    });
+
+    test('序列化往返保留两个目录 URI（重启后删除入口还在）', () {
+      final e = parseBiliEntry(
+        _kEntryP1,
+        videoUri: 'content://x/video.m4s',
+        dirName: 'c_164041745',
+        entryDirUri: entryDir,
+        groupDirUri: groupDir,
+      )!;
+      final back = BiliCacheEntry.fromJson(e.toJson());
+      expect(back, isNotNull);
+      expect(back!.entryDirUri, entryDir);
+      expect(back.groupDirUri, groupDir);
+      expect(back.canDelete, isTrue);
+    });
+
+    test('fromJson 缺字段 → null（老缓存兼容，不崩）', () {
+      final back = BiliCacheEntry.fromJson({
+        'title': 't',
+        'videoUri': 'content://x/v.m4s',
+        'dirName': 'c_1',
+      });
+      expect(back, isNotNull);
+      expect(back!.entryDirUri, isNull);
+      expect(back.groupDirUri, isNull);
+    });
+  });
 }

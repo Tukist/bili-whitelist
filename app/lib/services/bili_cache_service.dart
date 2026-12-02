@@ -1,4 +1,4 @@
-/// 「B 站安卓客户端下载的缓存视频」扫描 + 播放服务（v2.80.0）。
+/// 「B 站安卓客户端下载的缓存视频」扫描 + 播放 + 删除服务（v2.80.0 / v2.81.0）。
 ///
 /// 对应原生 `BiliCachePlugin.kt`（MethodChannel `bili_whitelist/bili_cache`）。
 /// 用户选一个目录 → 原生递归扫出所有**含 `entry.json` 的目录** → 每条的
@@ -12,9 +12,17 @@
 /// 用户把缓存复制到 `Download/<子目录>/`（或 `adb pull` 出来再拷进手机），
 /// 再自己选那个子目录。空态文案把这个前提写清楚，别让用户以为 App 坏了。
 ///
+/// ## 删除（v2.81.0）
+/// 页面里能删「这一集」（`c_<cid>` 目录）与「整个视频」（avid 目录），两条都
+/// 走同一个原生入口 `deleteEntries(dirUris)`：原生递归删子项再删目录，并且
+/// **只认本次扫描见过的目录**（白名单）。SAF 授权默认只读，所以 v2.81.0 的
+/// `pickDir` 同时要写权限；旧版本授过只读权限的目录会回 `NO_WRITE_PERMISSION`，
+/// 提示用户重新选目录（**不能**显示成已删除）。
+///
 /// ## 约定（与 `file_import_service.dart` 同一套）
 /// - **永不抛到界面**：所有异常折成一句中文（[BiliCachePickResult.error] /
-///   [BiliCacheScanResult.error]），原生错误码 → 中文只在本文件映射一处；
+///   [BiliCacheScanResult.error] / [BiliCacheDeleteResult.error]），原生错误码
+///   → 中文只在本文件 [BiliCacheService.messageForError] 映射一处；
 /// - **不新增权限**：SAF 授权本身就是权限；
 /// - 取消 ≠ 失败：用户按返回键时 `pickDir()` 返回 `null`，调用方什么都不做。
 ///
@@ -22,6 +30,7 @@
 /// [parseBiliEntry] 是 B 站 `entry.json` → [BiliCacheEntry] 的唯一实现（可单测，
 /// 不碰通道）。字段缺失一律容错：真实缓存里 `page_data.part` / `title` /
 /// `page_data.cid` 都可能缺（老版本 / 第三方缓存），缺了就用目录名兜底。
+/// [remainingAfterDelete] 是「删完该从列表里摘掉哪些条目」的唯一实现。
 library;
 
 import 'dart:convert';
@@ -74,6 +83,15 @@ class BiliCacheEntry {
   /// 缓存目录名（`c_164041745`）——cid 兜底与调试用。
   final String dirName;
 
+  /// 这一集目录（`c_<cid>`）的 documentUri（v2.81.0）。
+  ///
+  /// **null = 不能删这一集**：删除只认扫描结果里的目录（原生侧维护白名单），
+  /// 老版本存下的 `bili_cache:last_scan` 里没有这个字段，页面就把删除入口隐藏。
+  final String? entryDirUri;
+
+  /// 整个视频目录（avid）的 documentUri（v2.81.0）；null = 只能删单集。
+  final String? groupDirUri;
+
   const BiliCacheEntry({
     required this.title,
     required this.upName,
@@ -89,7 +107,15 @@ class BiliCacheEntry {
     required this.audioUri,
     required this.danmakuUri,
     required this.dirName,
+    this.entryDirUri,
+    this.groupDirUri,
   });
+
+  /// 能不能删这一集（老缓存数据没有 `entryDirUri` → 不能）。
+  bool get canDelete => entryDirUri != null && entryDirUri!.isNotEmpty;
+
+  /// 能不能删整个视频（单集删除之外的那个动作）。
+  bool get canDeleteGroup => groupDirUri != null && groupDirUri!.isNotEmpty;
 
   /// 时长（秒，向上取整；播放页/列表都用秒）。
   int get durationSec => (durationMs / 1000).ceil();
@@ -116,6 +142,8 @@ class BiliCacheEntry {
         'audioUri': audioUri,
         'danmakuUri': danmakuUri,
         'dirName': dirName,
+        'entryDirUri': entryDirUri,
+        'groupDirUri': groupDirUri,
       };
 
   /// 从 prefs 里的 JSON 还原（脏数据返回 null，调用方跳过）。
@@ -142,6 +170,8 @@ class BiliCacheEntry {
       audioUri: asStrOrNull(raw['audioUri']),
       danmakuUri: asStrOrNull(raw['danmakuUri']),
       dirName: asStr(raw['dirName']),
+      entryDirUri: asStrOrNull(raw['entryDirUri']),
+      groupDirUri: asStrOrNull(raw['groupDirUri']),
     );
   }
 
@@ -168,7 +198,9 @@ String _fmtDuration(int seconds) {
 ///
 /// [json] 是 `entry.json` 原文；[videoUri] 是原生扫出来的视频轨（**必填**，
 /// 没有它这条没法播 → 返回 null）；[audioUri] / [danmakuUri] 可空；
-/// [dirName] 是 `c_<cid>` 目录名，用于 cid 兜底与标题兜底。
+/// [dirName] 是 `c_<cid>` 目录名，用于 cid 兜底与标题兜底；
+/// [entryDirUri] / [groupDirUri] 是 v2.81.0 的删除入口（老数据没有 → 保持 null，
+/// 条目照常可播，只是不能删）。
 ///
 /// 容错口径：
 /// - 脏 JSON / 顶层不是对象 / `videoUri` 为空 → **null**（跳过这一条）；
@@ -182,6 +214,8 @@ BiliCacheEntry? parseBiliEntry(
   String? audioUri,
   String? danmakuUri,
   required String dirName,
+  String? entryDirUri,
+  String? groupDirUri,
 }) {
   if (videoUri.trim().isEmpty) return null;
   Object? decoded;
@@ -246,6 +280,10 @@ BiliCacheEntry? parseBiliEntry(
     audioUri: (audioUri != null && audioUri.isNotEmpty) ? audioUri : null,
     danmakuUri: (danmakuUri != null && danmakuUri.isNotEmpty) ? danmakuUri : null,
     dirName: dirName,
+    entryDirUri:
+        (entryDirUri != null && entryDirUri.isNotEmpty) ? entryDirUri : null,
+    groupDirUri:
+        (groupDirUri != null && groupDirUri.isNotEmpty) ? groupDirUri : null,
   );
 }
 
@@ -290,6 +328,90 @@ class BiliCacheScanResult {
   bool get isOk => error == null;
 }
 
+/// 一条删除失败（按目录粒度，v2.81.0）。
+class BiliCacheDeleteFailure {
+  /// 失败的是哪个目录（`c_*` 或 avid）——页面用它把原因对回到具体那一集。
+  final String uri;
+
+  /// 原生错误码（`NO_WRITE_PERMISSION` / `NOT_ALLOWED` / `NOT_SUPPORTED` /
+  /// `PARTIAL` …）。保留原始码是为了让页面能按类型区别对待（例如 PARTIAL
+  /// 意味着「已经删了一半」，条目要当成不可用）。
+  final String code;
+
+  /// 已经映射好的中文原因，可直接展示。
+  final String message;
+
+  const BiliCacheDeleteFailure({
+    required this.uri,
+    required this.code,
+    required this.message,
+  });
+}
+
+/// 删除结果（v2.81.0）。
+///
+/// [deletedCount] 只算**真的删掉**的目录数，失败的不计入；[error] 非空表示
+/// 整次调用没走通（通道异常），此时 [deletedCount] 一定是 0。
+class BiliCacheDeleteResult {
+  final int deletedCount;
+
+  /// 释放的字节数（原生按 provider 声明的 `COLUMN_SIZE` 累加；拿不到就是 0）。
+  final int freedBytes;
+
+  final List<BiliCacheDeleteFailure> failures;
+
+  /// 有目录只删掉了一部分（超过 3000 个文件 / 层级过深，被中止）。
+  final bool partial;
+
+  /// 整次调用失败的中文原因（null = 调通了）。
+  final String? error;
+
+  const BiliCacheDeleteResult({
+    this.deletedCount = 0,
+    this.freedBytes = 0,
+    this.failures = const [],
+    this.partial = false,
+    this.error,
+  });
+
+  bool get isOk => error == null;
+
+  bool get hasFailures => failures.isNotEmpty;
+
+  /// 某个目录是不是「删了一半」——页面据此决定要不要把条目从列表摘掉。
+  bool isPartial(String uri) =>
+      partial || failures.any((f) => f.code == 'PARTIAL' && f.uri == uri);
+}
+
+/// 删除成功后该从列表里摘掉哪些条目（**纯函数**，单测直接调）。
+///
+/// - 单集删除按 [entryDirUri] 匹配（`c_<cid>` 目录唯一）；
+/// - 整组删除按 [groupDirUri] 匹配；组里某一集缺 `groupDirUri`（老数据）时，
+///   再按「entryDirUri 在这个组目录里面」兜一次 —— 只看 `groupDirUri != null`
+///   会让那些条目在整组删完后还挂在列表上（点进去文件已经没了）。
+/// - 两个都不给 → 原样返回（不误删）。
+List<BiliCacheEntry> remainingAfterDelete(
+  List<BiliCacheEntry> entries, {
+  String? entryDirUri,
+  String? groupDirUri,
+}) {
+  if (entryDirUri == null && groupDirUri == null) return List.of(entries);
+  return [
+    for (final e in entries)
+      if (!(entryDirUri != null && e.entryDirUri == entryDirUri) &&
+          !(groupDirUri != null &&
+              (e.groupDirUri == groupDirUri ||
+                  (e.entryDirUri != null &&
+                      _insideDir(e.entryDirUri!, groupDirUri)))))
+        e,
+  ];
+}
+
+/// [child] 是不是在 [dir] 里面（document URI 的 docId 是 URL 编码的，两种
+/// 分隔符都要认；相等也算——删的就是它自己）。
+bool _insideDir(String child, String dir) =>
+    child == dir || child.startsWith('$dir/') || child.startsWith('$dir%2F');
+
 /// 单次扫描最多接受多少条（与原生 `BiliCachePlugin.MAX_ENTRIES` 一致）。
 const int kBiliCacheMaxEntries = 500;
 
@@ -300,7 +422,13 @@ const int kBiliCacheMaxTextBytes = 8 * 1024 * 1024;
 class BiliCacheService {
   static const MethodChannel channel = MethodChannel('bili_whitelist/bili_cache');
 
-  const BiliCacheService();
+  /// 上次扫描结果的存储（**删除收尾要写回**，见 [applyDelete]）。
+  ///
+  /// 做成字段是为了测试能注入假 store：widget / service 测试里真 prefs 会被
+  /// mock，但断言「删完写回了哪几条」需要看得见的替身。
+  final BiliCacheStore store;
+
+  const BiliCacheService({this.store = const BiliCacheStore()});
 
   /// 拉起系统目录选择器（SAF 目录树），拿到持久化读权限。
   Future<BiliCachePickResult> pickDir() async {
@@ -364,6 +492,8 @@ class BiliCacheService {
         audioUri: item['audioUri'] as String?,
         danmakuUri: item['danmakuUri'] as String?,
         dirName: (item['dirName'] as String?) ?? '',
+        entryDirUri: item['entryDirUri'] as String?,
+        groupDirUri: item['groupDirUri'] as String?,
       );
       // 单条坏数据只跳这条：整次扫描不能因为一个 entry.json 坏掉就空手而归
       if (parsed != null) entries.add(parsed);
@@ -375,6 +505,116 @@ class BiliCacheService {
       truncated:
           raw['truncated'] == true || items.length > kBiliCacheMaxEntries,
     );
+  }
+
+  /// 删除一集（`c_<cid>` 目录，连同 video / audio / entry.json / danmaku.xml）。
+  ///
+  /// 条目没有 [BiliCacheEntry.entryDirUri]（老缓存数据）时直接给一句可操作的
+  /// 提示，不去猜目录地址 —— 删除只认扫描结果，猜出来的路径不该被删。
+  Future<BiliCacheDeleteResult> deleteEntry(BiliCacheEntry entry) {
+    final uri = entry.entryDirUri;
+    if (uri == null || uri.isEmpty) {
+      return Future.value(
+        const BiliCacheDeleteResult(error: '这条缓存没有删除入口，先「重新扫描」再试'),
+      );
+    }
+    return deleteDirs([uri]);
+  }
+
+  /// 删除整个视频（avid 目录，含**全部分 P**）。
+  ///
+  /// 参数是组目录 URI（组里任一条目的 [BiliCacheEntry.groupDirUri]），不是
+  /// bvid：bvid 只用于归组，服务层不持有列表；把删除目标显式传进来，目标就
+  /// 不会因为「归组规则改了」而漂移。
+  Future<BiliCacheDeleteResult> deleteGroup(String? groupDirUri) {
+    if (groupDirUri == null || groupDirUri.isEmpty) {
+      return Future.value(
+        const BiliCacheDeleteResult(error: '这个视频没有可删除的目录，先「重新扫描」再试'),
+      );
+    }
+    return deleteDirs([groupDirUri]);
+  }
+
+  /// 删除若干目录（原生递归删子项，失败按目录粒度带回）。
+  Future<BiliCacheDeleteResult> deleteDirs(List<String> dirUris) async {
+    final targets = dirUris.where((u) => u.isNotEmpty).toList(growable: false);
+    if (targets.isEmpty) return const BiliCacheDeleteResult();
+    Object? raw;
+    try {
+      raw = await channel.invokeMethod<Object?>(
+        'deleteEntries',
+        {'dirUris': targets},
+      );
+    } on PlatformException catch (e) {
+      return BiliCacheDeleteResult(error: messageForError(e.code, e.message));
+    } on MissingPluginException {
+      return const BiliCacheDeleteResult(error: '当前版本不支持删除缓存');
+    } catch (_) {
+      return const BiliCacheDeleteResult(error: '删除失败，请重试');
+    }
+    if (raw is! Map) {
+      return const BiliCacheDeleteResult(error: '删除失败：返回的数据不对');
+    }
+    final failures = <BiliCacheDeleteFailure>[];
+    final rawFailed = raw['failed'];
+    if (rawFailed is List) {
+      for (final f in rawFailed) {
+        if (f is! Map) continue;
+        final uri = f['uri'];
+        final code = f['code'];
+        final detail = f['message'];
+        final codeStr = code is String && code.isNotEmpty ? code : 'DELETE_FAILED';
+        failures.add(
+          BiliCacheDeleteFailure(
+            uri: uri is String ? uri : '',
+            code: codeStr,
+            message: messageForError(codeStr, detail is String ? detail : null),
+          ),
+        );
+      }
+    }
+    final deleted = raw['deleted'];
+    final freed = raw['freedBytes'];
+    return BiliCacheDeleteResult(
+      deletedCount: deleted is num ? deleted.toInt() : 0,
+      freedBytes: freed is num ? freed.toInt() : 0,
+      failures: failures,
+      partial: raw['partial'] == true,
+    );
+  }
+
+  /// 删除成功后统一收尾：算剩余列表 + 刷新 `bili_cache:last_scan`。
+  ///
+  /// 为什么这件事必须在服务层做一次：删完不写缓存的话，切到别的页再回来
+  /// （页面重建会先读 `last_scan`）删掉的条目又冒出来 —— 用户会以为「删除
+  /// 没生效」。一条规则只写一处，页面就不会漏。
+  ///
+  /// 什么都没删掉（`NO_WRITE_PERMISSION` / `NOT_ALLOWED` / `NOT_SUPPORTED`）
+  /// 时原样返回：失败不能顺手把列表擦掉（那是「显示成已删除」的另一种形式）。
+  Future<List<BiliCacheEntry>> applyDelete({
+    required List<BiliCacheEntry> entries,
+    required BiliCacheDeleteResult result,
+    required String treeUri,
+    required String dirName,
+    bool truncated = false,
+    String? entryDirUri,
+    String? groupDirUri,
+  }) async {
+    final removed =
+        result.deletedCount > 0 || result.failures.any((f) => f.code == 'PARTIAL');
+    if (!removed) return entries;
+    final remaining = remainingAfterDelete(
+      entries,
+      entryDirUri: entryDirUri,
+      groupDirUri: groupDirUri,
+    );
+    await store.saveLastScan(
+      treeUri: treeUri,
+      dirName: dirName,
+      entries: remaining,
+      truncated: truncated,
+    );
+    return remaining;
   }
 
   /// 读一个小文件（弹幕 XML）。失败返回 null（弹幕是增强功能，失败不拦播放）。
@@ -420,6 +660,19 @@ class BiliCacheService {
         return detail == null || detail.isEmpty ? '读取文件失败' : detail;
       case 'SCAN_FAILED':
         return detail == null || detail.isEmpty ? '扫描失败' : detail;
+      // --- 删除（v2.81.0）---
+      case 'NO_WRITE_PERMISSION':
+        // 旧版本只授了读权限：这句必须**点名该怎么做**，否则用户只会觉得
+        // 「App 删不掉东西」。重新选一次目录会顺带申请写权限。
+        return '这个目录当初只授了只读权限，请重新选择目录（会请求写入权限）';
+      case 'NOT_ALLOWED':
+        return '这个目录不在扫描结果里，已拒绝删除（重新扫描后再试）';
+      case 'NOT_SUPPORTED':
+        return '这个位置不支持删除（云盘 / 只读存储），文件还在';
+      case 'PARTIAL':
+        return detail == null || detail.isEmpty ? '文件太多，只删除了一部分' : detail;
+      case 'DELETE_FAILED':
+        return detail == null || detail.isEmpty ? '删除失败' : detail;
       default:
         return '操作失败${detail == null || detail.isEmpty ? '' : '：$detail'}';
     }

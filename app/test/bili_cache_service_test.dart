@@ -309,4 +309,246 @@ void main() {
       expect(await store.loadLastScan(), isNull);
     });
   });
+
+  group('删除（v2.81.0）', () {
+    BiliCacheEntry entry(
+      String dir, {
+      String? group = 'content://tree/96093419',
+      String? entryUri,
+    }) =>
+        parseBiliEntry(
+          '{"title":"标题$dir","bvid":"BV1","page_data":{"cid":1,"page":1}}',
+          videoUri: 'content://x/$dir/80/video.m4s',
+          dirName: dir,
+          entryDirUri: entryUri ?? 'content://tree/$dir',
+          groupDirUri: group,
+        )!;
+
+    test('成功：回 deleted / freedBytes / 无失败', () async {
+      _mock((call) async {
+        expect(call.method, 'deleteEntries');
+        expect((call.arguments as Map)['dirUris'], ['content://tree/c_1']);
+        return {
+          'deleted': 1,
+          'failed': <Object?>[],
+          'freedBytes': 6291456,
+          'partial': false,
+        };
+      });
+      final r = await const BiliCacheService().deleteEntry(entry('c_1'));
+      expect(r.isOk, isTrue);
+      expect(r.deletedCount, 1);
+      expect(r.freedBytes, 6291456);
+      expect(r.hasFailures, isFalse);
+      expect(r.partial, isFalse);
+    });
+
+    test('部分失败：失败条目映射成中文、不计入 deletedCount', () async {
+      _mock((call) async => {
+            'deleted': 1,
+            'failed': [
+              {
+                'uri': 'content://tree/c_2',
+                'code': 'NOT_SUPPORTED',
+                'message': 'UnsupportedOperationException',
+              },
+            ],
+            'freedBytes': 100,
+            'partial': false,
+          });
+      final r = await const BiliCacheService()
+          .deleteDirs(['content://tree/c_1', 'content://tree/c_2']);
+      expect(r.isOk, isTrue);
+      expect(r.deletedCount, 1, reason: '失败的那条不能算进成功数');
+      expect(r.hasFailures, isTrue);
+      expect(r.failures.single.uri, 'content://tree/c_2');
+      expect(r.failures.single.code, 'NOT_SUPPORTED');
+      expect(r.failures.single.message, contains('不支持删除'));
+      expect(r.failures.single.message, contains('文件还在'));
+    });
+
+    test('DELETE 的返回数据不对 → 一句「返回的数据不对」，不抛', () async {
+      _mock((call) async => 'oops');
+      final r = await const BiliCacheService().deleteDirs(['content://tree/c_1']);
+      expect(r.isOk, isFalse);
+      expect(r.error, contains('数据不对'));
+    });
+
+    test('无写权限（旧版本只授了读）：整次失败 → 提示重新选择目录', () async {
+      _mock((call) async => throw PlatformException(
+            code: 'NO_WRITE_PERMISSION',
+            message: 'Permission Denial: writing',
+          ));
+      final r = await const BiliCacheService().deleteEntry(entry('c_1'));
+      expect(r.isOk, isFalse);
+      expect(r.error, contains('只读权限'));
+      expect(r.error, contains('重新选择目录'));
+      expect(r.deletedCount, 0, reason: '失败不能显示成已删除');
+    });
+
+    test('不支持删除（NOT_ALLOWED / DELETE_FAILED）→ 各自的人话', () async {
+      _mock((call) async => throw PlatformException(code: 'NOT_ALLOWED'));
+      expect(
+        (await const BiliCacheService().deleteGroup('content://tree/9609'))
+            .error,
+        contains('不在扫描结果里'),
+      );
+
+      _mock((call) async => throw PlatformException(
+            code: 'DELETE_FAILED',
+            message: '删除失败（IOException）：磁盘错误',
+          ));
+      expect(
+        (await const BiliCacheService().deleteDirs(['content://tree/c_1'])).error,
+        contains('磁盘错误'),
+      );
+    });
+
+    test('没有原生实现（MissingPluginException）→ 人话而不是抛', () async {
+      final r = await const BiliCacheService().deleteDirs(['content://tree/c_1']);
+      expect(r.isOk, isFalse);
+      expect(r.error, contains('不支持'));
+    });
+
+    test('deleteEntry：条目没有 entryDirUri → 不调通道，给可操作提示', () async {
+      var called = false;
+      _mock((call) async {
+        called = true;
+        return null;
+      });
+      final noUri = entry('c_1', entryUri: '');
+      final r = await const BiliCacheService().deleteEntry(noUri);
+      expect(called, isFalse);
+      expect(r.isOk, isFalse);
+      expect(r.error, contains('重新扫描'));
+    });
+
+    test('deleteGroup：没有 groupDirUri → 不调通道', () async {
+      var called = false;
+      _mock((call) async {
+        called = true;
+        return null;
+      });
+      final r = await const BiliCacheService().deleteGroup(null);
+      expect(called, isFalse);
+      expect(r.error, contains('重新扫描'));
+    });
+
+    test('applyDelete：成功后摘条目 + 刷新 last_scan（下次进页不再出现）', () async {
+      final store = _RecordingStore();
+      final service = BiliCacheService(store: store);
+      final keep = entry('c_1');
+      final gone = entry('c_2');
+      final remaining = await service.applyDelete(
+        entries: [keep, gone],
+        result: const BiliCacheDeleteResult(deletedCount: 1, freedBytes: 1024),
+        treeUri: 'tree://x',
+        dirName: 'amoTV',
+        entryDirUri: 'content://tree/c_2',
+      );
+      expect(remaining.single.dirName, 'c_1');
+      expect(store.saveCalls, 1);
+      expect(store.savedTreeUri, 'tree://x');
+      expect(store.savedEntries!.single.dirName, 'c_1');
+      expect(store.savedTruncated, isFalse);
+    });
+
+    test('applyDelete：一个都没删掉 → 列表原样、一条缓存都不写', () async {
+      final store = _RecordingStore();
+      final service = BiliCacheService(store: store);
+      final entries = [entry('c_1')];
+      final remaining = await service.applyDelete(
+        entries: entries,
+        result: const BiliCacheDeleteResult(
+          error: '这个目录当初只授了只读权限，请重新选择目录（会请求写入权限）',
+        ),
+        treeUri: 'tree://x',
+        dirName: 'amoTV',
+        entryDirUri: 'content://tree/c_1',
+      );
+      expect(remaining, same(entries), reason: '失败不能顺手把列表擦掉');
+      expect(store.saveCalls, 0);
+    });
+
+    test('applyDelete：PARTIAL 也算「动过文件」→ 摘条目并写缓存', () async {
+      final store = _RecordingStore();
+      final service = BiliCacheService(store: store);
+      final remaining = await service.applyDelete(
+        entries: [entry('c_1')],
+        result: const BiliCacheDeleteResult(
+          partial: true,
+          failures: [
+            BiliCacheDeleteFailure(
+              uri: 'content://tree/c_1',
+              code: 'PARTIAL',
+              message: '文件太多，只删除了一部分',
+            ),
+          ],
+        ),
+        treeUri: 'tree://x',
+        dirName: 'amoTV',
+        entryDirUri: 'content://tree/c_1',
+      );
+      expect(remaining, isEmpty, reason: '半删的条目已经不可用，不能留在列表上');
+      expect(store.saveCalls, 1);
+    });
+
+    test('remainingAfterDelete：单集按 entryDirUri、整组按 groupDirUri', () async {
+      final a = entry('c_1');
+      final b = entry('c_2');
+      final other = entry('c_9', group: 'content://tree/111');
+
+      expect(
+        remainingAfterDelete([a, b, other], entryDirUri: 'content://tree/c_1')
+            .map((e) => e.dirName),
+        ['c_2', 'c_9'],
+      );
+      expect(
+        remainingAfterDelete([a, b, other], groupDirUri: 'content://tree/96093419')
+            .map((e) => e.dirName),
+        ['c_9'],
+      );
+    });
+
+    test('remainingAfterDelete：组里某条缺 groupDirUri 时按目录前缀兜底', () async {
+      // 老数据：groupDirUri 为 null，entryDirUri 在要删的组目录里面
+      final legacy = entry(
+        'c_3',
+        group: null,
+        entryUri: 'content://tree/96093419%2Fc_3',
+      );
+      final outside = entry('c_4', group: 'content://tree/111');
+      final remaining = remainingAfterDelete(
+        [legacy, outside],
+        groupDirUri: 'content://tree/96093419',
+      );
+      expect(remaining.map((e) => e.dirName), ['c_4']);
+    });
+
+    test('remainingAfterDelete：什么都不给 → 原样返回（不误删）', () {
+      final a = entry('c_1');
+      expect(remainingAfterDelete([a]), hasLength(1));
+    });
+  });
+}
+
+/// 记录 `saveLastScan` 参数的替身（验证「删完写回缓存」）。
+class _RecordingStore extends BiliCacheStore {
+  int saveCalls = 0;
+  String? savedTreeUri;
+  List<BiliCacheEntry>? savedEntries;
+  bool? savedTruncated;
+
+  @override
+  Future<void> saveLastScan({
+    required String treeUri,
+    required String dirName,
+    required List<BiliCacheEntry> entries,
+    bool truncated = false,
+  }) async {
+    saveCalls++;
+    savedTreeUri = treeUri;
+    savedEntries = entries;
+    savedTruncated = truncated;
+  }
 }

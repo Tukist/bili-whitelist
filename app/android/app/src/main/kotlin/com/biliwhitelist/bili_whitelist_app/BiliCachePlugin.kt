@@ -40,16 +40,35 @@ import java.util.concurrent.Executors
  *
  * ## 通道
  * `bili_whitelist/bili_cache`，Dart 侧封装见 `lib/services/bili_cache_service.dart`：
- * - `pickDir()`：`ACTION_OPEN_DOCUMENT_TREE` + 持久化读权限 →
+ * - `pickDir()`：`ACTION_OPEN_DOCUMENT_TREE` + 持久化**读+写**权限 →
  *   `{treeUri, displayName}`；**用户取消回 null**（不是错误）。
  * - `scan(treeUri)`：递归列目录（深度 ≤ [MAX_DEPTH]，跳过隐藏目录），凡含
  *   `entry.json` 的目录算一条，读 entry.json（≤ [MAX_ENTRY_JSON_BYTES]）并找
  *   音视频 / 弹幕 URI → `{items: [...], truncated: bool}`。**不拷贝大文件**。
+ *   每条另带 `entryDirUri`（`c_<cid>` 目录）与 `groupDirUri`（avid 目录）。
  * - `readText(uri, maxBytes)`：读小文件（弹幕 XML 等）→ `{content, bytes}`。
+ * - `deleteEntries(dirUris)`（v2.81.0）：把每个目录**连同全部子项**递归删掉 →
+ *   `{deleted, failed: [{uri, code, message}], freedBytes, partial}`。
  * - `forget(treeUri)`：`releasePersistableUriPermission`（换目录 / 撤销授权用）。
  *
+ * ## 删除为什么需要写权限（v2.81.0）
+ * SAF 的授权默认**只读**：v2.80.0 的 `pickDir` 只请求
+ * `FLAG_GRANT_READ_URI_PERMISSION`，`takePersistableUriPermission` 也只持久化
+ * READ。删文件要写权限，所以现在 pick 时同时要 WRITE、持久化 READ|WRITE。
+ * **旧版本授过只读权限的目录**在升级后删除会抛 `SecurityException` —— 那种情况
+ * 回 `NO_WRITE_PERMISSION`，Dart 侧提示「重新选择目录（会请求写入权限）」，
+ * 绝不把失败说成已删除。
+ *
+ * ## 只删「扫描见过的目录」
+ * 通道是公开的，URI 可以被构造。删除前必须核一遍目标是否在
+ * [allowedDeleteUris]（本次扫描收集的 `c_*` 与 avid 目录）里，否则回
+ * `NOT_ALLOWED`。App 重启后内存名单是空的（页面用的是 `last_scan` 缓存），
+ * 这时先重扫一次把名单补回来 —— 不补的话用户重启后第一次删除会被自己拒掉。
+ *
  * 错误码（中文只在 Dart 侧映射）：`PERMISSION_DENIED` / `BAD_URI` /
- * `FILE_TOO_LARGE` / `READ_FAILED` / `BUSY` / `NO_PICKER` / `SCAN_FAILED`。
+ * `FILE_TOO_LARGE` / `READ_FAILED` / `BUSY` / `NO_PICKER` / `SCAN_FAILED` /
+ * `NO_WRITE_PERMISSION` / `NOT_ALLOWED` / `NOT_SUPPORTED` / `PARTIAL` /
+ * `DELETE_FAILED`。
  */
 class BiliCachePlugin(private val activity: Activity) {
 
@@ -58,6 +77,14 @@ class BiliCachePlugin(private val activity: Activity) {
 
     /** 上次选中的树 URI（`forget()` 不带参数时用它）。 */
     private var lastTreeUri: Uri? = null
+
+    /**
+     * 本次扫描见过的目录 URI（可以删的那批：`c_<cid>` 与它的上一层 avid）。
+     *
+     * 只在 [worker] 线程读写（`scan` / `deleteEntries` 都跑在那里，单线程不会
+     * 交错），主线程一个字节都不碰 —— 所以这里不用加锁，加了反而掩盖线程假设。
+     */
+    private val allowedDeleteUris = mutableSetOf<String>()
 
     /**
      * 扫描队列：单线程。
@@ -88,6 +115,10 @@ class BiliCachePlugin(private val activity: Activity) {
                         val uri = call.argument<String>("treeUri")
                         result.success(forget(uri))
                     }
+                    "deleteEntries" -> deleteEntries(
+                        call.argument<List<String>>("dirUris"),
+                        result,
+                    )
                     else -> result.notImplemented()
                 }
             }
@@ -103,8 +134,11 @@ class BiliCachePlugin(private val activity: Activity) {
             return
         }
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-            // 只要读；不写用户的下载目录（播放器只读）
+            // 读：扫描 / 播放 / 读弹幕都要；写：v2.81.0 起要在页面里删缓存。
+            // 少要了写权限的后果是「列表能看、删不了」，而 SAF 的写权限只能
+            // 在选目录那一刻一起拿（事后没法补授）——所以这里必须同时要。
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
             // 没有它，takePersistableUriPermission 一定抛 SecurityException
             addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         }
@@ -129,14 +163,25 @@ class BiliCachePlugin(private val activity: Activity) {
             result.success(null)
             return true
         }
+        // 先按 READ|WRITE 持久化（用户要删缓存，写权限是刚需）。provider 只给
+        // 读（云盘 / 只读卡）时会抛，此时降级成只读持久化：这目录仍可扫描 /
+        // 播放，删除时由 [deleteEntries] 如实报 NO_WRITE_PERMISSION。
         try {
             activity.contentResolver.takePersistableUriPermission(
                 uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
             )
-        } catch (e: SecurityException) {
-            // 没拿到持久权限：本次会话仍可用（临时授权还在），但重启后失效。
-            // 不当成失败——用户至少能扫一次；Dart 侧下次启动会提示重新选择。
+        } catch (_: SecurityException) {
+            try {
+                activity.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            } catch (_: Exception) {
+                // 没拿到持久权限：本次会话仍可用（临时授权还在），但重启后失效。
+                // 不当成失败——用户至少能扫一次；Dart 侧下次启动会提示重新选择。
+            }
         } catch (_: Exception) {
             // 同上：权限持久化失败不影响本次使用
         }
@@ -188,12 +233,17 @@ class BiliCachePlugin(private val activity: Activity) {
      * 深度语义：`walk(docId, depth)` 的 [depth] 是**正在列的这一层**的深度。
      * 真实结构 `amoTV(0)/96093419(1)/c_x(2)/80(3)` 里 `entry.json` 在
      * 深度 2 的那层被看到，所以 [MAX_DEPTH] = 3 足够，再多一层纯属浪费查询。
+     *
+     * 顺带把「这次真的见过的可删目录」记进 [allowedDeleteUris]：`c_<cid>`
+     * 目录（单独删一集）与它的上一层 avid 目录（删整个视频）。
      */
     private fun scanTree(treeUri: Uri): Map<String, Any> {
         val items = mutableListOf<Map<String, Any?>>()
+        val seenDirs = mutableSetOf<String>()
         var truncated = false
         var visitedDirs = 0
         val resolver = activity.contentResolver
+        val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
 
         // 局部函数递归：Kotlin 的递归 lambda 要写 lateinit 自引用，不值得
         fun childrenOf(docId: String): List<DocRow> {
@@ -214,7 +264,13 @@ class BiliCachePlugin(private val activity: Activity) {
             return rows
         }
 
-        fun walk(docId: String, path: String, depth: Int) {
+        fun walk(
+            docId: String,
+            path: String,
+            depth: Int,
+            dirUri: String,
+            parentUri: String?,
+        ) {
             if (truncated) return
             if (visitedDirs >= MAX_DIRS) {
                 truncated = true
@@ -229,7 +285,20 @@ class BiliCachePlugin(private val activity: Activity) {
                     return
                 }
                 val item = readEntry(treeUri, kids, entryRow, path)
-                if (item != null) items.add(item)
+                if (item != null) {
+                    val out = item.toMutableMap()
+                    // 这一集 = 当前目录（`c_<cid>`）；整组 = 上一层（avid）。
+                    out["entryDirUri"] = dirUri
+                    if (parentUri != null && docId != rootDocId) {
+                        // 条目就长在用户选的根上时没有「上一层」：这时不给
+                        // groupDirUri，Dart 侧就不显示「删除整个视频」——
+                        // 否则那个动作会把整棵授权树删掉。
+                        out["groupDirUri"] = parentUri
+                    }
+                    items.add(out)
+                    seenDirs.add(dirUri)
+                    if (parentUri != null && docId != rootDocId) seenDirs.add(parentUri)
+                }
                 // entry 目录内部只有清晰度子目录，继续往下没有意义
                 return
             }
@@ -239,11 +308,21 @@ class BiliCachePlugin(private val activity: Activity) {
                 // 隐藏目录（.thumbnails 之类）不算缓存
                 if (kid.name.startsWith(".")) continue
                 val childPath = if (path.isEmpty()) kid.name else "$path/${kid.name}"
-                walk(kid.docId, childPath, depth + 1)
+                walk(
+                    kid.docId,
+                    childPath,
+                    depth + 1,
+                    docUri(treeUri, kid.docId),
+                    dirUri,
+                )
             }
         }
 
-        walk(DocumentsContract.getTreeDocumentId(treeUri), "", 0)
+        walk(rootDocId, "", 0, docUri(treeUri, rootDocId), null)
+        // 白名单整体替换（不是累加）：一次扫描就是一份新的「现在有什么」，
+        // 上一次扫到、这次没了的目录不该还能删。
+        allowedDeleteUris.clear()
+        allowedDeleteUris.addAll(seenDirs)
         return mapOf("items" to items, "truncated" to truncated)
     }
 
@@ -356,6 +435,218 @@ class BiliCachePlugin(private val activity: Activity) {
         DocumentsContract.buildDocumentUriUsingTree(treeUri, docId).toString()
 
     // -------------------------------------------------------------------------
+    // 删除（v2.81.0）
+    // -------------------------------------------------------------------------
+
+    /**
+     * 删除若干目录（每个目录连同全部子项一起删掉）。
+     *
+     * 为什么递归放在原生、而不是 Dart 侧一条条调 `deleteDocument`：
+     * 1. 一个 `c_<cid>` 目录下有清晰度目录 + entry.json + danmaku.xml，整组
+     *    删更是几十个文件；逐条往返 MethodChannel 就是几十次跨线程跳转；
+     * 2. 「先删子项、再删目录」这个顺序必须由同一段代码保证 —— 拆到两侧只会
+     *    有一边写错，而顺序反了 provider 会因「目录非空」直接失败。
+     *
+     * 返回 `{deleted, failed, freedBytes, partial}`；单条失败不抛错（否则前面
+     * 删掉的就白删了），失败原因按目录粒度回到 Dart 侧分类展示。
+     */
+    private fun deleteEntries(dirUris: List<String>?, result: MethodChannel.Result) {
+        val targets = dirUris?.map { it.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+        if (targets.isEmpty()) {
+            result.error("BAD_URI", "没有指定要删除的目录", null)
+            return
+        }
+        worker.execute {
+            try {
+                val payload = deleteDirectories(targets)
+                handler.post { result.success(payload) }
+            } catch (e: SecurityException) {
+                handler.post {
+                    result.error(
+                        "NO_WRITE_PERMISSION",
+                        e.message ?: "没有写入这个目录的权限",
+                        null,
+                    )
+                }
+            } catch (e: Exception) {
+                handler.post {
+                    result.error(
+                        "DELETE_FAILED",
+                        "删除失败（${e.javaClass.simpleName}）：${e.message ?: "未知原因"}",
+                        null,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun deleteDirectories(targets: List<String>): Map<String, Any> {
+        val uris = mutableListOf<Uri>()
+        for (raw in targets) {
+            val uri = Uri.parse(raw)
+            if (uri.scheme != "content") throw IllegalArgumentException("不是可删除的目录地址")
+            uris.add(uri)
+        }
+
+        // 白名单补建：App 重启后页面用的是 `last_scan` 缓存，内存白名单是空的。
+        // 不补建的话「重启后第一次删除」会被自己的安全检查拒掉（用户视角就是
+        // 「明明有这个视频却删不了」）。重扫一次只发生在第一次删除时。
+        if (uris.any { it.toString() !in allowedDeleteUris }) {
+            val tree = treeUriOf(uris.first())
+                ?: throw IllegalArgumentException("目录地址无效")
+            scanTree(tree)
+        }
+
+        var deleted = 0
+        var freed = 0L
+        var partial = false
+        val failed = mutableListOf<Map<String, String>>()
+
+        for (uri in uris) {
+            val key = uri.toString()
+            if (key !in allowedDeleteUris) {
+                failed.add(failure(key, "NOT_ALLOWED", "这个目录不在扫描结果里，已拒绝删除"))
+                continue
+            }
+            val tree = treeUriOf(uri)
+            if (tree == null) {
+                failed.add(failure(key, "NOT_ALLOWED", "目录地址无效"))
+                continue
+            }
+            val budget = DeleteBudget()
+            try {
+                deleteTree(tree, uri, 0, budget)
+                deleted++
+                freed += budget.freedBytes
+                allowedDeleteUris.remove(key)
+            } catch (e: DeleteBudgetExceeded) {
+                // 已经删掉一部分：回 PARTIAL（既不能说成功，也不能说没动）
+                partial = true
+                freed += budget.freedBytes
+                failed.add(
+                    failure(
+                        key,
+                        "PARTIAL",
+                        e.message ?: "条目太多，只删除了一部分（上限 $MAX_DELETE_DOCS 个文件）",
+                    )
+                )
+            } catch (e: SecurityException) {
+                freed += budget.freedBytes
+                failed.add(
+                    failure(key, "NO_WRITE_PERMISSION", e.message ?: "没有写入这个目录的权限")
+                )
+            } catch (e: UnsupportedOperationException) {
+                freed += budget.freedBytes
+                failed.add(failure(key, "NOT_SUPPORTED", e.message ?: "这个位置不支持删除"))
+            } catch (e: Exception) {
+                freed += budget.freedBytes
+                failed.add(failure(key, "DELETE_FAILED", e.message ?: e.javaClass.simpleName))
+            }
+        }
+
+        return mapOf(
+            "deleted" to deleted,
+            "failed" to failed,
+            "freedBytes" to freed,
+            "partial" to partial,
+        )
+    }
+
+    private fun failure(uri: String, code: String, message: String): Map<String, String> =
+        mapOf("uri" to uri, "code" to code, "message" to message)
+
+    /**
+     * 递归删一个目录：先删子项，再删目录本身。
+     *
+     * [depth] 从 0 起；`c_<cid>/80/video.m4s` 只到 2，[MAX_DELETE_DEPTH] = 4
+     * 是给异常深的目录留的余量（超了按 PARTIAL 中止，免得把整块存储扫一遍）。
+     */
+    private fun deleteTree(treeUri: Uri, dirUri: Uri, depth: Int, budget: DeleteBudget) {
+        if (depth > MAX_DELETE_DEPTH) {
+            throw DeleteBudgetExceeded("目录层级超过 $MAX_DELETE_DEPTH 层，已中止")
+        }
+        val dirDocId = try {
+            DocumentsContract.getDocumentId(dirUri)
+        } catch (_: Exception) {
+            null
+        } ?: throw UnsupportedOperationException("读不到目录标识")
+
+        for (row in deleteRowsOf(treeUri, dirDocId)) {
+            budget.consume()
+            val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, row.docId)
+            if (row.isDir) {
+                deleteTree(treeUri, childUri, depth + 1, budget)
+            } else {
+                deleteOne(childUri)
+                // 大小**先取后删**：删完就 query 不到了。部分 provider 返回 -1
+                // （读不出大小），那种情况按 0 计 —— 宁少报释放量，不瞎猜。
+                if (row.size > 0) budget.freedBytes += row.size
+            }
+        }
+        deleteOne(dirUri)
+    }
+
+    /** 删一个文档/目录；`false` 或「不支持」都归到 NOT_SUPPORTED。 */
+    private fun deleteOne(uri: Uri) {
+        val ok = try {
+            DocumentsContract.deleteDocument(activity.contentResolver, uri)
+        } catch (_: java.io.FileNotFoundException) {
+            // 已经不在了 = 目的达到（并发删除 / 上次删到一半）。
+            // 这里报错会让用户以为整条没删干净。
+            return
+        }
+        if (!ok) throw UnsupportedOperationException("这个位置不支持删除")
+    }
+
+    private fun deleteRowsOf(treeUri: Uri, docId: String): List<DelRow> {
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+        val rows = mutableListOf<DelRow>()
+        activity.contentResolver
+            .query(childrenUri, DELETE_PROJECTION, null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val id = c.getString(0) ?: continue
+                    val mime = c.getString(1) ?: ""
+                    val size = if (c.isNull(2)) -1L else c.getLong(2)
+                    rows.add(
+                        DelRow(
+                            docId = id,
+                            isDir = mime == DocumentsContract.Document.MIME_TYPE_DIR,
+                            size = size,
+                        )
+                    )
+                }
+            }
+        return rows
+    }
+
+    /** 从 document URI 反推它所属的目录树 URI（`.../tree/<id>/document/<docId>`）。 */
+    private fun treeUriOf(docUri: Uri): Uri? {
+        val authority = docUri.authority ?: return null
+        return try {
+            val treeDocId = DocumentsContract.getTreeDocumentId(docUri)
+            if (treeDocId.isEmpty()) null
+            else DocumentsContract.buildTreeDocumentUri(authority, treeDocId)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 一次删除的记账（文件数上限 + 已释放字节）。 */
+    private class DeleteBudget {
+        var docs = 0
+        var freedBytes = 0L
+
+        fun consume() {
+            docs++
+            if (docs > MAX_DELETE_DOCS) {
+                throw DeleteBudgetExceeded("文件太多（超过 $MAX_DELETE_DOCS 个），只删除了一部分")
+            }
+        }
+    }
+
+    private class DeleteBudgetExceeded(message: String) : Exception(message)
+
+    // -------------------------------------------------------------------------
     // 读小文件（弹幕 XML）
     // -------------------------------------------------------------------------
 
@@ -434,25 +725,36 @@ class BiliCachePlugin(private val activity: Activity) {
     // -------------------------------------------------------------------------
 
     /**
-     * 释放持久化读权限。返回是否真的释放了一次（false = 本来就没授权过）。
+     * 释放持久化权限。返回是否真的释放了一次（false = 本来就没授权过）。
      *
      * 不传参数时用本次会话选过的那个（Dart 侧正常都会传存下来的 URI）。
      * `SecurityException` 吞掉：没授权过就释放是 no-op，不该让「清理」动作报错。
+     *
+     * v2.81.0 起授权是 READ|WRITE：一次 release 带着两个 flag 就够（系统按
+     * 位收），不行再退回只释放 READ（旧版本只授过读的目录）。
      */
     private fun forget(treeUriString: String?): Boolean {
         val uri = treeUriString?.takeIf { it.isNotEmpty() }?.let { Uri.parse(it) }
             ?: lastTreeUri
             ?: return false
-        return try {
-            activity.contentResolver.releasePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION,
-            )
-            if (uri == lastTreeUri) lastTreeUri = null
+        val readWrite = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        val released = try {
+            activity.contentResolver.releasePersistableUriPermission(uri, readWrite)
             true
         } catch (_: Exception) {
-            false
+            try {
+                activity.contentResolver.releasePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+                true
+            } catch (_: Exception) {
+                false
+            }
         }
+        if (released && uri == lastTreeUri) lastTreeUri = null
+        return released
     }
 
     /** 目录树的显示名（DocumentsUI 里那个名字，给页面顶部显示用）。 */
@@ -490,6 +792,14 @@ class BiliCachePlugin(private val activity: Activity) {
             get() = !isDir
     }
 
+    /**
+     * 删除时 query 的一行：文档 ID + 是否目录 + 声明大小。
+     *
+     * 与 [DocRow] 分开是因为投影不同 —— 扫描不带 `COLUMN_SIZE`（它只认名字与
+     * MIME，多取一列对某些 provider 是纯开销），删除要拿它算「释放了多少」。
+     */
+    private data class DelRow(val docId: String, val isDir: Boolean, val size: Long)
+
     companion object {
         private const val CHANNEL = "bili_whitelist/bili_cache"
 
@@ -500,6 +810,13 @@ class BiliCachePlugin(private val activity: Activity) {
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
             DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+
+        /** 删除用的投影（多一列大小，算释放量）。 */
+        private val DELETE_PROJECTION = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
         )
 
         private const val ENTRY_JSON = "entry.json"
@@ -521,5 +838,17 @@ class BiliCachePlugin(private val activity: Activity) {
 
         /** readText 的默认 / 最大上限（弹幕 XML 通常几十 KB ~ 几 MB）。 */
         private const val MAX_TEXT_BYTES = 8L * 1024 * 1024
+
+        /** 删除的目录层级上限（正常只到 2；超过 4 层按 PARTIAL 中止）。 */
+        private const val MAX_DELETE_DEPTH = 4
+
+        /**
+         * 单次（每个目录）最多删多少个文档。
+         *
+         * 3000 是「一个 c_<cid> 目录 ~5 个文件 × 几百集」的量级上限：正常情况下
+         * 远远用不到，真撞上了说明用户选了个巨大的目录树 —— 那种情况删一半就
+         * 停下、如实回 PARTIAL，比闷头删几万个文件（用户以为卡死）安全。
+         */
+        private const val MAX_DELETE_DOCS = 3000
     }
 }

@@ -1,4 +1,4 @@
-/// 本地缓存视频页（v2.80.0）：播放 **B 站安卓客户端下载**的缓存视频。
+/// 本地缓存视频页（v2.80.0）：播放 / 管理 **B 站安卓客户端下载**的缓存视频。
 ///
 /// ## 和「离线缓存」页不是一件事
 /// - `offline_page.dart`：本 App 自己下载的缓存（`DownloadManager` 私有目录，
@@ -17,12 +17,26 @@
 /// 授权走 SAF 的**持久化读权限**（原生 `takePersistableUriPermission`）：URI 在
 /// App 重启后仍可读，所以「杀掉重开 → 目录与列表还在」是设计保证，不是巧合
 /// （上次结果另存 `bili_cache:last_scan`，进来先秒显、要最新点「重新扫描」）。
+///
+/// ## 删除（v2.81.0）
+/// 两个粒度，作用范围在确认弹窗里写死，不做含糊的「删除」：
+/// - **这一集** = `c_<cid>` 目录（`video.m4s` / `audio.m4s` / `entry.json` /
+///   `danmaku.xml` 一起删）；
+/// - **整个视频** = avid 目录（含**全部分 P**）。
+///
+/// 删除入口只挂在列表项上（⋮ 菜单），且只在「扫描结果里带了这个目录 URI」时
+/// 才出现 —— 老版本存下的 `last_scan` 没有这两个字段，那就干脆不显示入口，
+/// 而不是给一个点了必然失败的按钮。
+///
+/// **不做「清空全部」**：一次误触就是几百集一起没，代价太大；要清空就一集一集
+/// 删（每集都有二次确认）。
 library;
 
 import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../cache/download_manager.dart' show fmtBytes;
 import '../models/danmaku.dart';
 import '../models/whitelist_video.dart';
 import '../services/bili_cache_service.dart';
@@ -42,6 +56,14 @@ const Key kBiliCachePickDirKey = Key('bili-cache-pick-dir');
 
 /// 「重新扫描」按钮的 key。
 const Key kBiliCacheRescanKey = Key('bili-cache-rescan');
+
+/// 组头「⋮」菜单的 key（单 P 的两种删除都挂在这里）。
+Key biliCacheGroupMenuKey(String dirName) =>
+    ValueKey('bili-cache-group-menu#$dirName');
+
+/// 分 P 行「⋮」菜单的 key。
+Key biliCachePartMenuKey(String dirName) =>
+    ValueKey('bili-cache-part-menu#$dirName');
 
 /// AppBar 标题。
 const String kBiliCachePageTitle = '本地缓存视频';
@@ -119,7 +141,8 @@ class BiliCachePage extends StatefulWidget {
 }
 
 class _BiliCachePageState extends State<BiliCachePage> {
-  late final BiliCacheService _service = widget.service ?? const BiliCacheService();
+  late final BiliCacheService _service =
+      widget.service ?? BiliCacheService(store: _store);
   late final BiliCacheStore _store = widget.store ?? const BiliCacheStore();
 
   List<BiliCacheEntry> _entries = const [];
@@ -130,6 +153,14 @@ class _BiliCachePageState extends State<BiliCachePage> {
 
   /// 正在选目录 / 扫描 / 读弹幕：期间按钮置灰（这些动作各要几百毫秒以上）。
   bool _busy = false;
+
+  /// 正在删除的目录 URI（`c_*` / avid）：对应行置灰 + 转圈。
+  ///
+  /// 用集合而不是一个 bool：删除是按目录的，置灰只该落在正在删的那一行上
+  /// （整组删时是组头，单集删时是那一行）。
+  final Set<String> _deletingUris = {};
+
+  bool get _deleting => _deletingUris.isNotEmpty;
 
   /// 最近一次扫描失败的原因（只在列表为空时占满正文；有列表时走提示条）。
   String? _error;
@@ -165,9 +196,13 @@ class _BiliCachePageState extends State<BiliCachePage> {
     }
   }
 
-  void _showSnack(String message, {SnackKind kind = SnackKind.info}) {
+  void _showSnack(
+    String message, {
+    SnackKind kind = SnackKind.info,
+    Duration? duration,
+  }) {
     if (!mounted) return;
-    AppSnack.show(context, message, kind: kind);
+    AppSnack.show(context, message, kind: kind, duration: duration);
   }
 
   // ---------------------------------------------------------------------------
@@ -175,7 +210,7 @@ class _BiliCachePageState extends State<BiliCachePage> {
   // ---------------------------------------------------------------------------
 
   Future<void> _pickDir() async {
-    if (_busy) return;
+    if (_busy || _deleting) return;
     setState(() => _busy = true);
     final result = await _service.pickDir();
     if (!mounted) return;
@@ -208,7 +243,7 @@ class _BiliCachePageState extends State<BiliCachePage> {
       await _pickDir();
       return;
     }
-    if (_busy) return;
+    if (_busy || _deleting) return;
     setState(() => _busy = true);
     final result = await _service.scan(uri);
     if (!mounted) return;
@@ -248,7 +283,7 @@ class _BiliCachePageState extends State<BiliCachePage> {
   /// 读完再进页面才能保证「一进就有弹幕」；失败就当没有本地弹幕（播放页会退到
   /// 在线拉取，有网时照旧）。
   Future<void> _openEntry(BiliCacheEntry entry) async {
-    if (_busy) return;
+    if (_busy || _deleting) return;
     setState(() => _busy = true);
     var danmaku = const <Danmaku>[];
     final danmakuUri = entry.danmakuUri;
@@ -296,6 +331,163 @@ class _BiliCachePageState extends State<BiliCachePage> {
   }
 
   // ---------------------------------------------------------------------------
+  // 删除（v2.81.0）
+  // ---------------------------------------------------------------------------
+
+  /// 二次确认 → 删这一集（`c_<cid>` 目录，连同里面的四个文件）。
+  Future<void> _confirmDeleteEntry(BiliCacheEntry e) async {
+    if (_busy || _deleting) return;
+    final uri = e.entryDirUri;
+    if (uri == null || uri.isEmpty) {
+      _showSnack('这条缓存没有删除入口，先「重新扫描」再试', kind: SnackKind.error);
+      return;
+    }
+    final n = e.pageIndex + 1;
+    final part = e.part.isNotEmpty ? e.part : e.title;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('删除这一集'),
+        content: Text(
+          '会删除《${e.title}》第 $n 集（$part）的整个缓存目录：\n'
+          'video.m4s / audio.m4s / entry.json / danmaku.xml 都会一起删掉。\n\n'
+          '删除后不可恢复。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, true),
+            child: Text('删除', style: TextStyle(color: kError)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await _runDelete(uri: uri, entry: e, episodeCount: 1);
+  }
+
+  /// 二次确认 → 删整个视频（avid 目录，含全部分 P）。
+  ///
+  /// 文案里必须点明「全部分 P（共 N 集）」：这个动作比单集删除大一个量级，
+  /// 用户可能只想删一集却点到这里 —— 写清集数是最后一道防线。
+  Future<void> _confirmDeleteGroup(BiliCacheGroup g) async {
+    if (_busy || _deleting) return;
+    final uri = g.first.groupDirUri;
+    if (uri == null || uri.isEmpty) {
+      _showSnack('这个视频没有可删除的目录，先「重新扫描」再试', kind: SnackKind.error);
+      return;
+    }
+    final count = g.parts.length;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('删除整个视频'),
+        content: Text(
+          '会删除这个视频的全部分 P（共 $count 集）及其所有文件，不可恢复。\n\n'
+          '《${g.first.title}》\n'
+          '每一集的 video.m4s / audio.m4s / entry.json / danmaku.xml 都会删掉。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, true),
+            child: Text('全部删除', style: TextStyle(color: kError)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await _runDelete(uri: uri, episodeCount: count);
+  }
+
+  /// 真正执行删除（单集 / 整组共用），并同步内存列表与 `last_scan`。
+  ///
+  /// [entry] 非空 = 删单集（用 `deleteEntry`）；空 = 删整组（用 `deleteGroup`）。
+  Future<void> _runDelete({
+    required String uri,
+    BiliCacheEntry? entry,
+    required int episodeCount,
+  }) async {
+    if (_deletingUris.contains(uri)) return;
+    setState(() => _deletingUris.add(uri));
+    final result = entry != null
+        ? await _service.deleteEntry(entry)
+        : await _service.deleteGroup(uri);
+
+    // 收尾（摘条目 + 刷新 last_scan）交给服务层做一次，页面只负责 setState。
+    var remaining = _entries;
+    final treeUri = _treeUri;
+    if (treeUri != null) {
+      remaining = await _service.applyDelete(
+        entries: _entries,
+        result: result,
+        treeUri: treeUri,
+        dirName: _dirName,
+        truncated: _truncated,
+        entryDirUri: entry?.entryDirUri,
+        groupDirUri: entry == null ? uri : null,
+      );
+    } else if (result.deletedCount > 0) {
+      // 没有树 URI 时（几乎不会发生）至少把列表对齐，别让删掉的还挂在上面
+      remaining = remainingAfterDelete(
+        _entries,
+        entryDirUri: entry?.entryDirUri,
+        groupDirUri: entry == null ? uri : null,
+      );
+    }
+    if (!mounted) return;
+    setState(() {
+      _deletingUris.remove(uri);
+      _entries = remaining;
+    });
+    _announceDelete(result, episodeCount, remaining.isEmpty);
+  }
+
+  /// 删除结果提示：成功报「删了几集、释放多少」，失败逐条列原因。
+  ///
+  /// **失败绝不算进成功数**，也不显示成「已删除」—— 用户以为删掉了、
+  /// 实际文件还在，比多看一行错误糟糕得多（[AppSnack] 的错误档同样不受
+  /// 「界面提示」开关控制）。
+  void _announceDelete(
+    BiliCacheDeleteResult result,
+    int episodeCount,
+    bool empty,
+  ) {
+    if (!result.isOk) {
+      _showSnack(result.error ?? '删除失败', kind: SnackKind.error);
+      return;
+    }
+    final freed = result.freedBytes > 0 ? '，释放 ${fmtBytes(result.freedBytes)}' : '';
+    if (result.hasFailures) {
+      final ok = result.deletedCount > 0;
+      final head = ok
+          ? '已删除 $episodeCount 集$freed，另有 ${result.failures.length} 项失败：'
+          : '删除失败：';
+      // 只列前三条：SnackBar 里再多就看不完了（其余用「等 N 项」收口）
+      final lines = result.failures.take(3).map((f) => '· ${f.message}').join('\n');
+      final more =
+          result.failures.length > 3 ? '\n· 等 ${result.failures.length} 项' : '';
+      _showSnack(
+        '$head\n$lines$more',
+        kind: SnackKind.error,
+        duration: const Duration(seconds: 6),
+      );
+      return;
+    }
+    if (result.deletedCount == 0) {
+      _showSnack('没有删除任何文件（目录可能已经不在了）', kind: SnackKind.error);
+      return;
+    }
+    _showSnack('已删除 $episodeCount 集$freed${empty ? '，目录已清空' : ''}');
+  }
+
+  // ---------------------------------------------------------------------------
   // 构建
   // ---------------------------------------------------------------------------
 
@@ -308,7 +500,9 @@ class _BiliCachePageState extends State<BiliCachePage> {
         actions: [
           IconButton(
             tooltip: '重新扫描',
-            onPressed: (_busy || _treeUri == null) ? null : () => _scan(),
+            onPressed: (_busy || _deleting || _treeUri == null)
+                ? null
+                : () => _scan(),
             icon: const Icon(Icons.refresh),
           ),
         ],
@@ -317,9 +511,9 @@ class _BiliCachePageState extends State<BiliCachePage> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           _buildHeader(theme),
-          // 扫描 / 读弹幕要几百毫秒到几秒：给一条细进度条，别让用户以为点空了
-          // （高度 2 是刻意的，不挤压列表）
-          if (_busy) const LinearProgressIndicator(minHeight: 2),
+          // 扫描 / 读弹幕 / 删除要几百毫秒到几秒：给一条细进度条，别让用户以为
+          // 点空了（高度 2 是刻意的，不挤压列表）
+          if (_busy || _deleting) const LinearProgressIndicator(minHeight: 2),
           const Divider(height: 1),
           Expanded(child: _buildBody(theme)),
         ],
@@ -340,7 +534,7 @@ class _BiliCachePageState extends State<BiliCachePage> {
               Expanded(
                 child: OutlinedButton.icon(
                   key: kBiliCachePickDirKey,
-                  onPressed: _busy ? null : _pickDir,
+                  onPressed: (_busy || _deleting) ? null : _pickDir,
                   icon: const Icon(Icons.folder_open_outlined, size: 18),
                   label: const Text('选择缓存目录'),
                 ),
@@ -349,7 +543,9 @@ class _BiliCachePageState extends State<BiliCachePage> {
               Expanded(
                 child: OutlinedButton.icon(
                   key: kBiliCacheRescanKey,
-                  onPressed: (_busy || _treeUri == null) ? null : () => _scan(),
+                  onPressed: (_busy || _deleting || _treeUri == null)
+                      ? null
+                      : () => _scan(),
                   icon: const Icon(Icons.refresh, size: 18),
                   label: const Text('重新扫描'),
                 ),
@@ -455,6 +651,7 @@ class _BiliCachePageState extends State<BiliCachePage> {
             ],
           ),
         ),
+        _buildGroupTrailing(theme, g),
       ],
     );
     if (!g.isMulti) {
@@ -494,7 +691,7 @@ class _BiliCachePageState extends State<BiliCachePage> {
       key: ValueKey('bili-cache-part#${e.dirName}'),
       dense: true,
       contentPadding: EdgeInsets.zero,
-      onTap: () => _openEntry(e),
+      onTap: _deleting ? null : () => _openEntry(e),
       leading: Icon(
         Icons.videocam_outlined,
         size: 20,
@@ -506,7 +703,78 @@ class _BiliCachePageState extends State<BiliCachePage> {
         style: theme.textTheme.bodyMedium,
       ),
       subtitle: meta.isEmpty ? null : Text(meta, style: theme.textTheme.bodySmall),
-      trailing: const Icon(Icons.play_circle_outline, size: 20),
+      trailing: _buildPartTrailing(e),
     );
   }
+
+  /// 组头右侧的 ⋮：整组删除；单 P 的组头额外提供「删除这一集」。
+  ///
+  /// 没有可删的目录（老版本 `last_scan` / provider 没给）时**整个菜单都不出现**
+  /// —— 给一个点了必然失败的入口，比没有入口更糟。
+  Widget _buildGroupTrailing(ThemeData theme, BiliCacheGroup g) {
+    final groupUri = g.first.groupDirUri;
+    final entryUri = g.first.entryDirUri;
+    if (groupUri != null && _deletingUris.contains(groupUri)) {
+      return _deletingSpinner();
+    }
+    final items = <PopupMenuEntry<String>>[
+      if (!g.isMulti && entryUri != null && entryUri.isNotEmpty)
+        const PopupMenuItem<String>(value: 'entry', child: Text('删除这一集')),
+      if (groupUri != null && groupUri.isNotEmpty)
+        const PopupMenuItem<String>(value: 'group', child: Text('删除整个视频')),
+    ];
+    if (items.isEmpty) return const SizedBox.shrink();
+    return PopupMenuButton<String>(
+      key: biliCacheGroupMenuKey(g.first.dirName),
+      tooltip: '更多',
+      icon: const Icon(Icons.more_vert, size: 20),
+      onSelected: (value) {
+        if (value == 'group') {
+          _confirmDeleteGroup(g);
+        } else if (value == 'entry') {
+          _confirmDeleteEntry(g.first);
+        }
+      },
+      itemBuilder: (_) => items,
+    );
+  }
+
+  /// 分 P 行右侧：播放图标 + ⋮（只有「删除这一集」）。
+  ///
+  /// 老数据没有 `entryDirUri` → 只留原来那个播放图标，不显示删除入口。
+  Widget _buildPartTrailing(BiliCacheEntry e) {
+    final uri = e.entryDirUri;
+    if (uri == null || uri.isEmpty) {
+      return const Icon(Icons.play_circle_outline, size: 20);
+    }
+    if (_deletingUris.contains(uri)) return _deletingSpinner();
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Icon(Icons.play_circle_outline, size: 20),
+        PopupMenuButton<String>(
+          key: biliCachePartMenuKey(e.dirName),
+          tooltip: '更多',
+          padding: EdgeInsets.zero,
+          icon: const Icon(Icons.more_vert, size: 20),
+          onSelected: (value) {
+            if (value == 'entry') _confirmDeleteEntry(e);
+          },
+          itemBuilder: (_) => const [
+            PopupMenuItem<String>(value: 'entry', child: Text('删除这一集')),
+          ],
+        ),
+      ],
+    );
+  }
+
+  /// 删除中：该行右侧换成小转圈（比整行置灰更明确「正在处理这一条」）。
+  Widget _deletingSpinner() => const SizedBox(
+        width: 24,
+        height: 24,
+        child: Padding(
+          padding: EdgeInsets.all(3),
+          child: CircularProgressIndicator(strokeWidth: 2),
+        ),
+      );
 }
