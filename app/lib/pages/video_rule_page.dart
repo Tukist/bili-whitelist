@@ -221,11 +221,17 @@ class _VideoRulePageState extends State<VideoRulePage> {
   List<VideoRule>? _rules;
   bool _importing = false;
 
+  /// 一键同步是否在跑（同步中按钮转圈 + 禁用重复点击）。
+  bool _syncing = false;
+
   /// 上次填过的索引地址（对话框预填；读不到就是空串）。
   String _savedIndexUrl = '';
 
   /// 上次索引同步时间（ISO；null = 没同步过，对话框里显示「未同步」）。
   String? _lastSyncAt;
+
+  /// 上次同步失败的原因（v2.87.0；null = 没有失败记录）。
+  ({String at, String message})? _lastError;
 
   VideoRuleStore get _store => widget.store ?? VideoRuleStore.instance;
   FileImportService get _file => widget.fileImport ?? const FileImportService();
@@ -247,12 +253,64 @@ class _VideoRulePageState extends State<VideoRulePage> {
     final list = await _store.getAll();
     final savedUrl = await _index.loadSavedUrl();
     final lastSync = await _index.loadLastSync();
+    final lastError = await _index.loadLastError();
     if (!mounted) return;
     setState(() {
       _rules = list;
       _savedIndexUrl = savedUrl;
       _lastSyncAt = lastSync?.at;
+      _lastError = lastError;
     });
+  }
+
+  // ==================== 一键同步（v2.87.0） ====================
+
+  /// 显眼的一键同步：AppBar 按钮 / 顶部失败行共用这一条路径。
+  ///
+  /// - 地址为空（老用户 / 刚升级 / 手动清空）→ 先播种默认地址（内置仓库）；
+  /// - 同步中禁用重复点击；
+  /// - 成功 SnackBar「规则已同步：新增 X / 更新 Y / 跳过 Z」；
+  /// - 失败 SnackBar 带原因 + 「重试」，同时顶部常驻失败行（失败不静默）。
+  Future<void> _syncNow() async {
+    if (_syncing || _importing) return;
+    var url = _savedIndexUrl.trim();
+    if (url.isEmpty) {
+      try {
+        await _index.seedDefaultIndexUrlIfNeeded();
+        url = (await _index.loadSavedUrl()).trim();
+      } catch (_) {
+        url = '';
+      }
+      if (url.isEmpty) url = kDefaultVideoRuleIndexUrl;
+      if (mounted) setState(() => _savedIndexUrl = url);
+    }
+    if (!mounted) return;
+    setState(() => _syncing = true);
+    try {
+      final result = await _index.fetchIndex(url: url);
+      if (!mounted) return;
+      await _load();
+      if (!mounted) return;
+      if (result.ok) {
+        AppSnack.show(
+          context,
+          '规则已同步：新增 ${result.added} / 更新 ${result.updated} / '
+          '跳过 ${result.skipped}',
+        );
+      } else {
+        AppSnack.show(
+          context,
+          '同步失败：${result.fatalError ?? '未知错误'}',
+          kind: SnackKind.error,
+          action: SnackBarAction(
+            label: '重试',
+            onPressed: () => unawaited(_syncNow()),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _syncing = false);
+    }
   }
 
   // ==================== 导入 ====================
@@ -454,21 +512,33 @@ class _VideoRulePageState extends State<VideoRulePage> {
         title: const Text('视频源'),
         actions: [
           IconButton(
+            key: const ValueKey('video-rule-sync'),
+            tooltip: '同步规则',
+            onPressed: (_syncing || _importing) ? null : () => unawaited(_syncNow()),
+            icon: _syncing
+                ? const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.sync),
+          ),
+          IconButton(
             key: const ValueKey('video-rule-import-clipboard'),
             tooltip: '从剪贴板导入',
-            onPressed: _importing ? null : _importFromClipboard,
+            onPressed: (_importing || _syncing) ? null : _importFromClipboard,
             icon: const Icon(Icons.content_paste_go),
           ),
           IconButton(
             key: const ValueKey('video-rule-import-file'),
             tooltip: '从文件导入',
-            onPressed: _importing ? null : _importFromFile,
+            onPressed: (_importing || _syncing) ? null : _importFromFile,
             icon: const Icon(Icons.folder_open),
           ),
           PopupMenuButton<String>(
             key: const ValueKey('video-rule-menu'),
             tooltip: '更多',
-            enabled: !_importing,
+            enabled: !_importing && !_syncing,
             onSelected: (value) {
               if (value == 'index') unawaited(_updateFromIndex());
             },
@@ -576,6 +646,38 @@ class _VideoRulePageState extends State<VideoRulePage> {
             key: const ValueKey('video-rule-auto-sync-hint'),
             style: kTypeBodyS.copyWith(color: kInkGray50),
           ),
+          if (_syncing) ...[
+            const SizedBox(height: kSpace4),
+            Row(
+              children: [
+                const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                const SizedBox(width: kSpace8),
+                Text(
+                  '正在同步…',
+                  key: const ValueKey('video-rule-syncing'),
+                  style: kTypeBodyS.copyWith(color: kInkGray50),
+                ),
+              ],
+            ),
+          ],
+          if (_lastError != null) ...[
+            const SizedBox(height: kSpace4),
+            InkWell(
+              key: const ValueKey('video-rule-last-error'),
+              onTap: _syncing ? null : () => unawaited(_syncNow()),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 2),
+                child: Text(
+                  '上次同步失败：${_lastError!.message}（点此重试）',
+                  style: kTypeBodyS.copyWith(color: kError),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );

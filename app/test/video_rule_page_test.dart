@@ -2,6 +2,7 @@
 //
 // 存储用真 [VideoRuleStore]（SharedPreferences mock），导入通道用 mock
 // method channel（与 book_source_page_test 同一套写法）。
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -83,17 +84,30 @@ class _FakeIndexService extends VideoRuleIndexService {
   });
 
   final String savedUrl;
-  final VideoRuleIndexResult result;
+  VideoRuleIndexResult result;
   final Future<void> Function(String url)? onFetch;
 
   /// 页面实际调了几次、用的什么地址。
   final List<String> fetchedUrls = [];
+
+  /// 播种调用次数 + 当前「上次失败」记录（页面顶部失败行用）。
+  int seedCalls = 0;
+  ({String at, String message})? lastError;
+
+  @override
+  Future<bool> seedDefaultIndexUrlIfNeeded() async {
+    seedCalls++;
+    return super.seedDefaultIndexUrlIfNeeded();
+  }
 
   @override
   Future<String> loadSavedUrl() async => savedUrl;
 
   @override
   Future<({String at, String summary})?> loadLastSync() async => null;
+
+  @override
+  Future<({String at, String message})?> loadLastError() async => lastError;
 
   @override
   Future<VideoRuleIndexResult> fetchIndex({
@@ -104,6 +118,14 @@ class _FakeIndexService extends VideoRuleIndexService {
   }) async {
     fetchedUrls.add(url);
     await onFetch?.call(url);
+    if (result.fatalError != null) {
+      lastError = (
+        at: DateTime.now().toIso8601String(),
+        message: result.fatalError!,
+      );
+    } else {
+      lastError = null;
+    }
     return result;
   }
 }
@@ -446,5 +468,112 @@ void main() {
     expect(text, contains('内置 0 条 / 仓库 2 条'));
     expect(text, contains('上次同步：未同步'));
     expect(tester.takeException(), isNull, reason: '360dp 不溢出');
+  });
+
+  // ==================== v2.87.0：一键同步 + 失败可见 ====================
+
+  testWidgets('AppBar 一键同步：空地址先播种默认仓库，成功提示新增/更新/跳过',
+      (tester) async {
+    final fake = _FakeIndexService(
+      savedUrl: '',
+      result: const VideoRuleIndexResult(
+        added: 2,
+        updated: 1,
+        skipped: 3,
+        total: 4,
+      ),
+      onFetch: (url) async {
+        await VideoRuleStore().upsertAll([
+          parseVideoRule(_ruleJson(
+            name: '同步源',
+            baseUrl: 'https://sync.example/',
+          )),
+        ]);
+      },
+    );
+    await _pump(tester, indexService: fake, narrow: true);
+
+    expect(find.byKey(const ValueKey('video-rule-sync')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('video-rule-sync')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    expect(fake.seedCalls, 1);
+    expect(fake.fetchedUrls, [kDefaultVideoRuleIndexUrl]);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString(kVideoRuleIndexUrlKey), kDefaultVideoRuleIndexUrl);
+    expect(prefs.getBool(kVideoRuleIndexSeededV2Key), isTrue);
+    expect(
+      find.textContaining('规则已同步：新增 2 / 更新 1 / 跳过 3'),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull, reason: '360dp 不溢出');
+  });
+
+  testWidgets('同步中禁用重复点击，并显示「正在同步…」', (tester) async {
+    final gate = Completer<void>();
+    final fake = _FakeIndexService(
+      savedUrl: 'https://index.example/index.json',
+      result: const VideoRuleIndexResult(added: 1, total: 1),
+      onFetch: (url) async {
+        await gate.future;
+      },
+    );
+    await _pump(tester, indexService: fake);
+
+    await tester.tap(find.byKey(const ValueKey('video-rule-sync')));
+    await tester.pump();
+
+    expect(find.text('正在同步…'), findsOneWidget);
+    final button = tester.widget<IconButton>(
+      find.byKey(const ValueKey('video-rule-sync')),
+    );
+    expect(button.onPressed, isNull, reason: '同步中按钮禁用');
+    await tester.tap(
+      find.byKey(const ValueKey('video-rule-sync')),
+      warnIfMissed: false,
+    );
+    await tester.pump();
+    expect(fake.fetchedUrls, hasLength(1), reason: '重复点击不会发第二次请求');
+
+    gate.complete();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.text('正在同步…'), findsNothing);
+    expect(fake.fetchedUrls, hasLength(1));
+  });
+
+  testWidgets('同步失败：SnackBar 带原因与重试，顶部失败行可点重试', (tester) async {
+    final fake = _FakeIndexService(
+      savedUrl: 'https://index.example/index.json',
+      result: const VideoRuleIndexResult(
+        fatalError: '直连与镜像均失败：服务器返回 HTTP 404',
+      ),
+    );
+    await _pump(tester, indexService: fake);
+
+    await tester.tap(find.byKey(const ValueKey('video-rule-sync')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    expect(
+      find.text('同步失败：直连与镜像均失败：服务器返回 HTTP 404'),
+      findsOneWidget,
+    );
+    expect(find.widgetWithText(SnackBarAction, '重试'), findsOneWidget);
+    expect(find.byKey(const ValueKey('video-rule-last-error')), findsOneWidget);
+    expect(
+      find.textContaining('上次同步失败：直连与镜像均失败：服务器返回 HTTP 404（点此重试）'),
+      findsOneWidget,
+    );
+
+    // 点顶部失败行重试 → 这次成功
+    fake.result = const VideoRuleIndexResult(added: 5, total: 5);
+    await tester.tap(find.byKey(const ValueKey('video-rule-last-error')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(fake.fetchedUrls, hasLength(2));
+    expect(find.textContaining('规则已同步：新增 5 / 更新 0 / 跳过 0'), findsOneWidget);
+    expect(find.byKey(const ValueKey('video-rule-last-error')), findsNothing);
   });
 }

@@ -47,6 +47,41 @@ const String kVideoRuleIndexUrlKey = 'video_rules:index_url';
 /// 内置仓库」这个选择永远存不下来。
 const String kVideoRuleIndexSeededKey = 'video_rules:index_seeded';
 
+/// 默认地址播种的**第二版**标记（v2.87.0）。
+///
+/// 老版本里有用户因为网络失败 / 手动清空导致 `index_url` 是空的，升级后
+/// 希望给一次默认地址；但已经播种过 v2 的用户清空后仍然不再回填。
+/// 判定只用这一个 key：`seeded_v2` 未设且 `index_url` 为空 → 写一次默认值。
+const String kVideoRuleIndexSeededV2Key = 'video_rules:index_seeded_v2';
+
+/// 用户选的下载镜像（前缀模板；空 / 缺省 = 直连）。v2.87.0。
+///
+/// 与书源索引的 `reader:index_mirror` 同语义：模板含 `<url>` 就地替换，
+/// 否则当**前缀**拼在地址前面。当前没有专门的设置页，读取时仅当目标地址是
+/// GitHub 域（[isVideoRuleMirrorableUrl]）才会套上去。
+const String kVideoRuleIndexMirrorKey = 'video_rules:index_mirror';
+
+/// 上次**成功下载**时用的镜像前缀（v2.87.0）：下次优先试它，省得每次都从
+/// 头试公共镜像。直连成功时删掉这个 key。
+const String kVideoRuleIndexLastMirrorKey = 'video_rules:index_last_mirror';
+
+/// 上次同步失败的原因（v2.87.0）：单 key JSON `{"at": ISO, "message": "…"}`。
+/// 成功时清空（删 key），失败时写。
+const String kVideoRuleIndexLastErrorKey = 'video_rules:index_last_error';
+
+/// 公共 GitHub 加速前缀（v2.87.0，模板写法照 `book_rule/index_mirror.dart`）。
+///
+/// 顺序即尝试顺序：gh-proxy.com → ghfast.top → ghproxy.net。都是第三方公益
+/// 代理，随时可能失效，所以直连永远是最后一个候选（[videoRuleIndexCandidates]）。
+const List<String> kPublicVideoRuleMirrorPrefixes = <String>[
+  'https://gh-proxy.com/<url>',
+  'https://ghfast.top/<url>',
+  'https://ghproxy.net/<url>',
+];
+
+/// 单个索引最多尝试的候选数（镜像最多 2 个 + 直连兜底，共 3 个）。
+const int kMaxVideoRuleIndexAttempts = 3;
+
 /// 内置默认规则仓库（O2）：与 Kazumi 用的是同一个仓库。
 ///
 /// Kazumi 的规则仓库根是 `https://raw.githubusercontent.com/Predidit/KazumiRules/main/`，
@@ -61,8 +96,8 @@ const String kDefaultVideoRuleIndexUrl =
 /// 上次同步的时间 + 摘要（JSON：`{"at": ISO, "summary": "…"}`）。
 const String kVideoRuleIndexLastSyncKey = 'video_rules:index_last_sync';
 
-/// 连接 / 等响应头 / 两包之间的超时（与书源索引下载同口径）。
-const Duration kVideoRuleIndexTimeout = Duration(seconds: 15);
+/// 连接 / 等响应头 / 两包之间的超时（每个候选地址 20 秒，v2.87.0）。
+const Duration kVideoRuleIndexTimeout = Duration(seconds: 20);
 
 /// 启动时自动检查规则索引的节流间隔（O2：每天最多一次）。
 const Duration kVideoRuleIndexAutoSyncInterval = Duration(hours: 24);
@@ -90,6 +125,100 @@ bool isVideoRuleIndexSyncDue({
 /// 抓索引用的 UA（与 App 其它索引下载一致）。
 const String kVideoRuleIndexUA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
     'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+
+/// 这个地址能不能套镜像前缀（v2.87.0）：**只认 GitHub 域**。
+///
+/// 规则索引与规则文件大多放在 `raw.githubusercontent.com` / `github.com`；
+/// 普通站点（用户自建索引、测试里的 example 域）前面加代理前缀只会得到 404，
+/// 所以这里判据故意保守：`github.com` 或 `githubusercontent.com` 及其子域。
+bool isVideoRuleMirrorableUrl(String url) {
+  final uri = Uri.tryParse(url.trim());
+  if (uri == null) return false;
+  if (uri.scheme != 'http' && uri.scheme != 'https') return false;
+  final host = uri.host.toLowerCase();
+  return host == 'github.com' ||
+      host.endsWith('.github.com') ||
+      host == 'githubusercontent.com' ||
+      host.endsWith('.githubusercontent.com');
+}
+
+/// 一个索引地址该试的候选（纯函数；顺序 = 重试顺序）。
+///
+/// ## 顺序
+/// 1. 用户选的镜像（`video_rules:index_mirror`，空 = 不单独试，由公共镜像
+///    顶上）→ 2. 上次成功用过的镜像（`index_last_mirror`，下次优先，省得
+///    每次都从头试）→ 3. 公共镜像（[kPublicVideoRuleMirrorPrefixes]）→
+///    4. **直连兜底**（永远是最后一个）。
+///
+/// ## 上限与边界
+/// - 非 GitHub 域（[isVideoRuleMirrorableUrl] 为 false）→ 只有直连一条，
+///   **绝不把镜像套到普通域名上**；
+/// - 单个索引最多 [kMaxVideoRuleIndexAttempts] 个候选（镜像最多 2 个 + 直连）；
+/// - 镜像前缀按 [applyVideoRuleIndexMirror] 的规则套用，去重后保序。
+List<String> videoRuleIndexCandidates(
+  String url, {
+  String selected = '',
+  String last = '',
+}) =>
+    [
+      for (final entry in _mirrorCandidates(url, selected: selected, last: last))
+        entry.url,
+    ];
+
+/// 候选 + 对应的前缀（内部用：成功后要把前缀记到 `index_last_mirror`）。
+List<({String prefix, String url})> _mirrorCandidates(
+  String url, {
+  String selected = '',
+  String last = '',
+  String explicit = '',
+}) {
+  final target = url.trim();
+  if (target.isEmpty) return const [];
+
+  // 显式传入 mirrorPrefix（旧调用方 / 单测的强制覆盖）：保持旧行为，
+  // 不再做域限制，但直连仍作为兜底。
+  final forced = explicit.trim();
+  if (forced.isNotEmpty) {
+    final mirrored = applyVideoRuleIndexMirror(target, forced);
+    final out = <({String prefix, String url})>[
+      (prefix: forced, url: mirrored),
+      if (mirrored != target) (prefix: '', url: target),
+    ];
+    return out.length > kMaxVideoRuleIndexAttempts
+        ? out.sublist(0, kMaxVideoRuleIndexAttempts)
+        : out;
+  }
+
+  // 非 GitHub 域：不套镜像，只有直连
+  if (!isVideoRuleMirrorableUrl(target)) {
+    return [(prefix: '', url: target)];
+  }
+
+  final prefixes = <String>[];
+  void add(String raw) {
+    final p = raw.trim();
+    if (p.isEmpty) return;
+    if (!prefixes.contains(p)) prefixes.add(p);
+  }
+
+  add(selected);
+  add(last);
+  for (final p in kPublicVideoRuleMirrorPrefixes) {
+    add(p);
+  }
+
+  final out = <({String prefix, String url})>[];
+  for (final p in prefixes) {
+    // 给直连留一个位置：镜像最多 kMaxVideoRuleIndexAttempts - 1 个
+    if (out.length >= kMaxVideoRuleIndexAttempts - 1) break;
+    final mirrored = applyVideoRuleIndexMirror(target, p);
+    if (mirrored == target) continue;
+    if (out.any((e) => e.url == mirrored)) continue;
+    out.add((prefix: p, url: mirrored));
+  }
+  out.add((prefix: '', url: target)); // 直连兜底（永远是最后一个）
+  return out;
+}
 
 /// 一次索引更新的结果。
 class VideoRuleIndexResult {
@@ -162,38 +291,104 @@ class VideoRuleIndexService {
   /// 拉 [url] 并合并进本机（**永不抛**）。
   ///
   /// [mirrorPrefix] 只用于**索引与规则文件**的下载地址改写（公共加速前缀 /
-  /// `<url>` 模板）；规则本身请求的站点不受影响。空串 = 直连。
+  /// `<url>` 模板）；规则本身请求的站点不受影响。空串 = 自动候选（用户选的
+  /// 镜像 → 上次成功的镜像 → 公共镜像 → 直连兜底，只对 GitHub 域生效）。
+  /// 显式传入非空值是强制的旧行为（测试 / 调用方覆盖）。
   Future<VideoRuleIndexResult> fetchIndex({
     required String url,
     String mirrorPrefix = '',
     int maxRules = VideoRuleStore.maxRules,
     VideoRuleStore? store,
   }) async {
+    final outcome = await _fetchIndexInternal(
+      url: url,
+      mirrorPrefix: mirrorPrefix,
+      maxRules: maxRules,
+      store: store,
+    );
+    final result = outcome.result;
+    if (result.fatalError != null) {
+      await _rememberError(result.fatalError!);
+    } else {
+      await _clearError();
+      await _rememberMirror(outcome.usedMirror);
+    }
+    return result;
+  }
+
+  /// 拉取 + 合并的内部实现；把「成功用的镜像前缀」一并带出去。
+  Future<({VideoRuleIndexResult result, String usedMirror})> _fetchIndexInternal({
+    required String url,
+    required String mirrorPrefix,
+    required int maxRules,
+    required VideoRuleStore? store,
+  }) async {
     final target = url.trim();
     if (target.isEmpty) {
-      return const VideoRuleIndexResult(fatalError: '索引地址是空的');
+      return (
+        result: const VideoRuleIndexResult(fatalError: '索引地址是空的'),
+        usedMirror: '',
+      );
     }
     final uri = Uri.tryParse(target);
     if (uri == null || !(uri.isScheme('http') || uri.isScheme('https'))) {
-      return const VideoRuleIndexResult(fatalError: '不是有效的 http(s) 地址');
+      return (
+        result: const VideoRuleIndexResult(fatalError: '不是有效的 http(s) 地址'),
+        usedMirror: '',
+      );
+    }
+
+    final explicit = mirrorPrefix.trim();
+    final List<({String prefix, String url})> candidates;
+    if (explicit.isNotEmpty) {
+      candidates = _mirrorCandidates(target, explicit: explicit);
+    } else {
+      candidates = _mirrorCandidates(
+        target,
+        selected: await loadMirror(),
+        last: await loadLastMirror(),
+      );
     }
 
     final errors = <String>[];
     final rawRules = <Object?>[];
+    VideoRuleIndexDocument? doc;
+    var usedMirror = '';
+    String? lastReason;
+
+    // 逐个候选尝试：拉不到 / 不是合法索引就换下一个；全部失败才回失败
+    for (final candidate in candidates) {
+      try {
+        final text = await _fetchText(candidate.url);
+        final decoded = _decodeDocument(text);
+        if (decoded == null) {
+          lastReason = '索引不是合法 JSON 或没有 rules / index 列表';
+          continue;
+        }
+        if (decoded.error != null) {
+          lastReason = decoded.error;
+          continue;
+        }
+        doc = decoded;
+        usedMirror = candidate.prefix;
+        break;
+      } catch (e) {
+        lastReason = _describe(e);
+        continue;
+      }
+    }
+
+    if (doc == null) {
+      final reason = lastReason ?? '未知错误';
+      final message =
+          candidates.length > 1 ? '直连与镜像均失败：$reason' : reason;
+      return (
+        result: VideoRuleIndexResult(fatalError: message),
+        usedMirror: '',
+      );
+    }
 
     try {
-      final text = await _fetchText(
-        applyVideoRuleIndexMirror(target, mirrorPrefix),
-      );
-      final doc = _decodeDocument(text);
-      if (doc == null) {
-        return VideoRuleIndexResult(
-          fatalError: '索引不是合法 JSON 或没有 rules / index 列表',
-        );
-      }
-      if (doc.error != null) {
-        return VideoRuleIndexResult(fatalError: doc.error);
-      }
       rawRules.addAll(doc.rules);
       for (final problem in doc.problems) {
         errors.add('索引：$problem');
@@ -203,20 +398,27 @@ class VideoRuleIndexService {
         final fetched = await _fetchRefs(
           refs: doc.refs,
           indexUrl: target,
-          mirrorPrefix: mirrorPrefix,
+          mirrorPrefix: explicit.isNotEmpty ? explicit : usedMirror,
+          forceMirror: explicit.isNotEmpty,
           limit: maxRules,
           errors: errors,
         );
         rawRules.addAll(fetched);
       }
     } catch (e) {
-      return VideoRuleIndexResult(fatalError: _describe(e));
+      return (
+        result: VideoRuleIndexResult(fatalError: _describe(e)),
+        usedMirror: '',
+      );
     }
 
     if (rawRules.isEmpty) {
-      return VideoRuleIndexResult(
-        errors: errors,
-        fatalError: errors.isEmpty ? '索引里没有规则' : '索引里没有可用的规则',
+      return (
+        result: VideoRuleIndexResult(
+          errors: errors,
+          fatalError: errors.isEmpty ? '索引里没有规则' : '索引里没有可用的规则',
+        ),
+        usedMirror: '',
       );
     }
 
@@ -238,10 +440,13 @@ class VideoRuleIndexService {
       if (plan.changed) {
         final ok = await storeTarget.upsertAll(plan.rules);
         if (!ok) {
-          return VideoRuleIndexResult(
-            errors: errors,
-            total: local.length,
-            fatalError: '规则写入失败（本机已有 ${local.length} 条，上限 $maxRules 条）',
+          return (
+            result: VideoRuleIndexResult(
+              errors: errors,
+              total: local.length,
+              fatalError: '规则写入失败（本机已有 ${local.length} 条，上限 $maxRules 条）',
+            ),
+            usedMirror: '',
           );
         }
       }
@@ -253,9 +458,12 @@ class VideoRuleIndexService {
         total: plan.rules.length,
       );
       await _rememberSync(target, result.summary);
-      return result;
+      return (result: result, usedMirror: usedMirror);
     } catch (e) {
-      return VideoRuleIndexResult(errors: errors, fatalError: _describe(e));
+      return (
+        result: VideoRuleIndexResult(errors: errors, fatalError: _describe(e)),
+        usedMirror: '',
+      );
     }
   }
 
@@ -288,25 +496,29 @@ class VideoRuleIndexService {
 
   // ==================== prefs ====================
 
-  /// 首次启动把默认索引地址填进去（O2）；**只填一次**。
+  /// 首次启动 / 升级后把默认索引地址填进去（O2 → v2.87.0 用 `seeded_v2`）。
   ///
-  /// 判据：`video_rules:index_seeded` 为真 → 什么都不做（用户可能已经清空
+  /// 判据：`video_rules:index_seeded_v2` 为真 → 什么都不做（用户可能已经清空
   /// 地址，清空是有效选择）；否则把地址为空的那一格填成
-  /// [kDefaultVideoRuleIndexUrl]，并**无论填没填**都置 seeded 标记 —— 用户
-  /// 自己填过地址时也不该被默认值覆盖。
+  /// [kDefaultVideoRuleIndexUrl]，并**无论填没填**都置 `seeded_v2`（同时补写
+  /// 老的 `index_seeded`）—— 用户自己填过地址时也不该被默认值覆盖。
+  ///
+  /// 升级重植：老版本只置了 `index_seeded`，若地址因网络失败 / 手动清空而为空，
+  /// `seeded_v2` 未设 → 这里会再填一次默认值；之后再清空就不会回填了。
   ///
   /// 返回这次**是否真的写入了默认值**（单测用；平时调用方不看返回值）。
   /// **永不抛**。
   Future<bool> seedDefaultIndexUrlIfNeeded() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      if (prefs.getBool(kVideoRuleIndexSeededKey) ?? false) return false;
+      if (prefs.getBool(kVideoRuleIndexSeededV2Key) ?? false) return false;
       final current = (prefs.getString(kVideoRuleIndexUrlKey) ?? '').trim();
       final seeded = current.isEmpty;
       if (seeded) {
         await prefs.setString(kVideoRuleIndexUrlKey, kDefaultVideoRuleIndexUrl);
       }
       await prefs.setBool(kVideoRuleIndexSeededKey, true);
+      await prefs.setBool(kVideoRuleIndexSeededV2Key, true);
       return seeded;
     } catch (_) {
       return false;
@@ -340,6 +552,43 @@ class VideoRuleIndexService {
     }
   }
 
+  /// 上次同步失败记录（v2.87.0）：`{at, message}`；没有 / 读不到返回 null。
+  Future<({String at, String message})?> loadLastError() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(kVideoRuleIndexLastErrorKey);
+      if (raw == null || raw.trim().isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final at = decoded['at']?.toString() ?? '';
+      final message = decoded['message']?.toString() ?? '';
+      if (message.trim().isEmpty) return null;
+      return (at: at, message: message);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 用户选的镜像前缀（`video_rules:index_mirror`；空串 = 直连）。
+  Future<String> loadMirror() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return (prefs.getString(kVideoRuleIndexMirrorKey) ?? '').trim();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// 上次成功用的镜像前缀（`video_rules:index_last_mirror`；空串 = 直连 / 无记录）。
+  Future<String> loadLastMirror() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return (prefs.getString(kVideoRuleIndexLastMirrorKey) ?? '').trim();
+    } catch (_) {
+      return '';
+    }
+  }
+
   Future<void> _rememberSync(String url, String summary) async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -356,13 +605,58 @@ class VideoRuleIndexService {
     }
   }
 
+  /// 成功后记下这次用的镜像前缀；直连成功就删 key（下次不再先试坏镜像）。
+  Future<void> _rememberMirror(String prefix) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final p = prefix.trim();
+      if (p.isEmpty) {
+        await prefs.remove(kVideoRuleIndexLastMirrorKey);
+      } else {
+        await prefs.setString(kVideoRuleIndexLastMirrorKey, p);
+      }
+    } catch (_) {
+      // 记不下来只影响下次候选顺序，不影响本次结果
+    }
+  }
+
+  /// 失败时写明原因（`{at, message}`），供页面显示「上次同步失败：…」。
+  Future<void> _rememberError(String message) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        kVideoRuleIndexLastErrorKey,
+        jsonEncode({
+          'at': DateTime.now().toIso8601String(),
+          'message': message,
+        }),
+      );
+    } catch (_) {
+      // 记不下来不影响失败结果的返回
+    }
+  }
+
+  /// 成功时清空上次失败记录。
+  Future<void> _clearError() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(kVideoRuleIndexLastErrorKey);
+    } catch (_) {
+      // 清不掉下次同步成功还会再清一遍
+    }
+  }
+
   // ==================== 内部 ====================
 
   /// 拉引用列表里的规则文件（并发 [kVideoRuleIndexConcurrency]）。
+  ///
+  /// [forceMirror] 为真（显式传了 mirrorPrefix）时无条件套前缀；否则只有
+  /// GitHub 域的规则文件才套，且镜像失败时回落直连再试一次。
   Future<List<Object?>> _fetchRefs({
     required List<VideoRuleIndexRef> refs,
     required String indexUrl,
     required String mirrorPrefix,
+    required bool forceMirror,
     required int limit,
     required List<String> errors,
   }) async {
@@ -381,15 +675,29 @@ class VideoRuleIndexService {
     final results = List<List<Object?>?>.filled(targets.length, null);
     var next = 0;
 
+    Future<String> fetchOne(String rawUrl) async {
+      final prefix = mirrorPrefix.trim();
+      final useMirror = prefix.isNotEmpty &&
+          (forceMirror || isVideoRuleMirrorableUrl(rawUrl));
+      final mirrored = useMirror
+          ? applyVideoRuleIndexMirror(rawUrl, prefix)
+          : rawUrl;
+      if (mirrored == rawUrl) return _fetchText(rawUrl);
+      try {
+        return await _fetchText(mirrored);
+      } catch (_) {
+        // 镜像被限速 / 挂掉：这个文件回落直连再试一次
+        return _fetchText(rawUrl);
+      }
+    }
+
     Future<void> worker() async {
       while (true) {
         final i = next++;
         if (i >= targets.length) return;
         final one = targets[i];
         try {
-          final text = await _fetchText(
-            applyVideoRuleIndexMirror(one.url, mirrorPrefix),
-          );
+          final text = await fetchOne(one.url);
           final doc = _decodeDocument(text);
           if (doc == null) {
             errors.add('「${one.name}」不是合法 JSON');

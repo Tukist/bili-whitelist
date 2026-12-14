@@ -655,4 +655,206 @@ void main() {
       expect(doc.rules.single['baseUrl'], 'https://x.example/');
     });
   });
+
+  // ==================== v2.87.0：镜像回退 / 失败可见 / 升级重植 ====================
+  group('镜像回退与失败记录（v2.87.0）', () {
+    const githubIndex = kDefaultVideoRuleIndexUrl;
+    const ghProxy = 'https://gh-proxy.com/<url>';
+    const ghfast = 'https://ghfast.top/<url>';
+    const ghproxyNet = 'https://ghproxy.net/<url>';
+
+    test('只有 github.com / githubusercontent.com 域才套镜像', () {
+      expect(isVideoRuleMirrorableUrl(githubIndex), isTrue);
+      expect(isVideoRuleMirrorableUrl('https://github.com/a/b'), isTrue);
+      expect(isVideoRuleMirrorableUrl('https://gist.githubusercontent.com/x'), isTrue);
+      expect(isVideoRuleMirrorableUrl('https://index.example/index.json'), isFalse);
+      expect(isVideoRuleMirrorableUrl('https://evil-github.com/a/b'), isFalse);
+      expect(
+        videoRuleIndexCandidates(
+          'https://index.example/index.json',
+          selected: ghProxy,
+        ),
+        ['https://index.example/index.json'],
+        reason: '普通域名绝不套镜像，只有直连',
+      );
+    });
+
+    test('候选顺序与上限：选中 → 上次成功 → 公共镜像 → 直连兜底（最多 3 个）', () {
+      expect(
+        videoRuleIndexCandidates(githubIndex),
+        [
+          'https://gh-proxy.com/$githubIndex',
+          'https://ghfast.top/$githubIndex',
+          githubIndex,
+        ],
+      );
+      expect(
+        videoRuleIndexCandidates(githubIndex, last: ghfast),
+        [
+          'https://ghfast.top/$githubIndex',
+          'https://gh-proxy.com/$githubIndex',
+          githubIndex,
+        ],
+        reason: '上次成功的镜像优先',
+      );
+      expect(
+        videoRuleIndexCandidates(githubIndex, selected: ghproxyNet),
+        [
+          'https://ghproxy.net/$githubIndex',
+          'https://gh-proxy.com/$githubIndex',
+          githubIndex,
+        ],
+        reason: '用户选的排最前，直连永远兜底',
+      );
+      for (final list in [
+        videoRuleIndexCandidates(githubIndex),
+        videoRuleIndexCandidates(githubIndex, selected: ghproxyNet, last: ghfast),
+      ]) {
+        expect(list.length, lessThanOrEqualTo(kMaxVideoRuleIndexAttempts));
+        expect(list.last, githubIndex, reason: '直连永远是最后一个候选');
+      }
+    });
+
+    test('镜像失败自动回退到下一个，最后直连成功；全失败才报错', () async {
+      SharedPreferences.setMockInitialValues({
+        kVideoRuleIndexLastMirrorKey: ghfast,
+      });
+      final adapter = _FakeAdapter({
+        githubIndex: (_) => _json([_ruleJson(name: '直连源')]),
+      });
+      final result = await _service(adapter).fetchIndex(url: githubIndex);
+
+      expect(result.ok, isTrue);
+      expect(result.added, 1);
+      expect(adapter.requested, [
+        'https://ghfast.top/$githubIndex',
+        'https://gh-proxy.com/$githubIndex',
+        githubIndex,
+      ]);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(kVideoRuleIndexLastMirrorKey), isNull,
+          reason: '直连成功 → 删掉上次镜像，下次不再先试坏镜像');
+      expect(prefs.getString(kVideoRuleIndexLastErrorKey), isNull);
+    });
+
+    test('直连与镜像全部失败：错误文案写明原因，写 index_last_error', () async {
+      final adapter = _FakeAdapter(const {});
+      final service = _service(adapter);
+      final result = await service.fetchIndex(url: githubIndex);
+
+      expect(result.ok, isFalse);
+      expect(result.fatalError, startsWith('直连与镜像均失败：'));
+      expect(result.fatalError, contains('HTTP 404'));
+      expect(adapter.requested, hasLength(kMaxVideoRuleIndexAttempts));
+
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(kVideoRuleIndexLastErrorKey);
+      expect(raw, isNotNull);
+      final decoded = jsonDecode(raw!) as Map;
+      expect(decoded['message'], result.fatalError);
+      expect(DateTime.tryParse(decoded['at'].toString()), isNotNull);
+      expect(prefs.getString(kVideoRuleIndexLastMirrorKey), isNull);
+      final lastError = await service.loadLastError();
+      expect(lastError?.message, result.fatalError);
+    });
+
+    test('成功用的镜像记到 index_last_mirror，下次优先用它；成功清失败记录',
+        () async {
+      const customMirror = 'https://mirror.example/<url>';
+      SharedPreferences.setMockInitialValues({
+        kVideoRuleIndexMirrorKey: customMirror,
+        kVideoRuleIndexLastErrorKey: jsonEncode({
+          'at': '2026-01-01T00:00:00.000',
+          'message': '旧错误',
+        }),
+      });
+      final adapter = _FakeAdapter({
+        'https://mirror.example/$githubIndex': (_) =>
+            _json([_ruleJson(name: '镜像源')]),
+      });
+      final service = _service(adapter);
+      final result = await service.fetchIndex(url: githubIndex);
+
+      expect(result.ok, isTrue);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(kVideoRuleIndexLastMirrorKey), customMirror);
+      expect(prefs.getString(kVideoRuleIndexLastErrorKey), isNull);
+      expect(adapter.requested, ['https://mirror.example/$githubIndex']);
+
+      // 用户清掉自己选的镜像后，上次成功的镜像仍优先于公共镜像
+      await prefs.remove(kVideoRuleIndexMirrorKey);
+      adapter.requested.clear();
+      final again = await _service(adapter).fetchIndex(url: githubIndex);
+      expect(again.ok, isTrue);
+      expect(adapter.requested, ['https://mirror.example/$githubIndex']);
+    });
+
+    test('失败写 index_last_error；之后成功会清掉', () async {
+      final failing = _FakeAdapter(const {});
+      final service = _service(failing);
+      final bad = await service.fetchIndex(url: _kIndexUrl);
+      expect(bad.ok, isFalse);
+      expect((await service.loadLastError())?.message, bad.fatalError);
+
+      final good = _FakeAdapter({
+        _kIndexUrl: (_) => _json([_ruleJson(name: '好了')]),
+      });
+      final ok = await _service(good).fetchIndex(url: _kIndexUrl);
+      expect(ok.ok, isTrue);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(kVideoRuleIndexLastErrorKey), isNull);
+      expect(await _service(good).loadLastError(), isNull);
+    });
+
+    test('规则文件（GitHub 域）沿用成功镜像；普通域引用不套镜像', () async {
+      const ruleUrl =
+          'https://raw.githubusercontent.com/Predidit/KazumiRules/main/AGE.json';
+      const otherUrl = 'https://index.example/x.json';
+      final adapter = _FakeAdapter({
+        'https://gh-proxy.com/$githubIndex': (_) => _json({
+              'index': [
+                {'name': 'AGE', 'url': ruleUrl},
+                {'name': 'X', 'url': otherUrl},
+              ],
+            }),
+        'https://gh-proxy.com/$ruleUrl': (_) =>
+            _json(_ruleJson(name: 'AGE', baseUrl: 'https://age.example/')),
+        otherUrl: (_) => _json(_ruleJson(name: 'X', baseUrl: 'https://x.example/')),
+      });
+
+      final result = await _service(adapter).fetchIndex(url: githubIndex);
+
+      expect(result.ok, isTrue);
+      expect(result.added, 2);
+      expect(adapter.requested, contains('https://gh-proxy.com/$ruleUrl'));
+      expect(adapter.requested, contains(otherUrl));
+      expect(adapter.requested, isNot(contains('https://gh-proxy.com/$otherUrl')));
+    });
+
+    test('升级重植（seeded_v2）：老用户空地址重填一次，再清空不回填', () async {
+      SharedPreferences.setMockInitialValues({
+        kVideoRuleIndexSeededKey: true,
+        kVideoRuleIndexUrlKey: '',
+      });
+      final service = VideoRuleIndexService();
+      expect(await service.seedDefaultIndexUrlIfNeeded(), isTrue);
+      expect(await service.loadSavedUrl(), kDefaultVideoRuleIndexUrl);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getBool(kVideoRuleIndexSeededV2Key), isTrue);
+
+      await prefs.setString(kVideoRuleIndexUrlKey, '');
+      expect(await service.seedDefaultIndexUrlIfNeeded(), isFalse);
+      expect(await service.loadSavedUrl(), isEmpty);
+    });
+
+    test('seeded_v2 已设且地址为空：不再回填', () async {
+      SharedPreferences.setMockInitialValues({
+        kVideoRuleIndexSeededV2Key: true,
+        kVideoRuleIndexUrlKey: '',
+      });
+      final service = VideoRuleIndexService();
+      expect(await service.seedDefaultIndexUrlIfNeeded(), isFalse);
+      expect(await service.loadSavedUrl(), isEmpty);
+    });
+  });
 }

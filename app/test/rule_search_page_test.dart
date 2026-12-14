@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:bili_whitelist_app/models/video_rule.dart';
 import 'package:bili_whitelist_app/pages/rule_search_page.dart';
+import 'package:bili_whitelist_app/services/video_rule_index_service.dart';
 import 'package:bili_whitelist_app/services/video_rule_service.dart';
 import 'package:bili_whitelist_app/services/video_rule_store.dart';
 
@@ -73,15 +74,45 @@ RulePageFetcher _fetcher({
   };
 }
 
+class _FakeIndexService extends VideoRuleIndexService {
+  _FakeIndexService({this.result = const VideoRuleIndexResult(), this.onFetch});
+
+  VideoRuleIndexResult result;
+  final Future<void> Function(String url)? onFetch;
+  final List<String> fetchedUrls = [];
+  int seedCalls = 0;
+
+  @override
+  Future<bool> seedDefaultIndexUrlIfNeeded() async {
+    seedCalls++;
+    return super.seedDefaultIndexUrlIfNeeded();
+  }
+
+  @override
+  Future<VideoRuleIndexResult> fetchIndex({
+    required String url,
+    String mirrorPrefix = '',
+    int maxRules = VideoRuleStore.maxRules,
+    VideoRuleStore? store,
+  }) async {
+    fetchedUrls.add(url);
+    await onFetch?.call(url);
+    return result;
+  }
+}
+
 Future<void> _pump(
   WidgetTester tester, {
   VideoRuleService? service,
+  VideoRuleIndexService? indexService,
   bool narrow = false,
 }) async {
   tester.view.devicePixelRatio = 1.0;
   tester.view.physicalSize = Size(narrow ? 360 : 411, narrow ? 640 : 914);
   addTearDown(tester.view.reset);
-  await tester.pumpWidget(MaterialApp(home: RuleSearchPage(service: service)));
+  await tester.pumpWidget(MaterialApp(
+    home: RuleSearchPage(service: service, indexService: indexService),
+  ));
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 200));
 }
@@ -181,5 +212,30 @@ void main() {
 
     expect(find.text('没有找到「查不到」'), findsOneWidget);
     expect(find.textContaining('规则没匹配到结果'), findsOneWidget);
+  });
+
+  // ==================== v2.87.0：空态一键同步 ====================
+
+  testWidgets('空态有「同步规则」按钮：点击走服务，成功后刷新列表', (tester) async {
+    final fake = _FakeIndexService(
+      result: const VideoRuleIndexResult(added: 1, total: 1),
+      onFetch: (url) async {
+        await VideoRuleStore().upsertAll([_rule(name: '同步源')]);
+      },
+    );
+    await _pump(tester, indexService: fake, narrow: true);
+
+    expect(find.text('同步规则'), findsOneWidget);
+    expect(find.text('去管理视频源'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.text('同步规则'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    expect(fake.seedCalls, 1);
+    expect(fake.fetchedUrls, [kDefaultVideoRuleIndexUrl]);
+    expect(find.textContaining('规则已同步：新增 1'), findsOneWidget);
+    expect(find.text('搜一部番剧'), findsOneWidget, reason: '同步后重读规则，空态消失');
   });
 }

@@ -18,6 +18,7 @@ import 'package:flutter/material.dart';
 import '../models/video_rule.dart';
 import '../services/search_history_store.dart';
 import '../services/video_rule_bundle.dart';
+import '../services/video_rule_index_service.dart';
 import '../services/video_rule_service.dart';
 import '../services/video_rule_store.dart';
 import '../theme/app_palette.dart';
@@ -40,11 +41,15 @@ class RuleSearchPage extends StatefulWidget {
   /// 测试注入：搜索服务（默认 Dio + 真嗅探器；测试传假 fetcher）。
   final VideoRuleService? service;
 
+  /// 测试注入：远程索引服务（空态「同步规则」按钮用；默认真 Dio）。
+  final VideoRuleIndexService? indexService;
+
   const RuleSearchPage({
     super.key,
     this.ruleStore,
     this.historyStore,
     this.service,
+    this.indexService,
   });
 
   @override
@@ -63,6 +68,9 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
   bool _loading = false;
   String _keyword = '';
 
+  /// 空态「同步规则」是否在跑（同步中禁用重复点击）。
+  bool _syncingRules = false;
+
   /// 搜索代次：回来时对不上就整批丢掉（取消 / 重新搜 / 离开页面）。
   int _token = 0;
 
@@ -70,6 +78,11 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
   SearchHistoryStore get _historyStore =>
       widget.historyStore ?? SearchHistoryStore.instance;
   VideoRuleService get _service => widget.service ?? VideoRuleService();
+  VideoRuleIndexService get _index =>
+      widget.indexService ?? _defaultIndexService;
+
+  late final VideoRuleIndexService _defaultIndexService =
+      VideoRuleIndexService();
 
   @override
   void initState() {
@@ -163,10 +176,55 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
   Future<void> _openRules() async {
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => VideoRulePage(store: widget.ruleStore),
+        builder: (_) => VideoRulePage(
+          store: widget.ruleStore,
+          indexService: widget.indexService,
+        ),
       ),
     );
     await _loadRules();
+  }
+
+  /// 空态一键同步（v2.87.0）：地址空就先播种默认仓库，再拉索引合并。
+  Future<void> _syncRules() async {
+    if (_syncingRules) return;
+    setState(() => _syncingRules = true);
+    try {
+      var url = (await _index.loadSavedUrl()).trim();
+      if (url.isEmpty) {
+        try {
+          await _index.seedDefaultIndexUrlIfNeeded();
+          url = (await _index.loadSavedUrl()).trim();
+        } catch (_) {
+          url = '';
+        }
+        if (url.isEmpty) url = kDefaultVideoRuleIndexUrl;
+      }
+      if (!mounted) return;
+      final result = await _index.fetchIndex(url: url);
+      if (!mounted) return;
+      await _loadRules();
+      if (!mounted) return;
+      if (result.ok) {
+        AppSnack.show(
+          context,
+          '规则已同步：新增 ${result.added} / 更新 ${result.updated} / '
+          '跳过 ${result.skipped}',
+        );
+      } else {
+        AppSnack.show(
+          context,
+          '同步失败：${result.fatalError ?? '未知错误'}',
+          kind: SnackKind.error,
+          action: SnackBarAction(
+            label: '重试',
+            onPressed: () => unawaited(_syncRules()),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _syncingRules = false);
+    }
   }
 
   void _openDetail(VideoRule rule, RuleSearchItem item) {
@@ -279,18 +337,32 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
     if (rules.isEmpty) {
       // 内置清单为空时说「你自己导入」；有内置（O1）但本机一条都没有，说明
       // 灌入没成功，得指到管理页去，而不是让用户以为自己该去抄 JSON。
+      // v2.87.0：空态直接给「同步规则」按钮，不用让用户自己摸到管理页。
       final bundled = kBundledVideoRules.length;
-      return AppStateView(
-        kind: AppStateKind.empty,
-        title: '还没有视频源规则',
-        subtitle: bundled == 0
-            ? '规则由你自己导入；本 App 不内置任何视频源。\n'
-                '导入规则后，才能在这里搜索番剧。'
-            : '本版内置了 $bundled 条规则，但本机一条都没有（灌入可能失败了）。\n'
-                '去视频源管理页看看，或在那里「从索引地址更新…」。',
-        actionLabel: '去管理视频源',
-        onAction: _openRules,
-        illustrationSeed: 'rulesearch',
+      return Column(
+        children: [
+          Expanded(
+            child: AppStateView(
+              kind: AppStateKind.empty,
+              title: '还没有视频源规则',
+              subtitle: bundled == 0
+                  ? '规则由你自己导入；本 App 不内置任何视频源。\n'
+                      '点「同步规则」从内置仓库拉取，或导入规则后在这里搜索番剧。'
+                  : '本版内置了 $bundled 条规则，但本机一条都没有（灌入可能失败了）。\n'
+                      '点「同步规则」从仓库拉取，或去视频源管理页看看。',
+              actionLabel: _syncingRules ? '正在同步…' : '同步规则',
+              onAction: () => unawaited(_syncRules()),
+              illustrationSeed: 'rulesearch',
+            ),
+          ),
+          Padding(
+            padding: EdgeInsets.only(bottom: kSpace16 + bottomInset),
+            child: TextButton(
+              onPressed: _syncingRules ? null : _openRules,
+              child: const Text('去管理视频源'),
+            ),
+          ),
+        ],
       );
     }
     if (_loading) {
