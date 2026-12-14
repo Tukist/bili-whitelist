@@ -64,6 +64,14 @@ class VideoRule {
   final String name;
   final bool enabled;
 
+  /// 规则自身的版本号（O1）：内置包 / 远程索引里的**同一条**规则靠它判新旧。
+  ///
+  /// 用字符串而不是 int：上游写 `1.2` / `1.10` / `v3` 都很常见，按**数字段**
+  /// 比较（[compareVideoRuleVersion]）才符合直觉 —— `1.2 < 1.10`。
+  /// 没有版本号的规则是空串，比较时当 0，因此「本地手抄的规则」永远不会被
+  /// 同样没有版本号的内置条目覆盖。
+  final String version;
+
   /// 站点根地址（拼相对链接、校验同站用）。
   final String baseUrl;
 
@@ -77,6 +85,7 @@ class VideoRule {
     this.id = '',
     required this.name,
     this.enabled = true,
+    this.version = '',
     required this.baseUrl,
     this.search = const VideoSearchRule(),
     this.chapters = const VideoChaptersRule(),
@@ -92,6 +101,7 @@ class VideoRule {
         'id': id,
         'name': name,
         'enabled': enabled,
+        'version': version,
         'baseUrl': baseUrl,
         'search': search.toJson(),
         'chapters': chapters.toJson(),
@@ -268,6 +278,7 @@ VideoRule parseVideoRule(Map<String, dynamic> json) {
       id: _asString(json['id']),
       name: _asString(json['name']),
       enabled: _asBool(json['enabled'], true),
+      version: _cleanVersion(json['version']),
       baseUrl: _asString(json['baseUrl']),
       search: VideoSearchRule.fromJson(_asMap(json['search'])),
       chapters: VideoChaptersRule.fromJson(_asMap(json['chapters'])),
@@ -294,6 +305,7 @@ VideoRule normalizeVideoRule(VideoRule rule) {
     id: rawId.isEmpty ? videoRuleIdFor(name) : rawId,
     name: name,
     enabled: rule.enabled,
+    version: _cleanVersion(rule.version),
     baseUrl: baseUrl,
     search: VideoSearchRule(
       url: _cleanUrl(rule.search.url),
@@ -334,6 +346,48 @@ String videoRuleIdFor(String name) {
     hash = (hash * 0x01000193) & 0xFFFFFFFF;
   }
   return '$kVideoRuleIdPrefix${hash.toRadixString(16).padLeft(8, '0')}';
+}
+
+/// 只换启用态、其余字段**原样**（导入 / 内置包覆盖时保留用户手动停用的状态）。
+///
+/// 为什么要有这个函数：`VideoRule` 的构造参数有十来个，每加一个字段都要在
+/// 「只改一处」的地方补一遍 —— 漏一个（比如 O1 的 `version`）就是静默丢数据。
+/// 所有「复制一份但改一个字段」的调用点都走这里，见 `VideoRuleStore.setEnabled`。
+VideoRule rebuildVideoRule(VideoRule rule, {bool? enabled}) => VideoRule(
+      schema: rule.schema,
+      id: rule.id,
+      name: rule.name,
+      enabled: enabled ?? rule.enabled,
+      version: rule.version,
+      baseUrl: rule.baseUrl,
+      search: rule.search,
+      chapters: rule.chapters,
+      play: rule.play,
+      headers: rule.headers,
+    );
+
+/// 比较两条规则的版本号：>0 表示 [candidate] 更新，<0 表示更旧，0 = 同版本。
+///
+/// **按数字段比较**（不是字典序）：`1.2 < 1.10`，`1.0 == 1`，`v2` 与 `2` 等价。
+/// 缺的段当 0；非数字前缀（`v` / `r`）忽略。空版本当 0 —— 所以「本地手抄、
+/// 没有版本号」的规则不会被另一条同样没版本号的条目覆盖（0 > 0 不成立）。
+int compareVideoRuleVersion(String candidate, String current) {
+  final a = _versionSegments(candidate);
+  final b = _versionSegments(current);
+  final length = a.length > b.length ? a.length : b.length;
+  for (var i = 0; i < length; i++) {
+    final left = i < a.length ? a[i] : 0;
+    final right = i < b.length ? b[i] : 0;
+    if (left == right) continue;
+    return left > right ? 1 : -1;
+  }
+  return 0;
+}
+
+/// 版本串里的数字段（`1.10-beta` → `[1, 10]`）。
+List<int> _versionSegments(String raw) {
+  final matches = RegExp(r'\d+').allMatches(raw.trim());
+  return [for (final m in matches) int.tryParse(m.group(0)!) ?? 0];
 }
 
 /// 逐条检查规则里会执行的选择器；返回**不可用**清单（空 = 全可用）。
@@ -411,6 +465,16 @@ String _cleanLine(Object? v) {
   final raw = _asString(v);
   if (raw.isEmpty) return raw;
   return raw.replaceAll(_kZeroWidth, '').replaceAll(_kWhitespaceRun, ' ').trim();
+}
+
+/// 版本号：去零宽字符与首尾空白，中间的空白压成一个空格（`1.2 - beta` 这种）。
+String _cleanVersion(Object? v) {
+  final raw = _asString(v);
+  if (raw.isEmpty) return raw;
+  return raw
+      .replaceAll(_kZeroWidth, '')
+      .replaceAll(_kWhitespaceRun, ' ')
+      .trim();
 }
 
 /// 地址 / 规则串：只去零宽字符与首尾空白（中间空白可能是规则的一部分）。

@@ -17,6 +17,7 @@ import 'package:flutter/material.dart';
 
 import '../models/video_rule.dart';
 import '../services/search_history_store.dart';
+import '../services/video_rule_bundle.dart';
 import '../services/video_rule_service.dart';
 import '../services/video_rule_store.dart';
 import '../theme/app_palette.dart';
@@ -276,11 +277,17 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
       );
     }
     if (rules.isEmpty) {
+      // 内置清单为空时说「你自己导入」；有内置（O1）但本机一条都没有，说明
+      // 灌入没成功，得指到管理页去，而不是让用户以为自己该去抄 JSON。
+      final bundled = kBundledVideoRules.length;
       return AppStateView(
         kind: AppStateKind.empty,
         title: '还没有视频源规则',
-        subtitle: '规则由你自己导入；本 App 不内置任何视频源。\n'
-            '导入规则后，才能在这里搜索番剧。',
+        subtitle: bundled == 0
+            ? '规则由你自己导入；本 App 不内置任何视频源。\n'
+                '导入规则后，才能在这里搜索番剧。'
+            : '本版内置了 $bundled 条规则，但本机一条都没有（灌入可能失败了）。\n'
+                '去视频源管理页看看，或在那里「从索引地址更新…」。',
         actionLabel: '去管理视频源',
         onAction: _openRules,
         illustrationSeed: 'rulesearch',

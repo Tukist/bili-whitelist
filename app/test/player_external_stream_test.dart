@@ -25,8 +25,10 @@ import 'package:bili_whitelist_app/models/external_stream.dart';
 import 'package:bili_whitelist_app/models/video_rule.dart';
 import 'package:bili_whitelist_app/models/whitelist_video.dart';
 import 'package:bili_whitelist_app/pages/player_page.dart';
+import 'package:bili_whitelist_app/services/video_rule_service.dart';
 
 const String _kSource = '本地 Mock 源';
+const String _kAltSource = '备用 Mock 源';
 const String _kTitle = '测试番剧';
 const String _kEpisode1 = 'http://127.0.0.1:8080/play/1';
 const String _kEpisode2 = 'http://127.0.0.1:8080/play/2';
@@ -34,6 +36,8 @@ const String _kEpisode3 = 'http://127.0.0.1:8080/play/3';
 const String _kMedia1 = 'http://127.0.0.1:8080/media/ep1.mp4';
 const String _kMedia2 = 'http://127.0.0.1:8080/media/ep2.mp4';
 const String _kMedia3 = 'http://127.0.0.1:8080/media/ep3.mp4';
+const String _kAltEpisode1 = 'http://127.0.0.1:8081/play/1';
+const String _kAltMedia1 = 'http://127.0.0.1:8081/media/ep1.mp4';
 
 const Key _kSourceButton = ValueKey('player-source-button');
 const Key _kReparseItem = ValueKey('player-ext-reparse');
@@ -56,6 +60,52 @@ VideoRule _rule() => parseVideoRule({
       'chapters': {'roads': 'css:.road', 'episodes': 'css:a'},
       'headers': {'userAgent': 'MockUA/1.0', 'referer': 'http://127.0.0.1:8080/'},
     });
+
+VideoRule _altRule() => parseVideoRule({
+      'name': _kAltSource,
+      'baseUrl': 'http://127.0.0.1:8081/',
+      'search': {'url': '/search?q=@keyword', 'list': 'css:.item'},
+      'chapters': {'roads': 'css:.road', 'episodes': 'css:a'},
+      'headers': {'userAgent': 'MockUA/2.0', 'referer': 'http://127.0.0.1:8081/'},
+    });
+
+/// 跨源命中的那一条（源 B 的第 1 集）。
+RuleSourceMatch _altMatch() {
+  const episode = RuleEpisode(name: '第1集', url: _kAltEpisode1);
+  return RuleSourceMatch(
+    rule: _altRule(),
+    searchItem: const RuleSearchItem(
+      name: _kTitle,
+      url: 'http://127.0.0.1:8081/detail',
+      ruleId: 'alt',
+      sourceName: _kAltSource,
+    ),
+    road: const RuleRoad(name: '线路 1', episodes: [episode]),
+    episode: episode,
+    episodeIndex: 0,
+  );
+}
+
+/// 假跨源服务：不搜索、不抓页，直接返回给定结果。
+class _FakeAltService extends VideoRuleService {
+  _FakeAltService(this.matches);
+
+  final List<RuleSourceMatch> matches;
+  final List<String> workTitles = [];
+
+  @override
+  Future<List<RuleSourceMatch>> findAlternativeSources({
+    required VideoRule current,
+    required String workTitle,
+    required String episodeName,
+    required int episodeIndex,
+    required List<VideoRule> candidates,
+    int budgetMs = 8000,
+  }) async {
+    workTitles.add(workTitle);
+    return matches;
+  }
+}
 
 ExternalStream _stream({int index = 0}) => ExternalStream(
       url: index == 0
@@ -101,6 +151,10 @@ class _SniffRec {
 
   /// 置真 → 嗅探一律 NOT_FOUND（模拟源改版 / 地址彻底取不到）。
   bool failing = false;
+
+  /// 只让这些集地址失败（跨源测试：当前源失败、目标源正常）。
+  final Set<String> failingUrls = {};
+
   int get calls => urls.length;
 }
 
@@ -171,7 +225,7 @@ class _FakeManager extends DownloadManager {
   }
 }
 
-void _installPlayer(WidgetTester tester, _PlayerRec rec) {
+void _installPlayer(WidgetTester tester, _PlayerRec rec, {int positionMs = 0}) {
   MockStreamHandlerEventSink? sink;
   tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
     const MethodChannel('bili_dash_player'),
@@ -180,7 +234,7 @@ void _installPlayer(WidgetTester tester, _PlayerRec rec) {
         case 'create':
           return 7;
         case 'getPosition':
-          return 0;
+          return positionMs;
         case 'setDataSource':
           final map = (call.arguments as Map).cast<Object?, Object?>();
           rec.dataSources.add(map);
@@ -234,7 +288,9 @@ void _installSniffer(WidgetTester tester, _SniffRec rec) {
         final args = (call.arguments as Map).cast<Object?, Object?>();
         final url = args['url'] as String? ?? '';
         rec.urls.add(url);
-        final media = rec.failing ? null : rec.media[url];
+        final media = (rec.failing || rec.failingUrls.contains(url))
+            ? null
+            : rec.media[url];
         if (media == null) throw PlatformException(code: 'NOT_FOUND');
         return {'url': media, 'kind': 'progressive'};
       }
@@ -282,6 +338,8 @@ void main() {
   Future<(WidgetTester, _PlayerRec, _SniffRec, _NoHttp)> mount(
     WidgetTester tester, {
     int index = 0,
+    VideoRuleService? ruleService,
+    int positionMs = 0,
   }) async {
     final rec = _PlayerRec();
     final sniff = _SniffRec();
@@ -289,12 +347,16 @@ void main() {
     HttpOverrides.global = http;
     addTearDown(() => HttpOverrides.global = null);
     DownloadManager.debugOverride(_FakeManager());
-    _installPlayer(tester, rec);
+    _installPlayer(tester, rec, positionMs: positionMs);
     _installSniffer(tester, sniff);
     _installBaseChannels(tester);
     await _pump(
       tester,
-      PlayerPage(video: _video(), externalStream: _stream(index: index)),
+      PlayerPage(
+        video: _video(),
+        externalStream: _stream(index: index),
+        ruleService: ruleService,
+      ),
     );
     return (tester, rec, sniff, http);
   }
@@ -461,4 +523,91 @@ void main() {
     });
   });
 
+  // ==================== O2：跨源自动切换 ====================
+
+  group('跨源自动切换（O2）', () {
+    testWidgets('重嗅失败 → 跨源成功：切到目标源并保留位置', (tester) async {
+      final fake = _FakeAltService([_altMatch()]);
+      final (_, rec, sniff, http) = await mount(
+        tester,
+        ruleService: fake,
+        positionMs: 42000,
+      );
+      sniff.failingUrls.add(_kEpisode1);
+      sniff.media[_kAltEpisode1] = _kAltMedia1;
+
+      _emit('onError', code: 4003, message: '解码失败');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(sniff.urls, [_kEpisode1, _kAltEpisode1],
+          reason: '先重嗅当前集，失败后才嗅目标源那一集');
+      expect(fake.workTitles, [_kTitle], reason: '用作品名搜其它源');
+      expect(rec.dataSources, hasLength(2));
+      expect(rec.last!['videoUrl'], _kAltMedia1);
+      expect(rec.last!['positionMs'], 42000,
+          reason: '跨源切换必须带当前 positionMs 续播');
+      expect(http.calls, 0, reason: '假跨源服务不发网络请求');
+
+      expect(find.textContaining('已自动切换到 $_kAltSource'), findsOneWidget);
+      await tester.tap(find.byKey(_kSourceButton));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('$_kAltSource · 线路 1'), findsOneWidget,
+          reason: '源面板里的当前源名要更新');
+    });
+
+    testWidgets('跨源也失败 → 终局错误，不再尝试', (tester) async {
+      final fake = _FakeAltService(const []);
+      final (_, rec, sniff, _) = await mount(tester, ruleService: fake);
+      sniff.failing = true;
+
+      _emit('onError', code: 4003, message: '解码失败');
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(sniff.urls, [_kEpisode1], reason: '跨源没有命中，就不该再嗅探');
+      expect(fake.workTitles, hasLength(1), reason: '跨源只问一次，不无限重试');
+      expect(rec.dataSources, hasLength(1), reason: '拿不到流就不再 setDataSource');
+      expect(find.textContaining('重新解析也没拿到'), findsWidgets);
+    });
+
+    testWidgets('「换源…」列出候选源（名字 + 集数），点了就切', (tester) async {
+      final fake = _FakeAltService([_altMatch()]);
+      final (_, rec, sniff, _) = await mount(
+        tester,
+        ruleService: fake,
+        positionMs: 9000,
+      );
+      sniff.failingUrls.add(_kEpisode1);
+      sniff.media[_kAltEpisode1] = _kAltMedia1;
+
+      await tester.tap(find.byKey(_kSourceButton));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.byKey(const ValueKey('player-ext-switch-source')),
+          findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('player-ext-switch-source')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.text(_kAltSource), findsOneWidget);
+      expect(find.textContaining('1 集'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('player-ext-alternative-0')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(sniff.urls, [_kAltEpisode1]);
+      expect(rec.dataSources, hasLength(2));
+      expect(rec.last!['videoUrl'], _kAltMedia1);
+      expect(rec.last!['positionMs'], 9000);
+      expect(find.textContaining('已切换到 $_kAltSource'), findsOneWidget);
+    });
+  });
 }

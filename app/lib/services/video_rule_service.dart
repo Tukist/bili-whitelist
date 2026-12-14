@@ -14,7 +14,9 @@
 ///   单源失败不影响其它源（每个源独立 try/catch + 超时）；
 /// - **不依赖 WebView**：这里全部是「Dio 抓静态 HTML → 纯 Dart DOM 求值」，
 ///   与阅读模块的隐藏 WebView 没有关系；
-/// - **不内置任何规则**：规则由用户导入（见 `video_rule_page.dart`）。
+/// - **不内置任何规则**：本文件只执行规则，规则本身来自随包内置清单
+///   （`video_rule_bundle.dart`，生成物）、用户导入或远程索引
+///   （见 `video_rule_page.dart`）。
 ///
 /// ## 纯函数（可单测，不碰网络）
 /// [applyRuleKeyword] / [resolveRuleUrl] / [dedupeRuleRoads] /
@@ -25,6 +27,7 @@ library;
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 
 import '../models/video_rule.dart';
 import '../utils/text_decoding.dart';
@@ -155,6 +158,42 @@ class RuleDetailResult {
         error: message,
         ruleLikelyBroken: ruleLikelyBroken,
       );
+}
+
+/// 一条「跨源匹配」结果（O2）：另一个源里同一集在哪。
+///
+/// 播放页拿到它之后只需要用 [rule] 重新嗅探 [episode] 的地址；[road] 一并带着
+/// 是为了把新源的整条集列表换进源面板（自动连播才不会退回旧源）。
+class RuleSourceMatch {
+  final VideoRule rule;
+
+  /// 搜索命中的那条结果（诊断用；切源只看 [episode]）。
+  final RuleSearchItem searchItem;
+
+  /// 命中集所在的线路。
+  final RuleRoad road;
+
+  /// 命中的那一集。
+  final RuleEpisode episode;
+
+  /// 命中集在 [road] 里的下标（0 起）。
+  final int episodeIndex;
+
+  const RuleSourceMatch({
+    required this.rule,
+    required this.searchItem,
+    required this.road,
+    required this.episode,
+    required this.episodeIndex,
+  });
+
+  /// 该源这条线路的集数（源面板「换源…」显示用）。
+  int get totalEpisodes => road.episodes.length;
+
+  @override
+  String toString() =>
+      'RuleSourceMatch(${rule.name} · ${road.name} #${episodeIndex + 1}/'
+      '${road.episodes.length} → ${episode.name})';
 }
 
 /// 抓到的一页文本。
@@ -489,6 +528,112 @@ class VideoRuleService {
     return '';
   }
 
+  // ==================== 跨源匹配（O2） ====================
+
+  /// 在当前源这一集失效后，去其它已启用的源里找**同一集**（**永不抛**）。
+  ///
+  /// 匹配口径：用 [workTitle]（作品名）搜每个候选源 → 取第一条结果 → 抓详情 →
+  /// 用 [matchEpisode] 按「集名归一相等 → 集号相等 → 集名包含」三级优先级找集。
+  /// 找不到就跳过这个源，**宁可不切也不乱配**。
+  ///
+  /// - 并发 2（与书源健康检测同档），总预算 [budgetMs]；预算用尽立刻收手，
+  ///   不会让启动播放页的恢复流程等过 8 秒；
+  /// - 最多返回 2 条（播放页拿到后逐个试嗅探，前一个失败还能试下一个）；
+  /// - 每个源的失败原因只写 debugPrint（自动恢复是后台行为，不该弹窗）。
+  Future<List<RuleSourceMatch>> findAlternativeSources({
+    required VideoRule current,
+    required String workTitle,
+    required String episodeName,
+    required int episodeIndex,
+    required List<VideoRule> candidates,
+    int budgetMs = 8000,
+  }) async {
+    final title = workTitle.trim();
+    final matches = <RuleSourceMatch>[];
+    if (title.isEmpty || budgetMs <= 0) return matches;
+    final pool = [
+      for (final rule in candidates)
+        if (rule.enabled && rule.id != current.id && isUsableVideoRule(rule))
+          rule,
+    ];
+    if (pool.isEmpty) return matches;
+
+    final stopwatch = Stopwatch()..start();
+    var next = 0;
+
+    Future<void> worker() async {
+      while (true) {
+        if (matches.length >= 2) return;
+        final i = next++;
+        if (i >= pool.length) return;
+        final remaining = budgetMs - stopwatch.elapsedMilliseconds;
+        if (remaining <= 0) {
+          debugPrint('[video_rule] 跨源匹配预算用尽，停止尝试剩余 '
+              '${pool.length - i} 个源');
+          return;
+        }
+        final rule = pool[i];
+        try {
+          final found = await _matchOneSource(
+            rule,
+            title,
+            episodeName,
+            episodeIndex,
+          ).timeout(Duration(milliseconds: remaining));
+          if (found != null && matches.length < 2) matches.add(found);
+        } on TimeoutException {
+          debugPrint('[video_rule] 跨源「${rule.name}」超预算，跳过');
+        } catch (e) {
+          debugPrint('[video_rule] 跨源「${rule.name}」失败，跳过：$e');
+        }
+      }
+    }
+
+    final workerCount = pool.length < 2 ? pool.length : 2;
+    await Future.wait([for (var i = 0; i < workerCount; i++) worker()]);
+    return matches;
+  }
+
+  /// 单个候选源的「搜索 → 详情 → 找集」；失败 / 找不到返回 null。
+  Future<RuleSourceMatch?> _matchOneSource(
+    VideoRule rule,
+    String workTitle,
+    String episodeName,
+    int episodeIndex,
+  ) async {
+    final groups = await searchAll(workTitle, rules: [rule], concurrency: 1);
+    if (groups.isEmpty) return null;
+    final group = groups.first;
+    if (group.status != RuleSearchStatus.ok || group.items.isEmpty) {
+      debugPrint('[video_rule] 跨源「${rule.name}」搜索未命中：'
+          '${group.status.name}${group.message == null ? '' : ' / ${group.message}'}');
+      return null;
+    }
+    final item = group.items.first;
+    final detail = await loadDetail(rule, item.url);
+    if (!detail.ok) {
+      debugPrint('[video_rule] 跨源「${rule.name}」详情失败：${detail.error}');
+      return null;
+    }
+    for (final road in detail.roads) {
+      final episode = matchEpisode(
+        road.episodes,
+        name: episodeName,
+        index: episodeIndex + 1,
+      );
+      if (episode == null) continue;
+      return RuleSourceMatch(
+        rule: rule,
+        searchItem: item,
+        road: road,
+        episode: episode,
+        episodeIndex: road.episodes.indexWhere((e) => e.url == episode.url),
+      );
+    }
+    debugPrint('[video_rule] 跨源「${rule.name}」没有匹配到「$episodeName」');
+    return null;
+  }
+
   // ==================== 取流 ====================
 
   /// 对某一集做嗅探（转调 [RuleStreamResolver]，**永不抛**）。
@@ -548,6 +693,12 @@ String applyRuleKeyword(String template, String keyword) {
 /// - `//host/x` 补当前 baseUrl 的 scheme；
 /// - `/a/b` 补 host；`a/b` 按 baseUrl 目录拼；
 /// - `javascript:` / `#` / 空串 → 空串（不是可抓的页面）。
+/// 把规则里取到的地址拼成绝对地址（**纯函数，永不抛**）。
+///
+/// 除了常规的相对地址归一，还做一件事（O2，照 Kazumi `normalizeEpisodeUrl`）：
+/// **同主机同端口时，用 baseUrl 的 scheme**。不少站点（如 agedm）自己吐
+/// `http://` 的详情链接，而站点只有 `https://` 能连 —— 直接拿 `http://` 去
+/// 抓就是 20 秒超时。只改协议、不动主机与路径，跨站的链接一律不动。
 String resolveRuleUrl(String raw, String baseUrl) {
   final text = raw.trim();
   if (text.isEmpty) return '';
@@ -571,16 +722,31 @@ String resolveRuleUrl(String raw, String baseUrl) {
   try {
     final uri = Uri.parse(candidate);
     if (uri.isScheme('http') || uri.isScheme('https')) {
-      return uri.toString();
+      return _alignRuleScheme(uri, baseUri).toString();
     }
     if (uri.hasScheme) return ''; // ftp: / data: 之类
     if (baseUri == null) return '';
     final resolved = baseUri.resolveUri(uri);
     if (!resolved.isScheme('http') && !resolved.isScheme('https')) return '';
-    return resolved.toString();
+    return _alignRuleScheme(resolved, baseUri).toString();
   } catch (_) {
     return '';
   }
+}
+
+/// 同主机同端口时对齐到 baseUrl 的协议（见 [resolveRuleUrl] 的说明）。
+Uri _alignRuleScheme(Uri target, Uri? base) {
+  if (base == null) return target;
+  final baseHttps = base.isScheme('https');
+  final targetHttp = target.isScheme('http');
+  if (!baseHttps || !targetHttp) return target;
+  if (target.host != base.host) return target;
+  // 端口也要一致：`https://a:8443` 与 `http://a:8080` 是两个站。
+  // 只在**两端都显式写了端口**时比端口号 —— 一端省略时它用的是 scheme 的默认
+  // 端口（80/443），那本来就是「http 站改成 https 站」这一种情况。
+  if (target.hasPort != base.hasPort) return target;
+  if (target.hasPort && target.port != base.port) return target;
+  return target.replace(scheme: 'https');
 }
 
 /// 集去重：按 URL 去重、**保序**（顺序就是站点给的顺序）。
@@ -610,6 +776,160 @@ List<RuleRoad> dedupeRuleRoads(List<RuleRoad> roads) {
     out.add(RuleRoad(name: '线路 ${out.length + 1}', episodes: episodes));
   }
   return out;
+}
+
+/// 集名归一（O2，纯函数）：跨源匹配前把「第三集」「第3集」「EP03」「第 3 集
+/// 高清」归到同一个键上。
+///
+/// 做四件事（顺序有讲究）：
+/// 1. 全角 → 半角（`０–９` / `Ａ–Ｚ` / 全角空格），否则「第３集」永远配不上；
+/// 2. 中文数字 → 阿拉伯数字（`十二` → `12`，支持十 / 百 / 千；
+///    `万` / `亿` 不动 —— 集名里不该出现，误转换比不转换更糟）；
+/// 3. 去装饰：空白、括号、常见标点、`高清 / 蓝光 / HD / 完整版` 这类后缀；
+/// 4. 小写。
+///
+/// **不做**：不去掉「第…集」前缀本身（它是集名语义的一部分，去掉后
+/// 「第1集」与「第1集预告」更难区分）。
+String normalizeEpisodeName(String raw) {
+  if (raw.isEmpty) return '';
+  final buffer = StringBuffer();
+  for (final unit in raw.codeUnits) {
+    if (unit == 0x3000) {
+      buffer.write(' '); // 全角空格
+    } else if (unit >= 0xFF01 && unit <= 0xFF5E) {
+      buffer.writeCharCode(unit - 0xFEE0); // 全角 ASCII
+    } else {
+      buffer.writeCharCode(unit);
+    }
+  }
+  var text = buffer.toString();
+  text = text.replaceAllMapped(
+    RegExp('[零〇一二两三四五六七八九十百千]+'),
+    (match) {
+      final value = _chineseNumber(match.group(0)!);
+      return value == null ? match.group(0)! : '$value';
+    },
+  );
+  text = text.replaceAll(RegExp(r'[\s\u00A0]+'), '');
+  text = text.replaceAll(
+    RegExp(r'''[\[\]【】()（）{}<>《》「」『』·•\-—_/\\|,，.。:：;；!！?？"'''
+        r"""'“”‘’*#]+"""),
+    '',
+  );
+  for (final token in const [
+    '高清',
+    '超清',
+    '蓝光',
+    '完整版',
+    '在线观看',
+    '手机版',
+    'HD',
+  ]) {
+    text = text.replaceAll(token, '');
+  }
+  return text.toLowerCase();
+}
+
+/// 从集名里解析「第几集」（O2，纯函数；解析不出返回 null）。
+///
+/// 优先级：`第N` > `N集 / N话 / N期` > 最后一个数字。前两条覆盖了规则源里
+/// 绝大多数写法（「第十二集」「12话」），最后一条兜「EP03」这类。
+int? episodeNumberOf(String raw) {
+  final text = normalizeEpisodeName(raw);
+  if (text.isEmpty) return null;
+  for (final pattern in const [
+    r'第(\d+)',
+    r'(\d+)[集话話期]',
+  ]) {
+    final match = RegExp(pattern).firstMatch(text);
+    if (match != null) return int.tryParse(match.group(1)!);
+  }
+  final all = RegExp(r'\d+').allMatches(text);
+  if (all.isEmpty) return null;
+  return int.tryParse(all.last.group(0)!);
+}
+
+/// 在 [episodes] 里找与 [name] / [index] 对应的那一集（**匹配不到返回 null**）。
+///
+/// 三级优先级（宁可不切，不乱配）：
+/// 1. 集名归一后**完全相等**（`第三集` == `第3集` == `第 3 集`）；
+/// 2. 集号相等（从集名里解析；[name] 解析不出时用 [index]（1 起）兜底）；
+/// 3. 集名**包含**（双向包含；只在这一步才放宽）。
+RuleEpisode? matchEpisode(
+  List<RuleEpisode> episodes, {
+  String? name,
+  int? index,
+}) {
+  if (episodes.isEmpty) return null;
+  final target = normalizeEpisodeName(name ?? '');
+  if (target.isEmpty && index == null) return null;
+
+  if (target.isNotEmpty) {
+    for (final episode in episodes) {
+      if (normalizeEpisodeName(episode.name) == target) return episode;
+    }
+  }
+
+  final number = episodeNumberOf(name ?? '') ?? index;
+  if (number != null) {
+    for (final episode in episodes) {
+      if (episodeNumberOf(episode.name) == number) return episode;
+    }
+  }
+
+  if (target.isNotEmpty) {
+    for (final episode in episodes) {
+      final candidate = normalizeEpisodeName(episode.name);
+      if (candidate.isEmpty) continue;
+      if (candidate.contains(target) || target.contains(candidate)) {
+        return episode;
+      }
+    }
+  }
+  return null;
+}
+
+/// 中文数字串 → 整数（只处理到「千」；不认识 / 空串返回 null）。
+///
+/// `十二` = 12、`二十` = 20、`二十三` = 23、`一百零五` = 105。
+int? _chineseNumber(String run) {
+  const digits = {
+    '零': 0,
+    '〇': 0,
+    '一': 1,
+    '二': 2,
+    '两': 2,
+    '三': 3,
+    '四': 4,
+    '五': 5,
+    '六': 6,
+    '七': 7,
+    '八': 8,
+    '九': 9,
+  };
+  var total = 0;
+  var current = 0;
+  var sawAny = false;
+  for (final ch in run.split('')) {
+    final digit = digits[ch];
+    if (digit != null) {
+      current = digit;
+      sawAny = true;
+      continue;
+    }
+    final unit = switch (ch) {
+      '十' => 10,
+      '百' => 100,
+      '千' => 1000,
+      _ => null,
+    };
+    if (unit == null) return null;
+    total += (current == 0 ? 1 : current) * unit;
+    current = 0;
+    sawAny = true;
+  }
+  if (!sawAny) return null;
+  return total + current;
 }
 
 /// 取一个节点上某条选择器的**第一个值**（空选择器 / 取不到返回空串）。
@@ -648,10 +968,11 @@ String? _selectorProblem(SelectorValue selector) {
       return null;
     case SelectorKind.xpath:
       final lower = selector.query.toLowerCase();
+      // `contains(@a,'v')` / `starts-with(@a,'v')` 引擎已经会算（O2，见
+      // `video_rule_html.dart` 的 `_applyXPathPredicate`）；这里挡的是**仍然**
+      // 算不了的那些：`text()`（要看文本节点）、轴、`@*`。
       for (final token in const [
         'text()',
-        'contains(',
-        'starts-with',
         'following-',
         'preceding-',
         'ancestor',

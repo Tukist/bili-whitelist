@@ -107,6 +107,24 @@ void main() {
       expect(resolveRuleUrl('http://x/y', 'https://site/'), 'http://x/y');
     });
 
+    test('同主机同端口：协议跟着 baseUrl（O2，照 Kazumi normalizeEpisodeUrl）', () {
+      // 站点自己吐 http 链接、但只有 https 能连（agedm 就是这样）
+      expect(
+        resolveRuleUrl('http://site/detail/1', 'https://site/'),
+        'https://site/detail/1',
+      );
+      expect(
+        resolveRuleUrl('http://site:8080/detail/1', 'https://site/'),
+        'http://site:8080/detail/1',
+        reason: '端口不同就是另一个站，不能改协议',
+      );
+      expect(
+        resolveRuleUrl('http://other/detail/1', 'https://site/'),
+        'http://other/detail/1',
+        reason: '跨站链接不动',
+      );
+    });
+
     test('不可抓的地址返回空串', () {
       expect(resolveRuleUrl('javascript:void(0)', 'https://site/'), '');
       expect(resolveRuleUrl('#', 'https://site/'), '');
@@ -162,9 +180,27 @@ void main() {
         evaluateSelector(doc, parseSelector("xpath://div[@class='a'][2]//a")).single.value,
         '二',
       );
-      // 不支持的写法返回空（不抛）
+      // O2 起 `contains(@attr,'v')` / `starts-with(@attr,'v')` 会算了
+      // （Kazumi 规则里最常见的两种谓词；语义是 XPath 1.0 的字符串函数）
       expect(
         evaluateSelector(doc, parseSelector('xpath://div[contains(@class,"a")]')),
+        hasLength(2),
+      );
+      expect(
+        evaluateSelector(doc, parseSelector('xpath://a[starts-with(@href,"/2")]')),
+        hasLength(1),
+      );
+      expect(
+        evaluateSelector(doc, parseSelector('xpath://a[contains(@href,"/3")]')),
+        isEmpty,
+      );
+      // 仍然算不了的写法返回空（不抛）
+      expect(
+        evaluateSelector(doc, parseSelector('xpath://div[contains(text(),"a")]')),
+        isEmpty,
+      );
+      expect(
+        evaluateSelector(doc, parseSelector('xpath://a/following-sibling::b')),
         isEmpty,
       );
     });
@@ -356,4 +392,188 @@ void main() {
       expect(videoRuleSelectorProblem(''), isNull);
     });
   });
+
+  // ==================== O2：跨源匹配 ====================
+
+  group('normalizeEpisodeName（纯函数）', () {
+    test('中文数字 / 全角数字 / 阿拉伯数字归一', () {
+      expect(normalizeEpisodeName('第三集'), '第3集');
+      expect(normalizeEpisodeName('第３集'), '第3集');
+      expect(normalizeEpisodeName('第 3 集'), '第3集');
+      expect(normalizeEpisodeName('第十二集'), '第12集');
+      expect(normalizeEpisodeName('第二十三集'), '第23集');
+      expect(normalizeEpisodeName('第一百零五集'), '第105集');
+    });
+
+    test('去装饰：括号 / 标点 / 常见后缀 / 大小写', () {
+      expect(normalizeEpisodeName('【第3集】高清'), '第3集');
+      expect(normalizeEpisodeName('第3集 - 蓝光'), '第3集');
+      expect(normalizeEpisodeName('EP.03'), 'ep03');
+      expect(normalizeEpisodeName('  '), '');
+    });
+
+    test('集号解析：第N > N集/话 > 最后一个数字', () {
+      expect(episodeNumberOf('第十二集'), 12);
+      expect(episodeNumberOf('12话'), 12);
+      expect(episodeNumberOf('EP03'), 3);
+      expect(episodeNumberOf('大结局'), isNull);
+    });
+  });
+
+  group('matchEpisode（三级优先级 + 宁可不切）', () {
+    const episodes = [
+      RuleEpisode(name: '第1集', url: 'a'),
+      RuleEpisode(name: '第二集', url: 'b'),
+      RuleEpisode(name: '12话', url: 'c'),
+      RuleEpisode(name: '第3集预告', url: 'd'),
+    ];
+
+    test('① 集名归一后完全相等', () {
+      expect(matchEpisode(episodes, name: '第2集')?.url, 'b');
+      expect(matchEpisode(episodes, name: '第 2 集')?.url, 'b');
+      expect(matchEpisode(episodes, name: '第一集')?.url, 'a');
+    });
+
+    test('② 集号相等（集名写法不同也能配）', () {
+      // 「第12集」与「12话」归一后不相等，但集号都是 12
+      expect(matchEpisode(episodes, name: '第12集')?.url, 'c');
+      // 集名解析不出号码时，用调用方给的 1 起集号兜底
+      expect(matchEpisode(episodes, name: '大结局', index: 1)?.url, 'a');
+    });
+
+    test('③ 集名包含（前两级都没命中才放宽）', () {
+      expect(matchEpisode(episodes, name: '预告')?.url, 'd');
+    });
+
+    test('匹配不到返回 null（不乱配）', () {
+      expect(matchEpisode(episodes, name: '第9集'), isNull);
+      expect(matchEpisode(episodes, name: '大结局'), isNull);
+      expect(matchEpisode(const [], name: '第1集'), isNull);
+      expect(matchEpisode(episodes), isNull);
+    });
+  });
+
+  group('findAlternativeSources（跨源，永不抛）', () {
+    test('某个源搜索失败时继续下一个', () async {
+      final service = VideoRuleService(
+        fetcher: _fetcher({
+          '/b/search': _searchHtmlFor('/b/detail'),
+          '/b/detail': _detailHtmlFor('/b/play', 2),
+        }),
+      );
+      final matches = await service.findAlternativeSources(
+        current: _rule(name: '当前源'),
+        workTitle: '测试番剧',
+        episodeName: '第2集',
+        episodeIndex: 1,
+        candidates: [
+          _rule(name: '坏源', searchUrl: '/c/search'),
+          _rule(name: '好源', baseUrl: 'http://127.0.0.1:8081/', searchUrl: '/b/search'),
+        ],
+      );
+      expect(matches, hasLength(1));
+      expect(matches.single.rule.name, '好源');
+      expect(matches.single.episode.url, contains('/b/play/2'));
+    });
+
+    test('最多返回 2 条（命中即收手）', () async {
+      final service = VideoRuleService(
+        fetcher: _fetcher({
+          '/b/search': _searchHtmlFor('/b/detail'),
+          '/b/detail': _detailHtmlFor('/b/play', 3),
+          '/d/search': _searchHtmlFor('/d/detail'),
+          '/d/detail': _detailHtmlFor('/d/play', 3),
+          '/e/search': _searchHtmlFor('/e/detail'),
+          '/e/detail': _detailHtmlFor('/e/play', 3),
+        }),
+      );
+      final matches = await service.findAlternativeSources(
+        current: _rule(name: '当前源'),
+        workTitle: '测试番剧',
+        episodeName: '第1集',
+        episodeIndex: 0,
+        candidates: [
+          _rule(name: '源B', baseUrl: 'http://b.example/', searchUrl: '/b/search'),
+          _rule(name: '源D', baseUrl: 'http://d.example/', searchUrl: '/d/search'),
+          _rule(name: '源E', baseUrl: 'http://e.example/', searchUrl: '/e/search'),
+        ],
+      );
+      expect(matches.length, lessThanOrEqualTo(2));
+      expect(matches, hasLength(2));
+    });
+
+    test('预算用尽不再尝试后面的源', () async {
+      var calls = 0;
+      final service = VideoRuleService(fetcher: (uri, headers) async {
+        calls++;
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        return RulePage(url: uri.toString(), body: _searchHtmlFor('/detail'));
+      });
+      final stopwatch = Stopwatch()..start();
+      final matches = await service.findAlternativeSources(
+        current: _rule(name: '当前源'),
+        workTitle: '测试番剧',
+        episodeName: '第1集',
+        episodeIndex: 0,
+        candidates: [
+          _rule(name: '慢1', baseUrl: 'http://s1.example/', searchUrl: '/s1/search'),
+          _rule(name: '慢2', baseUrl: 'http://s2.example/', searchUrl: '/s2/search'),
+          _rule(name: '慢3', baseUrl: 'http://s3.example/', searchUrl: '/s3/search'),
+          _rule(name: '慢4', baseUrl: 'http://s4.example/', searchUrl: '/s4/search'),
+        ],
+        budgetMs: 50,
+      );
+      stopwatch.stop();
+      expect(matches, isEmpty);
+      expect(calls, lessThanOrEqualTo(2),
+          reason: '并发 2，预算一到就不再起新的源');
+      expect(stopwatch.elapsedMilliseconds, lessThan(2000),
+          reason: '不该等满每个源的 20 秒超时');
+    });
+
+    test('地址为空 / 没有候选源 → 空列表，不联网', () async {
+      var calls = 0;
+      final service = VideoRuleService(fetcher: (uri, headers) async {
+        calls++;
+        return RulePage(url: uri.toString(), body: '');
+      });
+      expect(
+        await service.findAlternativeSources(
+          current: _rule(),
+          workTitle: '',
+          episodeName: '第1集',
+          episodeIndex: 0,
+          candidates: [_rule(name: '其它源')],
+        ),
+        isEmpty,
+      );
+      expect(
+        await service.findAlternativeSources(
+          current: _rule(),
+          workTitle: '测试番剧',
+          episodeName: '第1集',
+          episodeIndex: 0,
+          candidates: const [],
+        ),
+        isEmpty,
+      );
+      expect(calls, 0);
+    });
+  });
+}
+
+/// 跨源测试用：一页只有一条结果的搜索页。
+String _searchHtmlFor(String href) =>
+    '<html><body><ul><li class="result-item">'
+    '<a href="$href"><span class="title">测试番剧</span></a>'
+    '</li></ul></body></html>';
+
+/// 跨源测试用：一条线路、[count] 集的详情页。
+String _detailHtmlFor(String prefix, int count) {
+  final buffer = StringBuffer('<html><body><h1>测试番剧</h1><div class="road">');
+  for (var i = 1; i <= count; i++) {
+    buffer.write('<a href="$prefix/$i">第$i集</a>');
+  }
+  buffer.write('</div></body></html>');
+  return buffer.toString();
 }

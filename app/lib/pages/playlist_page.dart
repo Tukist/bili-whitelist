@@ -22,6 +22,8 @@ import '../services/service_locator.dart';
 import '../services/update_service.dart';
 import '../services/update_storage.dart';
 import '../services/upowner_writer.dart';
+import '../services/video_rule_bundle_loader.dart';
+import '../services/video_rule_index_service.dart';
 import '../services/whitelist_write_queue.dart';
 import '../services/whitelist_writer.dart';
 import '../sync/whitelist_freshness.dart';
@@ -244,6 +246,9 @@ class _PlaylistPageState extends State<PlaylistPage> {
   /// 启动 4s 后静默执行一次「B 站关注自动同步」的定时器（dispose 取消）。
   Timer? _followingsSyncTimer;
 
+  /// 启动 8s 后灌入内置视频规则 + 检查远程索引更新的定时器（O1 / O2）。
+  Timer? _videoRuleTimer;
+
   /// 关注自动同步是否正在执行（防启动定时器与登录成功回调并发重复同步）。
   bool _followingsSyncRunning = false;
 
@@ -367,6 +372,13 @@ class _PlaylistPageState extends State<PlaylistPage> {
     // 启动 4s 后静默执行一次「B 站关注自动同步」（登录态恢复后延迟执行，
     // 避免启动抢网络；见 _runFollowingsAutoSync / FollowingsAutoSyncService）。
     _scheduleFollowingsAutoSync();
+    // 首次 / 升级后把随包内置的视频规则灌进本机（O1），并静默检查一次远程
+    // 索引更新（O2，每日最多一次、没填地址不联网）。延迟 8 秒：避开信箱 /
+    // 关注同步抢启动网络（内置包是纯本地读写，跟着一起等没有副作用）。
+    // 顺序不能反：首次启动的索引地址是**播种出来的**，自动同步要看到它。
+    _videoRuleTimer = Timer(const Duration(seconds: 8), () {
+      unawaited(_startupVideoRules());
+    });
     // 冷启动读一次剪贴板（v2.35.0）：等首页首帧之后再等一会儿，
     // 见 [_scheduleClipboardOpen] 的时机说明。
     WidgetsBinding.instance
@@ -378,6 +390,7 @@ class _PlaylistPageState extends State<PlaylistPage> {
     _startupUpdateTimer?.cancel();
     _inboxCheckTimer?.cancel();
     _followingsSyncTimer?.cancel();
+    _videoRuleTimer?.cancel();
     _clipboardTimer?.cancel();
     _pageController.dispose();
     super.dispose();
@@ -757,6 +770,19 @@ class _PlaylistPageState extends State<PlaylistPage> {
       context,
     ).push(MaterialPageRoute<void>(builder: (_) => const InboxPage()));
     if (mounted) await _refreshInboxCount();
+  }
+
+  /// 8 秒延迟块里的「视频规则启动序列」（O1 + O2）。
+  ///
+  /// 三步**必须串行**：内置包灌入 → 播种默认索引地址 → 静默检查更新。
+  /// 首次启动时自动同步要拉的地址正是第二步播种出来的，并发跑会让第一次
+  /// 启动白等一天（`autoUpdateIfDue` 看到空地址就返回了）。三个方法都
+  /// **永不抛**，这里不再兜一层。
+  Future<void> _startupVideoRules() async {
+    await seedBundledVideoRulesIfNeeded();
+    final index = VideoRuleIndexService();
+    await index.seedDefaultIndexUrlIfNeeded();
+    await index.autoUpdateIfDue();
   }
 
   /// 启动 4 秒后静默执行一次关注自动同步（登录态恢复后延迟执行，避免启动

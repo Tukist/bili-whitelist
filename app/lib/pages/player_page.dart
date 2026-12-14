@@ -20,6 +20,7 @@ import '../models/float_window_prefs.dart';
 import '../models/playlist_context.dart';
 import '../models/subtitle.dart';
 import '../models/upowner.dart';
+import '../models/video_rule.dart';
 import '../models/whitelist_video.dart';
 import '../player/bili_dash_player.dart';
 import '../services/bili_history_reporter.dart';
@@ -37,6 +38,8 @@ import '../services/rule_stream_resolver.dart';
 import '../services/share_service.dart';
 import '../services/stream_status_store.dart';
 import '../services/ui_prefs_store.dart';
+import '../services/video_rule_service.dart';
+import '../services/video_rule_store.dart';
 import '../services/video_shot_service.dart';
 import '../services/watch_stats.dart';
 import '../services/whitelist_writer.dart';
@@ -1571,6 +1574,14 @@ class PlayerPage extends StatefulWidget {
   /// 行为一个字节都不变。
   final ExternalStream? externalStream;
 
+  /// 跨源匹配服务（**仅测试注入用**；生产传 null，由 State 自建）。
+  ///
+  /// 存在的理由：自动恢复的第二步（跨源）会真的搜索 / 抓详情页，测试必须能
+  /// 用假服务精确控制「哪些源命中、命中哪一集」，否则只能靠 HTTP 层替身
+  /// 把整套规则解析逻辑再实现一遍。
+  @visibleForTesting
+  final VideoRuleService? ruleService;
+
   const PlayerPage({
     super.key,
     required this.video,
@@ -1583,6 +1594,7 @@ class PlayerPage extends StatefulWidget {
     this.playViewFetcher,
     this.localMedia,
     this.externalStream,
+    this.ruleService,
   });
 
   @override
@@ -1603,7 +1615,17 @@ class _PlayerPageState extends State<PlayerPage>
   // -------------------------------------------------------------------------
 
   /// 外部流参数（非空 = 本次走规则源；见 [PlayerPage.externalStream]）。
-  ExternalStream? get _ext => widget.externalStream;
+  ///
+  /// O2 起跨源切换会改这份**页面内**的副本（[ExternalStream] 不可变，直接换
+  /// 引用）；源面板 / 信息条 / 自动连播都读这里，所以切源后它们一起更新。
+  ExternalStream? get _ext => _extOverride ?? widget.externalStream;
+
+  /// 跨源切换后的当前流（null = 还在用构造参数给的那份）。
+  ExternalStream? _extOverride;
+
+  /// 跨源匹配服务（生产用默认实现；见 [PlayerPage.ruleService]）。
+  late final VideoRuleService _ruleService =
+      widget.ruleService ?? VideoRuleService();
 
   /// 是不是「外部流」播放（B 站相关能力整体收掉）。
   bool get _isExternalStream => _ext != null;
@@ -1614,8 +1636,13 @@ class _PlayerPageState extends State<PlayerPage>
   /// 正在重新嗅探（挡连点 / 并发续播）。
   bool _extResolving = false;
 
-  /// 本集已经因错误重解析过一次（预算一次，成功 READY 后清零）。
-  bool _extRecovered = false;
+  /// 本集错误恢复走到第几步（O2）：0 = 还没试 / 1 = 已重嗅一次 /
+  /// 2 = 已试过跨源。成功 READY、切集、切源后清零。
+  ///
+  /// 为什么用「步数」而不是「试过一次」的布尔：重嗅本身成功、但拿到的地址
+  /// 依然是 404（站点返回的页面没变）时，下一次报错必须继续走到跨源，而不是
+  /// 直接落终局错误。三次（重嗅 → 跨源 → 终局）是硬上限，不会无限重试。
+  int _extRecoverStage = 0;
 
   // -------------------------------------------------------------------------
   // 播放上下文（同合集 / 同 UP 主页的上下集切换，v2.30.0+）
@@ -3930,19 +3957,29 @@ class _PlayerPageState extends State<PlayerPage>
     _lineCursor = -1;
   }
 
-  /// 用同一个规则重新嗅探某一集（**永不抛**，失败折成 [RuleStream.error]）。
-  Future<RuleStream> _sniffExternal(String episodeUrl) async {
+  /// 重新嗅探某一集（**永不抛**，失败折成 [RuleStream.error]）。
+  ///
+  /// [rule] 为空时用当前流的规则（重解析本集）；跨源切换时传目标源的规则。
+  /// [timeoutMs] 为空时用 [ExternalStream.timeoutMs]；自动恢复会按剩余预算
+  /// 传一个更短的超时，避免一次嗅探就吃掉整个 20 秒预算。
+  Future<RuleStream> _sniffExternal(
+    String episodeUrl, {
+    VideoRule? rule,
+    int? timeoutMs,
+  }) async {
     final ext = _ext;
-    if (ext == null || episodeUrl.trim().isEmpty) {
+    final targetRule = rule ?? ext?.rule;
+    if (targetRule == null || episodeUrl.trim().isEmpty) {
       return RuleStream.failure('notFound');
     }
+    final timeout = timeoutMs ?? ext?.timeoutMs ?? targetRule.play.timeoutMs;
     final stream = await RuleStreamResolver().resolve(
-      rule: ext.rule,
+      rule: targetRule,
       episodeUrl: episodeUrl,
-      timeoutMs: ext.timeoutMs,
+      timeoutMs: timeout,
     );
     debugPrint('[player_page] 外部流嗅探 ${stream.ok ? stream.url : stream.error} '
-        'episode=$episodeUrl');
+        'source=${targetRule.name} episode=$episodeUrl');
     return stream;
   }
 
@@ -3973,7 +4010,7 @@ class _PlayerPageState extends State<PlayerPage>
       // 成功才移动集号：失败时界面仍指着上一集，重试按钮重新解析的是同一集
       setState(() {
         _extEpisodeIndex = index;
-        _extRecovered = false;
+        _extRecoverStage = 0;
       });
       await _playExternalStream(
         url: stream.url,
@@ -4002,8 +4039,12 @@ class _PlayerPageState extends State<PlayerPage>
   /// 当前集重新嗅探（源面板「重新解析本集」/ onUrlExpired / onError）。
   ///
   /// [showFailure] 为真时失败弹错误态；自动恢复路径传 false（由调用方决定
-  /// 是继续退避还是放弃）。
-  Future<bool> _reextResolveCurrent({bool showFailure = true}) async {
+  /// 是继续退避还是放弃）。[budgetRemainingMs] 非空时按剩余预算压缩嗅探
+  /// 超时（自动恢复总共只有 20 秒，一次嗅探不能吃掉全部）。
+  Future<bool> _reextResolveCurrent({
+    bool showFailure = true,
+    int? budgetRemainingMs,
+  }) async {
     final ext = _ext;
     if (ext == null) return false;
     if (_extResolving) return false;
@@ -4019,7 +4060,12 @@ class _PlayerPageState extends State<PlayerPage>
     _extResolving = true;
     if (mounted) setState(() => _buffering = true);
     try {
-      final stream = await _sniffExternal(episode.url);
+      final stream = await _sniffExternal(
+        episode.url,
+        timeoutMs: budgetRemainingMs == null
+            ? null
+            : _shrinkSniffTimeout(ext.timeoutMs, budgetRemainingMs),
+      );
       if (!mounted) return false;
       if (!stream.ok) {
         if (showFailure) {
@@ -4047,23 +4093,294 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
-  /// 外部流的错误恢复：重新嗅探同一集，**每次成功起播只自动试一次**。
+  /// 外部流的错误恢复（O2）：① 重嗅当前集 1 次 → ② 跨源（最多 2 个源）→
+  /// ③ 终局错误；**总预算 20 秒**。
   ///
-  /// 为什么只试一次：第三方站的流地址失效通常意味着页面那一侧的 token 也
-  /// 过期了，同一集连试只会让用户对着转圈看几十秒；一次不行就落错误态，把
-  /// 「重新解析本集」留给用户手动点（源面板里就有）。预算在 onPrepared
-  /// （真的起播了）时复位，所以拖进度后偶发的一次错误仍能自愈。
+  /// 为什么先重嗅再跨源：同一个源重嗅往往只是 token 过期（几百毫秒就能好），
+  /// 跨源要搜索 + 抓详情 + 嗅探，慢得多；直接跨源会让「刷新一下就好」的情况
+  /// 白换一个源。跨源也失败才落错误态，把「重新解析本集」留给用户手动点。
+  /// 成功起播（`onPrepared`）后本集预算复位，所以拖进度后的偶发错误仍能自愈。
+  static const Duration _kExternalRecoverBudget = Duration(seconds: 20);
+
   Future<void> _recoverExternal(String reason) async {
     if (!mounted || _error != null || _extResolving) return;
-    if (_extRecovered) {
-      _showFatal('流地址失效（$reason），本集已重试过一次');
+    if (_extRecoverStage >= 2) {
+      _showFatal('流地址失效（$reason），已经重试过本集和换源');
       return;
     }
-    _extRecovered = true;
-    debugPrint('[player_page] 外部流恢复：$reason');
-    final ok = await _reextResolveCurrent(showFailure: false);
-    if (!ok && mounted && _error == null) {
-      _showFatal('流地址失效（$reason），重新解析也没拿到可播放的地址');
+    debugPrint('[player_page] 外部流恢复：$reason（阶段 $_extRecoverStage）');
+    final stopwatch = Stopwatch()..start();
+    if (_extRecoverStage == 0) {
+      // ① 重嗅当前集（1 次）；按剩余预算压缩嗅探超时
+      _extRecoverStage = 1;
+      final ok = await _reextResolveCurrent(
+        showFailure: false,
+        budgetRemainingMs: _remainingBudgetMs(stopwatch),
+      );
+      if (ok || !mounted || _error != null) return;
+    }
+    // ② 跨源（最多 2 个源；每个命中源再试嗅探）。
+    // 阶段 1 也走这里：重嗅成功但拿到的地址依旧播不了时，下一次报错要接着
+    // 换源，而不是直接判死。
+    _extRecoverStage = 2;
+    final switched = await _autoSwitchExternalSource(stopwatch);
+    if (switched || !mounted || _error != null) return;
+    // ③ 三次都没成：终局错误
+    _showFatal('流地址失效（$reason），重新解析也没拿到可播放的地址');
+  }
+
+  /// 自动恢复的剩余预算（毫秒；可能为负）。
+  int _remainingBudgetMs(Stopwatch stopwatch) =>
+      _kExternalRecoverBudget.inMilliseconds - stopwatch.elapsedMilliseconds;
+
+  /// 嗅探超时取「规则自己的超时」与「剩余预算」的较小值。
+  int _shrinkSniffTimeout(int ruleTimeoutMs, int remainingMs) {
+    final left = remainingMs.clamp(1, 60000);
+    return ruleTimeoutMs < left ? ruleTimeoutMs : left;
+  }
+
+  /// 自动恢复第二步：在其它已启用的源里找同一集并切过去。
+  Future<bool> _autoSwitchExternalSource(Stopwatch stopwatch) async {
+    final ext = _ext;
+    if (ext == null) return false;
+    final remaining = _remainingBudgetMs(stopwatch);
+    if (remaining < 1500) {
+      debugPrint('[player_page] 外部流跨源跳过：剩余预算 ${remaining}ms');
+      return false;
+    }
+    List<VideoRule> rules;
+    try {
+      rules = await VideoRuleStore.instance.getAll();
+    } catch (_) {
+      return false;
+    }
+    final episode = (_extEpisodeIndex >= 0 &&
+            _extEpisodeIndex < ext.episodes.length)
+        ? ext.episodes[_extEpisodeIndex]
+        : null;
+    final matches = await _ruleService.findAlternativeSources(
+      current: ext.rule,
+      workTitle: ext.title,
+      episodeName: episode?.name ?? '',
+      episodeIndex: _extEpisodeIndex,
+      candidates: rules,
+      budgetMs: remaining,
+    );
+    if (matches.isEmpty) {
+      debugPrint('[player_page] 外部流跨源：没有匹配到其它源');
+      return false;
+    }
+    for (final match in matches) {
+      final left = _remainingBudgetMs(stopwatch);
+      if (left <= 0) return false;
+      if (await _applySourceMatch(match, timeoutMs: left, auto: true)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// 切到 [match] 指向的源 + 集；成功返回 true（**永不抛**）。
+  ///
+  /// **必须带当前位置起播**：用户是在看剧中途被换源的，从头播等于把进度丢了。
+  Future<bool> _applySourceMatch(
+    RuleSourceMatch match, {
+    required int timeoutMs,
+    required bool auto,
+  }) async {
+    if (!mounted || _extResolving) return false;
+    final ext = _ext;
+    if (ext == null) return false;
+    final position = await _player?.getPosition() ?? _positionMs;
+    _extResolving = true;
+    if (mounted) setState(() => _buffering = true);
+    try {
+      final stream = await _sniffExternal(
+        match.episode.url,
+        rule: match.rule,
+        timeoutMs: _shrinkSniffTimeout(match.rule.play.timeoutMs, timeoutMs),
+      );
+      if (!mounted) return false;
+      if (!stream.ok) {
+        debugPrint('[player_page] 跨源「${match.rule.name}」嗅探失败：'
+            '${stream.error}');
+        return false;
+      }
+      final road = match.road;
+      final index = match.episodeIndex >= 0 ? match.episodeIndex : 0;
+      final headers = stream.headers.isEmpty
+          ? match.rule.headers.toRequestHeaders()
+          : stream.headers;
+      setState(() {
+        _extOverride = ExternalStream(
+          url: stream.url,
+          format: _formatOf(stream),
+          headers: headers,
+          episodes: [
+            for (final episode in road.episodes)
+              RuleEpisodeRef(name: episode.name, url: episode.url),
+          ],
+          episodeIndex: index,
+          sourceName: match.rule.name,
+          title: ext.title,
+          cover: ext.cover,
+          roadName: road.name,
+          rule: match.rule,
+          episodeUrl: match.episode.url,
+          timeoutMs: match.rule.play.timeoutMs,
+        );
+        _extEpisodeIndex = index;
+        _extRecoverStage = 0;
+        _error = null;
+        _completed = false;
+      });
+      await _playExternalStream(
+        url: stream.url,
+        format: _formatOf(stream),
+        headers: headers,
+        positionMs: position,
+      );
+      // 换源后原生倍速会回到 1x：按界面上的档位补一次
+      await _player?.setPlaybackSpeed(_speed);
+      if (mounted) {
+        AppSnack.show(
+          context,
+          auto ? '已自动切换到 ${match.rule.name}' : '已切换到 ${match.rule.name}',
+        );
+      }
+      return true;
+    } catch (e) {
+      debugPrint('[player_page] 跨源「${match.rule.name}」失败：$e');
+      return false;
+    } finally {
+      _extResolving = false;
+      if (mounted) setState(() => _buffering = false);
+    }
+  }
+
+  /// 「换源…」面板：在其它源里找同一集（最多 8 秒预算）。
+  Future<List<RuleSourceMatch>> _loadAlternativeSources() async {
+    final ext = _ext;
+    if (ext == null) return const [];
+    List<VideoRule> rules;
+    try {
+      rules = await VideoRuleStore.instance.getAll();
+    } catch (_) {
+      return const [];
+    }
+    final episode = (_extEpisodeIndex >= 0 &&
+            _extEpisodeIndex < ext.episodes.length)
+        ? ext.episodes[_extEpisodeIndex]
+        : null;
+    return _ruleService.findAlternativeSources(
+      current: ext.rule,
+      workTitle: ext.title,
+      episodeName: episode?.name ?? '',
+      episodeIndex: _extEpisodeIndex,
+      candidates: rules,
+      budgetMs: 8000,
+    );
+  }
+
+  /// 源面板「换源…」：列出其它源（名字 + 集数），点了就切。
+  Future<void> _showAlternativeSourcesSheet() async {
+    if (_ext == null) return;
+    final future = _loadAlternativeSources();
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (sheetContext) {
+        return SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.7,
+            ),
+            child: FutureBuilder<List<RuleSourceMatch>>(
+              future: future,
+              builder: (context, snapshot) {
+                final matches = snapshot.data ?? const <RuleSourceMatch>[];
+                final loading =
+                    snapshot.connectionState == ConnectionState.waiting;
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(
+                          kPagePadH, 0, kPagePadH, kSpace8),
+                      child: Text(
+                        '换源 · 找同一集',
+                        style: kTypeTitleS.copyWith(color: kInkBlack),
+                      ),
+                    ),
+                    if (loading)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(horizontal: kPagePadH),
+                        child: LinearProgressIndicator(minHeight: 2),
+                      ),
+                    if (!loading && matches.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(
+                            kPagePadH, kSpace8, kPagePadH, kSpace16),
+                        child: Text(
+                          '没有在其它已启用的源里找到这一集。',
+                          key: const ValueKey('player-ext-no-alternative'),
+                          style: kTypeBodyS.copyWith(color: kInkGray50),
+                        ),
+                      ),
+                    if (matches.isNotEmpty)
+                      Flexible(
+                        child: ListView.builder(
+                          shrinkWrap: true,
+                          itemCount: matches.length,
+                          itemBuilder: (context, i) {
+                            final match = matches[i];
+                            return ListTile(
+                              key: ValueKey('player-ext-alternative-$i'),
+                              title: Text(
+                                match.rule.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              subtitle: Text(
+                                '${match.road.episodes.length} 集 · '
+                                '匹配到「${match.episode.name}」',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              onTap: () {
+                                Navigator.of(sheetContext).pop();
+                                unawaited(_switchToSourceMatch(match));
+                              },
+                            );
+                          },
+                        ),
+                      ),
+                    Padding(
+                      padding: EdgeInsets.only(
+                          bottom: kSpace8 +
+                              MediaQuery.viewPaddingOf(sheetContext).bottom),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// 手动「换源…」点选后切换；失败给一句提示（不落终局错误态）。
+  Future<void> _switchToSourceMatch(RuleSourceMatch match) async {
+    final ok = await _applySourceMatch(
+      match,
+      timeoutMs: match.rule.play.timeoutMs,
+      auto: false,
+    );
+    if (!ok && mounted) {
+      AppSnack.show(context, '切换到 ${match.rule.name} 失败', kind: SnackKind.error);
     }
   }
 
@@ -4172,6 +4489,16 @@ class _PlayerPageState extends State<PlayerPage>
                   onTap: () {
                     Navigator.of(sheetContext).pop();
                     unawaited(_reextResolveCurrent());
+                  },
+                ),
+                ListTile(
+                  key: const ValueKey('player-ext-switch-source'),
+                  leading: const Icon(Icons.swap_horiz, size: 20),
+                  title: const Text('换源…'),
+                  subtitle: const Text('从其它已启用的源里找同一集'),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    unawaited(_showAlternativeSourcesSheet());
                   },
                 ),
                 Padding(
@@ -4696,8 +5023,8 @@ class _PlayerPageState extends State<PlayerPage>
       // 新流成功 READY → 自动续播预算清零：每段播放独立预算，
       // 播放中多次零星网络抖动各自都能拿到完整重试次数
       _autoRecoverFails = 0;
-      // 外部流：本集的重解析预算同样在真正 READY 后复位
-      _extRecovered = false;
+      // 外部流：本集的重解析 / 跨源预算同样在真正 READY 后复位
+      _extRecoverStage = 0;
     });
     // 画面就绪（含切集/续播后的再次 READY）→ 按新状态更新「保持亮屏」（v2.60.0）
     _syncKeepScreenOn();
@@ -4744,7 +5071,7 @@ class _PlayerPageState extends State<PlayerPage>
     unawaited(_syncNowPlaying()); // 通知副标题 → 已播完
     // 外部流（N2）：有下一集就自动连播（最后一集停在「已播完」）。
     if (_isExternalStream) {
-      _extRecovered = false;
+      _extRecoverStage = 0;
       unawaited(_playExternalNext());
     }
   }

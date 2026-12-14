@@ -12,6 +12,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:bili_whitelist_app/models/video_rule.dart';
 import 'package:bili_whitelist_app/pages/video_rule_page.dart';
 import 'package:bili_whitelist_app/services/file_import_service.dart';
+import 'package:bili_whitelist_app/services/video_rule_index_service.dart';
 import 'package:bili_whitelist_app/services/video_rule_store.dart';
 
 Map<String, dynamic> _ruleJson({
@@ -55,13 +56,56 @@ void _mockFilePicker(Object? payload) {
       .setMockMethodCallHandler(FileImportService.channel, null));
 }
 
-Future<void> _pump(WidgetTester tester, {bool narrow = false}) async {
+Future<void> _pump(
+  WidgetTester tester, {
+  bool narrow = false,
+  VideoRuleIndexService? indexService,
+}) async {
   tester.view.devicePixelRatio = 1.0;
   tester.view.physicalSize = Size(narrow ? 360 : 411, narrow ? 640 : 914);
   addTearDown(tester.view.reset);
-  await tester.pumpWidget(const MaterialApp(home: VideoRulePage()));
+  await tester.pumpWidget(MaterialApp(
+    home: VideoRulePage(indexService: indexService),
+  ));
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 200));
+}
+
+/// 假索引服务：页面只负责「预填地址 → 调服务 → 显示结果」这一层接线。
+///
+/// 真实抓取 / 合并逻辑在 `video_rule_index_service_test.dart` 里用假
+/// `HttpClientAdapter` 测（那里没有 widget 的 fake-async 干扰）。
+class _FakeIndexService extends VideoRuleIndexService {
+  _FakeIndexService({
+    this.savedUrl = '',
+    this.result = const VideoRuleIndexResult(),
+    this.onFetch,
+  });
+
+  final String savedUrl;
+  final VideoRuleIndexResult result;
+  final Future<void> Function(String url)? onFetch;
+
+  /// 页面实际调了几次、用的什么地址。
+  final List<String> fetchedUrls = [];
+
+  @override
+  Future<String> loadSavedUrl() async => savedUrl;
+
+  @override
+  Future<({String at, String summary})?> loadLastSync() async => null;
+
+  @override
+  Future<VideoRuleIndexResult> fetchIndex({
+    required String url,
+    String mirrorPrefix = '',
+    int maxRules = VideoRuleStore.maxRules,
+    VideoRuleStore? store,
+  }) async {
+    fetchedUrls.add(url);
+    await onFetch?.call(url);
+    return result;
+  }
 }
 
 void main() {
@@ -228,5 +272,179 @@ void main() {
       expect(result.rules.single.name, '包里的源');
       expect(result.skipped, isEmpty);
     });
+  });
+
+  // ==================== O1：内置包信息 + 远程索引 ====================
+
+  group('内置规则信息（O1）', () {
+    test('版本号格式化：yyyyMMddHHmm → 人看的日期', () {
+      expect(videoRuleBundleVersionLabel(202612142131), '2026-12-14 21:31');
+      expect(videoRuleBundleVersionLabel(3), '3', reason: '不是 12 位就原样返回');
+      expect(videoRuleBundleVersionLabel(20261214213), '20261214213');
+    });
+
+    test('顶部文案：0 条给说明，有内置时给条数与版本', () {
+      expect(
+        videoRuleBundleStripText(ruleCount: 0, version: 202612142131),
+        contains('本版未内置规则'),
+      );
+      expect(
+        videoRuleBundleStripText(ruleCount: 0, version: 202612142131),
+        contains('从索引地址更新'),
+      );
+      expect(
+        videoRuleBundleStripText(ruleCount: 3, version: 202612142131),
+        '内置规则 3 条 · 版本 2026-12-14 21:31',
+      );
+    });
+
+    test('列表头：有内置说「其中内置 M 条」，没有时保留原句', () {
+      expect(videoRuleListHeaderText(total: 2, bundled: 0),
+          '共 2 个源 · 本 App 不内置任何视频源');
+      expect(videoRuleListHeaderText(total: 5, bundled: 2),
+          '共 5 个源 · 其中内置 2 条');
+    });
+
+    testWidgets('仓库内置清单为空：页面顶部显示「本版未内置规则」说明', (tester) async {
+      await _pump(tester, narrow: true);
+
+      expect(find.byKey(const ValueKey('video-rule-bundle-info')), findsOneWidget);
+      expect(find.textContaining('本版未内置规则'), findsOneWidget);
+      expect(tester.takeException(), isNull, reason: '360dp 不溢出');
+    });
+  });
+
+  testWidgets('⋮ → 从索引地址更新：预填地址、调服务、结果显示四项计数', (tester) async {
+    final fake = _FakeIndexService(
+      savedUrl: 'https://index.example/index.json',
+      result: const VideoRuleIndexResult(added: 1, total: 1),
+      onFetch: (url) async {
+        // 服务真的落库时页面要能重读出来（这里用假服务模拟落库）
+        await VideoRuleStore().upsertAll([
+          parseVideoRule(_ruleJson(
+            name: '索引源',
+            baseUrl: 'https://index.example/',
+          )),
+        ]);
+      },
+    );
+    await _pump(tester, indexService: fake);
+
+    await tester.tap(find.byKey(const ValueKey('video-rule-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('从索引地址更新…'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('从索引地址更新'), findsOneWidget);
+    expect(find.text('https://index.example/index.json'), findsOneWidget,
+        reason: 'URL 预填上次存的那份');
+
+    await tester.tap(find.byKey(const ValueKey('video-rule-index-apply')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    expect(fake.fetchedUrls, ['https://index.example/index.json']);
+    expect(find.textContaining('新增 1 / 更新 0 / 跳过 0 / 失败 0'), findsOneWidget);
+    expect(find.text('索引源'), findsOneWidget, reason: '更新后列表要重读');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('索引更新失败：错误类提示条带原因', (tester) async {
+    final fake = _FakeIndexService(
+      savedUrl: 'https://index.example/index.json',
+      result: const VideoRuleIndexResult(fatalError: '服务器返回 HTTP 500'),
+    );
+    await _pump(tester, indexService: fake);
+
+    await tester.tap(find.byKey(const ValueKey('video-rule-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('从索引地址更新…'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('video-rule-index-apply')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    expect(find.textContaining('更新失败：服务器返回 HTTP 500'), findsOneWidget);
+  });
+
+  testWidgets('没填索引地址就点更新：先拦住，不调服务', (tester) async {
+    final fake = _FakeIndexService();
+    await _pump(tester, indexService: fake);
+
+    await tester.tap(find.byKey(const ValueKey('video-rule-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('从索引地址更新…'));
+    await tester.pumpAndSettle();
+    // O2 起对话框会预填内置默认仓库，所以要先把输入框清空才能测「空地址」这条
+    await tester.enterText(
+      find.byKey(const ValueKey('video-rule-index-url')),
+      '',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('video-rule-index-apply')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('先填一个索引地址'), findsOneWidget);
+    expect(fake.fetchedUrls, isEmpty);
+  });
+
+  // ==================== O2：内置默认仓库 ====================
+
+  testWidgets('没存过地址：对话框预填内置默认仓库，并标出「默认仓库」', (tester) async {
+    final fake = _FakeIndexService();
+    await _pump(tester, indexService: fake);
+
+    await tester.tap(find.byKey(const ValueKey('video-rule-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('从索引地址更新…'));
+    await tester.pumpAndSettle();
+
+    expect(find.text(kDefaultVideoRuleIndexUrl), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('video-rule-index-default-hint')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('默认仓库'), findsWidgets);
+  });
+
+  testWidgets('存过地址：预填用户那份，不显示「默认仓库」小字', (tester) async {
+    final fake = _FakeIndexService(savedUrl: 'https://mine.example/i.json');
+    await _pump(tester, indexService: fake);
+
+    await tester.tap(find.byKey(const ValueKey('video-rule-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('从索引地址更新…'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('https://mine.example/i.json'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('video-rule-index-default-hint')),
+      findsNothing,
+    );
+  });
+
+  test('页面顶部：内置 N 条 / 仓库 M 条（仓库数 = 总数 − 内置数）', () {
+    expect(videoRuleInventoryText(total: 13, bundled: 0), '内置 0 条 / 仓库 13 条');
+    expect(videoRuleInventoryText(total: 5, bundled: 2), '内置 2 条 / 仓库 3 条');
+    expect(
+      videoRuleInventoryText(total: 1, bundled: 2),
+      '内置 2 条 / 仓库 0 条',
+      reason: '内置比总数还大时不出现负数',
+    );
+  });
+
+  testWidgets('规则列表上方显示「内置 / 仓库」与「上次同步」', (tester) async {
+    await VideoRuleStore().upsertAll([
+      parseVideoRule(_ruleJson(name: '甲')),
+      parseVideoRule(_ruleJson(name: '乙', baseUrl: 'http://127.0.0.1:8081/')),
+    ]);
+    await _pump(tester);
+
+    final text = tester
+        .widget<Text>(find.byKey(const ValueKey('video-rule-inventory')))
+        .data!;
+    expect(text, contains('内置 0 条 / 仓库 2 条'));
+    expect(text, contains('上次同步：未同步'));
+    expect(tester.takeException(), isNull, reason: '360dp 不溢出');
   });
 }

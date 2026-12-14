@@ -106,17 +106,7 @@ class VideoRuleStore {
           hit = true;
           // 只换 enabled，其余字段原样保留（normalize 会把已归一的选择器再走一遍，
           // 是幂等的；这里显式绕开它，免得用户的规则串被二次改写）
-          next.add(VideoRule(
-            schema: r.schema,
-            id: r.id,
-            name: r.name,
-            enabled: enabled,
-            baseUrl: r.baseUrl,
-            search: r.search,
-            chapters: r.chapters,
-            play: r.play,
-            headers: r.headers,
-          ));
+          next.add(rebuildVideoRule(r, enabled: enabled));
         } else {
           next.add(r);
         }

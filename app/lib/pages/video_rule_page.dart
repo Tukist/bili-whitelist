@@ -1,9 +1,20 @@
-/// 视频源管理页（N2）：规则列表 + 导入 / 启停 / 删除 / 查看 JSON。
+/// 视频源管理页（N2 / O1 / O2）：规则列表 + 导入 / 启停 / 删除 / 查看 JSON +
+/// 远程索引更新。
 ///
-/// ## 这个 App **不内置任何视频源**
-/// 规则全部由用户自己导入（剪贴板 / 文件）。页面上这句话是空态的主文案，
-/// 不是装饰：内置规则意味着替用户决定看哪个站，也意味着站点一改版 App 就
-/// 「坏了」，维护成本与合规风险都不该由客户端承担。
+/// ## 规则从哪来（三条路）
+/// 1. **随包内置**（O1）：`services/video_rule_bundle.dart` 是
+///    `app/tools/build_video_rules.dart` 生成的常量文件，首次启动 / 升级时由
+///    `video_rule_bundle_loader.dart` 合并进本机。仓库里这份清单**初始为空**
+///    —— 内置哪些站由发布方给一个索引地址生成，工具本身不认识任何具体站点。
+/// 2. **用户自己导入**：剪贴板 / 文件（单个对象、数组、`{"rules":[…]}` 都认）。
+/// 3. **远程索引（O2 起有默认值）**：本页 ⋮ →「从索引地址更新…」，地址框
+///    预填「上次存的那份 → 否则内置默认仓库」（`kDefaultVideoRuleIndexUrl`，
+///    与 Kazumi 同一个仓库），用默认值时多一行「默认仓库」小字；同一个地址
+///    可以反复更新。首次启动时地址由 `seedDefaultIndexUrlIfNeeded` 自动写入，
+///    启动 8 秒后还会静默检查一次（见 `playlist_page` 的启动序列）。
+///
+/// 后两条与内置包共用同一套合并语义（`video_rule_merge.dart`）：同 id 的规则
+/// 只有 `version` 更高才替换字段，`enabled` **永远保留用户的选择**。
 ///
 /// ## 导入口径
 /// - 支持**单个对象**或**数组**；同名（id 相同）覆盖，但**保留原来的启用态**
@@ -20,6 +31,8 @@ import 'package:flutter/services.dart';
 
 import '../models/video_rule.dart';
 import '../services/file_import_service.dart';
+import '../services/video_rule_bundle.dart';
+import '../services/video_rule_index_service.dart';
 import '../services/video_rule_store.dart';
 import '../theme/app_palette.dart';
 import '../theme/app_tokens.dart';
@@ -100,17 +113,86 @@ VideoRuleImportResult parseVideoRuleImport({
 }
 
 /// 只换 enabled、其余字段原样（导入覆盖时保留用户手动停用的状态）。
-VideoRule videoRuleWithEnabled(VideoRule rule, bool enabled) => VideoRule(
-      schema: rule.schema,
-      id: rule.id,
-      name: rule.name,
-      enabled: enabled,
-      baseUrl: rule.baseUrl,
-      search: rule.search,
-      chapters: rule.chapters,
-      play: rule.play,
-      headers: rule.headers,
-    );
+///
+/// 走模型的 [rebuildVideoRule]：以后 `VideoRule` 再加字段时这里不用跟着改
+/// （O1 的 `version` 就是靠这一条没被丢掉）。
+VideoRule videoRuleWithEnabled(VideoRule rule, bool enabled) =>
+    rebuildVideoRule(rule, enabled: enabled);
+
+/// 内置包版本号（`yyyyMMddHHmm`）→ 人看的 `2026-12-14 21:31`。
+///
+/// 不是 12 位数字就原样返回：手改过生成文件、或以后换了编号方式时，
+/// 宁可显示原值也不要编一个日期出来。
+String videoRuleBundleVersionLabel(int version) {
+  final digits = version.toString();
+  if (digits.length != 12) return digits;
+  final year = digits.substring(0, 4);
+  final month = digits.substring(4, 6);
+  final day = digits.substring(6, 8);
+  final hour = digits.substring(8, 10);
+  final minute = digits.substring(10, 12);
+  for (final part in [month, day, hour, minute]) {
+    if (int.tryParse(part) == null) return digits;
+  }
+  return '$year-$month-$day $hour:$minute';
+}
+
+/// 页面顶部那行字（纯函数，单测直接钉文案）。
+///
+/// N=0 时不编一个「0 条」出来，而是直接说清「这版没内置，你可以填自己的
+/// 索引」—— 否则用户只看到一行 0，不知道该做什么。
+String videoRuleBundleStripText({int? ruleCount, int? version}) {
+  final count = ruleCount ?? kBundledVideoRules.length;
+  if (count <= 0) {
+    return '本版未内置规则，可在「从索引地址更新…」里填你自己的索引';
+  }
+  final v = version ?? kBundledVideoRuleVersion;
+  return '内置规则 $count 条 · 版本 ${videoRuleBundleVersionLabel(v)}';
+}
+
+/// 列表上方那行「共 N 个源 · …」。
+///
+/// 有内置规则时说「其中内置 M 条」；一条都没有时保留原来那句
+/// 「本 App 不内置任何视频源」（那正是空包版本的实情）。
+String videoRuleListHeaderText({required int total, int? bundled}) {
+  final count = bundled ?? kBundledVideoRules.length;
+  if (count <= 0) return '共 $total 个源 · 本 App 不内置任何视频源';
+  return '共 $total 个源 · 其中内置 $count 条';
+}
+
+/// 「内置 N 条 / 仓库 M 条」（O2，页面顶部那行）。
+///
+/// 仓库数 = 本机总数 − 内置数：本机不按「来源」分账（导入 / 索引同步 / 内置
+/// 混在一张表里），而内置的那几条是能精确知道的，所以用减法算来自仓库（索引 /
+/// 手抄）的条数。内置比总数还大时按 0 处理，不出现负数。
+String videoRuleInventoryText({required int total, int? bundled}) {
+  final inner = bundled ?? kBundledVideoRules.length;
+  final fromRepo = total - inner;
+  return '内置 $inner 条 / 仓库 ${fromRepo < 0 ? 0 : fromRepo} 条';
+}
+
+/// 索引对话框里 URL 的初始值（O2）：优先上次存的那份，其次内置默认仓库。
+///
+/// 为什么清空之后对话框还会预填默认值、而启动时不会：对话框预填只是**给个
+/// 起步值**，用户不想要直接清空再点更新即可；启动时的自动填回才是真正会
+/// 「用户的选择被覆盖」的地方，那里有 `index_seeded` 把关。
+String videoRuleIndexDialogUrl(String saved) {
+  final value = saved.trim();
+  return value.isEmpty ? kDefaultVideoRuleIndexUrl : value;
+}
+
+/// 索引对话框里那行「上次同步：…」（纯函数，单测直接钉文案）。
+///
+/// 没有记录时明确说「未同步」而不是留空 —— 空行会让人以为读取失败。
+String videoRuleLastSyncText(String? atIso) {
+  final raw = (atIso ?? '').trim();
+  if (raw.isEmpty) return '上次同步：未同步';
+  final at = DateTime.tryParse(raw)?.toLocal();
+  if (at == null) return '上次同步：$raw';
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '上次同步：${at.year}-${two(at.month)}-${two(at.day)} '
+      '${two(at.hour)}:${two(at.minute)}';
+}
 
 /// 视频源管理页。
 class VideoRulePage extends StatefulWidget {
@@ -120,7 +202,15 @@ class VideoRulePage extends StatefulWidget {
   /// 测试注入：选文件（默认 [FileImportService]）。
   final FileImportService? fileImport;
 
-  const VideoRulePage({super.key, this.store, this.fileImport});
+  /// 测试注入：远程索引服务（默认真 Dio；单测注入假适配器）。
+  final VideoRuleIndexService? indexService;
+
+  const VideoRulePage({
+    super.key,
+    this.store,
+    this.fileImport,
+    this.indexService,
+  });
 
   @override
   State<VideoRulePage> createState() => _VideoRulePageState();
@@ -131,8 +221,21 @@ class _VideoRulePageState extends State<VideoRulePage> {
   List<VideoRule>? _rules;
   bool _importing = false;
 
+  /// 上次填过的索引地址（对话框预填；读不到就是空串）。
+  String _savedIndexUrl = '';
+
+  /// 上次索引同步时间（ISO；null = 没同步过，对话框里显示「未同步」）。
+  String? _lastSyncAt;
+
   VideoRuleStore get _store => widget.store ?? VideoRuleStore.instance;
   FileImportService get _file => widget.fileImport ?? const FileImportService();
+  VideoRuleIndexService get _index =>
+      widget.indexService ?? _defaultIndexService;
+
+  /// 页面自己造一份（每帧 new 一个 Dio 没必要，但也不要放全局单例：
+  /// 单测注入的假适配器必须优先）。
+  late final VideoRuleIndexService _defaultIndexService =
+      VideoRuleIndexService();
 
   @override
   void initState() {
@@ -142,8 +245,14 @@ class _VideoRulePageState extends State<VideoRulePage> {
 
   Future<void> _load() async {
     final list = await _store.getAll();
+    final savedUrl = await _index.loadSavedUrl();
+    final lastSync = await _index.loadLastSync();
     if (!mounted) return;
-    setState(() => _rules = list);
+    setState(() {
+      _rules = list;
+      _savedIndexUrl = savedUrl;
+      _lastSyncAt = lastSync?.at;
+    });
   }
 
   // ==================== 导入 ====================
@@ -219,6 +328,46 @@ class _VideoRulePageState extends State<VideoRulePage> {
           : '已导入 ${incoming.length} 个（跳过 ${skipped.length} 个：'
               '${skipped.take(3).join('；')}${skipped.length > 3 ? '…' : ''}）';
       AppSnack.show(context, message);
+    } finally {
+      if (mounted) setState(() => _importing = false);
+    }
+  }
+
+  // ==================== 远程索引（O1） ====================
+
+  /// ⋮ →「从索引地址更新…」：填地址 → 立即更新 → 结果一句话。
+  ///
+  /// 地址预填上次存的那份（`video_rules:index_url`），更新成功后服务自己会
+  /// 把它再写一遍；结果文案固定是「新增 X / 更新 Y / 跳过 Z / 失败 N（原因）」。
+  Future<void> _updateFromIndex() async {
+    if (_importing) return;
+    final usingDefault = _savedIndexUrl.trim().isEmpty;
+    final url = await showDialog<String>(
+      context: context,
+      builder: (_) => _IndexUrlDialog(
+        initialUrl: videoRuleIndexDialogUrl(_savedIndexUrl),
+        lastSyncAt: _lastSyncAt,
+        isDefaultRepository: usingDefault,
+      ),
+    );
+    if (!mounted) return;
+    if (url == null) return; // 取消
+    if (url.isEmpty) {
+      AppSnack.show(context, '先填一个索引地址', kind: SnackKind.error);
+      return;
+    }
+
+    setState(() => _importing = true);
+    try {
+      final result = await _index.fetchIndex(url: url);
+      if (!mounted) return;
+      await _load();
+      if (!mounted) return;
+      AppSnack.show(
+        context,
+        result.summary,
+        kind: result.ok ? SnackKind.info : SnackKind.error,
+      );
     } finally {
       if (mounted) setState(() => _importing = false);
     }
@@ -316,6 +465,20 @@ class _VideoRulePageState extends State<VideoRulePage> {
             onPressed: _importing ? null : _importFromFile,
             icon: const Icon(Icons.folder_open),
           ),
+          PopupMenuButton<String>(
+            key: const ValueKey('video-rule-menu'),
+            tooltip: '更多',
+            enabled: !_importing,
+            onSelected: (value) {
+              if (value == 'index') unawaited(_updateFromIndex());
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(
+                value: 'index',
+                child: Text('从索引地址更新…'),
+              ),
+            ],
+          ),
         ],
       ),
       body: _body(context),
@@ -328,25 +491,37 @@ class _VideoRulePageState extends State<VideoRulePage> {
       return const AppLoadingHero(title: '正在读取视频源…', seed: 'videorule');
     }
     if (rules.isEmpty) {
-      return AppStateView(
-        kind: AppStateKind.empty,
-        title: '还没有视频源规则',
-        subtitle: '规则由你自己导入；本 App 不内置任何视频源。\n'
-            '可以粘贴一段规则 JSON，或从文件导入。',
-        actionLabel: '从剪贴板导入',
-        onAction: _importFromClipboard,
-        illustrationSeed: 'videorule',
+      return Column(
+        children: [
+          _statusStrip(total: 0),
+          Expanded(
+            child: AppStateView(
+              kind: AppStateKind.empty,
+              title: '还没有视频源规则',
+              subtitle: '规则由你自己导入；本 App 不内置任何视频源。\n'
+                  '首次启动会自动填好内置仓库地址，也可以粘贴一段规则 JSON 导入。',
+              actionLabel: '从剪贴板导入',
+              onAction: _importFromClipboard,
+              illustrationSeed: 'videorule',
+            ),
+          ),
+        ],
       );
     }
+    final bundled = kBundledVideoRules.length;
     return Column(
       children: [
+        _statusStrip(total: rules.length),
         Padding(
           padding: const EdgeInsets.fromLTRB(kPagePadH, kSpace8, kPagePadH, 0),
           child: Row(
             children: [
               Expanded(
                 child: Text(
-                  '共 ${rules.length} 个源 · 本 App 不内置任何视频源',
+                  videoRuleListHeaderText(
+                    total: rules.length,
+                    bundled: bundled,
+                  ),
                   style: kTypeBodyS.copyWith(color: kInkGray50),
                 ),
               ),
@@ -368,6 +543,41 @@ class _VideoRulePageState extends State<VideoRulePage> {
           ),
         ),
       ],
+    );
+  }
+
+  /// 页面顶部那几行：内置包信息（O1）+ 本机/仓库条数 + 上次同步（O2）。
+  ///
+  /// [total] 为 null 表示规则列表还在读（那时只显示内置包那行）。
+  Widget _statusStrip({int? total}) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(kPagePadH, kSpace8, kPagePadH, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            videoRuleBundleStripText(),
+            key: const ValueKey('video-rule-bundle-info'),
+            style: kTypeBodyS.copyWith(color: kInkGray50),
+          ),
+          if (total != null) ...[
+            const SizedBox(height: kSpace4),
+            Text(
+              '${videoRuleInventoryText(total: total)} · '
+              '${videoRuleLastSyncText(_lastSyncAt)}',
+              key: const ValueKey('video-rule-inventory'),
+              style: kTypeBodyS.copyWith(color: kInkGray50),
+            ),
+          ],
+          const SizedBox(height: kSpace4),
+          Text(
+            '首次启动会自动填入内置仓库，并在启动时每天检查一次更新；'
+            '清空地址后不再联网。',
+            key: const ValueKey('video-rule-auto-sync-hint'),
+            style: kTypeBodyS.copyWith(color: kInkGray50),
+          ),
+        ],
+      ),
     );
   }
 
@@ -405,6 +615,101 @@ class _VideoRulePageState extends State<VideoRulePage> {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// 「从索引地址更新」的输入框。
+///
+/// 为什么单独一个 StatefulWidget：`TextEditingController` 必须活到**弹层退场
+/// 动画结束**，如果在 `showDialog` 的 Future 返回后立刻 dispose，退场那一帧
+/// 重建 TextField 就会撞上「used after being disposed」。让弹层自己管生命周期
+/// 是最省事也最不容易再犯的写法。
+class _IndexUrlDialog extends StatefulWidget {
+  final String initialUrl;
+
+  /// 上次同步时间（ISO；null = 未同步）。
+  final String? lastSyncAt;
+
+  /// 预填的是不是**内置默认仓库**（不是用户上次存的那份）。
+  ///
+  /// 是的话在输入框下面补一行小字，否则用户会以为这个地址是自己填过的。
+  final bool isDefaultRepository;
+
+  const _IndexUrlDialog({
+    required this.initialUrl,
+    this.lastSyncAt,
+    this.isDefaultRepository = false,
+  });
+
+  @override
+  State<_IndexUrlDialog> createState() => _IndexUrlDialogState();
+}
+
+class _IndexUrlDialogState extends State<_IndexUrlDialog> {
+  late final TextEditingController _controller =
+      TextEditingController(text: widget.initialUrl);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('从索引地址更新'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '填一个规则索引地址（.json）。支持规则数组、{"rules":[…]} 与 '
+            '{"index":[…]} 三种写法；同一条规则只有版本更高才会覆盖，'
+            '启停状态保持你现在的选择。\n'
+            '填一次地址后，启动时会自动检查更新（每天最多一次）。',
+            style: kTypeBodyS.copyWith(color: kInkGray50),
+          ),
+          const SizedBox(height: kSpace8),
+          Text(
+            videoRuleLastSyncText(widget.lastSyncAt),
+            key: const ValueKey('video-rule-index-last-sync'),
+            style: kTypeBodyS.copyWith(color: kInkGray50),
+          ),
+          const SizedBox(height: kSpace12),
+          TextField(
+            key: const ValueKey('video-rule-index-url'),
+            controller: _controller,
+            autofocus: true,
+            keyboardType: TextInputType.url,
+            decoration: const InputDecoration(
+              hintText: 'https://…/index.json',
+              isDense: true,
+            ),
+          ),
+          if (widget.isDefaultRepository) ...[
+            const SizedBox(height: kSpace4),
+            Text(
+              '默认仓库（与 Kazumi 同一个规则仓库），可以直接用；'
+              '不想要就清空这里。',
+              key: const ValueKey('video-rule-index-default-hint'),
+              style: kTypeBodyS.copyWith(color: kInkGray50),
+            ),
+          ],
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const ValueKey('video-rule-index-apply'),
+          onPressed: () => Navigator.of(context).pop(_controller.text.trim()),
+          child: const Text('立即更新'),
+        ),
+      ],
     );
   }
 }

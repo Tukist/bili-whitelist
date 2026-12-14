@@ -19,8 +19,9 @@
 ///   后代（空格）与直接子（`>`）组合，逗号分组；`:xxx` 伪类**不支持**
 ///   （解析期判 unsupported，绝不猜语义）；
 /// - XPath：`/`、`//`、`*`、`[N]`（1 基，按父节点分组）、`[@attr]`、
-///   `[@attr='v']`、`[last()]`。`text()` / `contains()` / 轴（`following-sibling` 等）
-///   一律不支持 —— 那类规则交给用户改写或等后续版本。
+///   `[@attr='v']`、`[last()]`、`[contains(@attr,'v')]`、`[starts-with(@attr,'v')]`。
+///   `text()` / `contains(text(),…)` / 轴（`following-sibling` 等）仍然不支持
+///   —— 那类规则交给用户改写或等后续版本。
 library;
 
 import 'book_rule/selector.dart';
@@ -1004,7 +1005,28 @@ List<HtmlNode> _applyXPathPredicate(List<HtmlNode> nodes, String predicate) {
         if (node.attribute(name) == value) node,
     ];
   }
+  // `contains(@class,'x')` / `starts-with(@id,'play')`：XPath 1.0 的字符串函数，
+  // 只看**属性值**（视频规则里最常见的两种写法，语义没有歧义）。
+  // 说明：`contains(text(),'x')` 仍然不支持（那要看文本节点，见文件头的边界）。
+  final fn = RegExp(
+    r'''^(contains|starts-with)\s*\(\s*@([\w:-]+)\s*,\s*(?:"([^"]*)"|'([^']*)')\s*\)$''',
+  ).firstMatch(text);
+  if (fn != null) {
+    final kind = fn.group(1)!;
+    final name = fn.group(2)!.toLowerCase();
+    final value = fn.group(3) ?? fn.group(4) ?? '';
+    return [
+      for (final node in nodes)
+        if (_attrMatches(node.attribute(name), value, kind)) node,
+    ];
+  }
   return const [];
+}
+
+/// `contains` / `starts-with` 的判定；属性不存在时一律不匹配。
+bool _attrMatches(String? raw, String needle, String kind) {
+  if (raw == null) return false;
+  return kind == 'contains' ? raw.contains(needle) : raw.startsWith(needle);
 }
 
 List<_XPathStep>? _parseXPath(String query) {
