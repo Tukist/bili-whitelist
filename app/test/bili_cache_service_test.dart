@@ -530,6 +530,214 @@ void main() {
       expect(remainingAfterDelete([a]), hasLength(1));
     });
   });
+
+  group('多选删除 / 白名单播种（v2.83.0）', () {
+    BiliCacheEntry entry(
+      String dir, {
+      String? group = 'content://tree/96093419',
+      String? entryUri,
+    }) =>
+        parseBiliEntry(
+          '{"title":"标题$dir","bvid":"BV1","page_data":{"cid":1,"page":1}}',
+          videoUri: 'content://x/$dir/80/video.m4s',
+          dirName: dir,
+          entryDirUri: entryUri ?? 'content://tree/$dir',
+          groupDirUri: group,
+        )!;
+
+    test('deletableUrisOf：去重、只留 content://、跳过空的', () {
+      final a = entry('c_1');
+      final b = entry('c_1', group: null); // 同一条的重复 URI
+      final bad = parseBiliEntry(
+        '{"title":"坏"}',
+        videoUri: 'content://x/v.m4s',
+        dirName: 'c_9',
+        entryDirUri: 'file:///sdcard/x',
+        groupDirUri: '',
+      )!;
+      expect(
+        deletableUrisOf([a, b, bad]),
+        ['content://tree/c_1', 'content://tree/96093419'],
+      );
+    });
+
+    test('deletableUrisOf：超过上限就截断（与原生 MAX_SEEDED_URIS 对齐）', () {
+      final many = [
+        for (var i = 0; i < kBiliCacheMaxSeedUris; i++)
+          entry('c_$i', group: 'content://tree/g_$i'),
+      ];
+      expect(deletableUrisOf(many), hasLength(kBiliCacheMaxSeedUris));
+    });
+
+    test('seedAllowedDeleteUris：一次通道调用，过滤 + 去重后传过去', () async {
+      var calls = 0;
+      List<String>? sent;
+      _mock((call) async {
+        calls++;
+        expect(call.method, 'seedAllowedDeleteUris');
+        sent = (call.arguments as Map)['dirUris'].cast<String>();
+        return sent!.length;
+      });
+      final n = await const BiliCacheService().seedAllowedDeleteUris([
+        'content://tree/c_1',
+        ' content://tree/c_1 ', // 去重（trim 后相同）
+        '',
+        'file:///sdcard/x', // 不是 content://
+        'content://tree/96093419',
+      ]);
+      expect(calls, 1, reason: '一次通道调用，不是每条一次');
+      expect(sent, ['content://tree/c_1', 'content://tree/96093419']);
+      expect(n, 2);
+    });
+
+    test('seedAllowedDeleteUris：空列表不调通道；通道出错返回 0 而不是抛', () async {
+      var calls = 0;
+      _mock((call) async {
+        calls++;
+        return 0;
+      });
+      expect(await const BiliCacheService().seedAllowedDeleteUris(['file:///x']),
+          0);
+      expect(calls, 0, reason: '一条都不合法时没必要往返');
+
+      _mock((call) async => throw PlatformException(code: 'BOOM'));
+      expect(
+        await const BiliCacheService()
+            .seedAllowedDeleteUris(['content://tree/c_1']),
+        0,
+      );
+    });
+
+    test('seedAllowedDeleteUris：没有原生实现（老版本）→ 0，不抛', () async {
+      expect(
+        await const BiliCacheService()
+            .seedAllowedDeleteUris(['content://tree/c_1']),
+        0,
+      );
+    });
+
+    test('deleteDirs：N 个目录只发一次通道调用（不是 N 次）', () async {
+      final targets = [
+        'content://tree/c_1',
+        'content://tree/c_2',
+        'content://tree/c_3',
+      ];
+      var calls = 0;
+      _mock((call) async {
+        calls++;
+        expect(call.method, 'deleteEntries');
+        expect((call.arguments as Map)['dirUris'], targets);
+        return {
+          'deleted': 3,
+          'failed': <Object?>[],
+          'freedBytes': 300,
+          'partial': false,
+        };
+      });
+      final r = await const BiliCacheService().deleteDirs(targets);
+      expect(calls, 1);
+      expect(r.deletedCount, 3);
+    });
+
+    test('remainingAfterDeleteDirs：成功的摘掉、硬失败留下、PARTIAL 也算删过', () {
+      final a = entry('c_1', group: 'content://tree/g1');
+      final b = entry('c_2', group: 'content://tree/g2');
+      final other = entry('c_9', group: 'content://tree/g3');
+      final result = BiliCacheDeleteResult(
+        deletedCount: 1,
+        failures: const [
+          BiliCacheDeleteFailure(
+            uri: 'content://tree/c_2',
+            code: 'NO_WRITE_PERMISSION',
+            message: '只读',
+          ),
+          BiliCacheDeleteFailure(
+            uri: 'content://tree/c_9',
+            code: 'PARTIAL',
+            message: '只删了一部分',
+          ),
+        ],
+      );
+      final remaining = remainingAfterDeleteDirs(
+        [a, b, other],
+        targets: [
+          'content://tree/c_1',
+          'content://tree/c_2',
+          'content://tree/c_9',
+        ],
+        result: result,
+      );
+      expect(remaining.map((e) => e.dirName), ['c_2'],
+          reason: 'PARTIAL 的条目文件已经删了一半，留着点进去必然打不开；'
+              '写权限失败的文件还在，必须留在列表上');
+    });
+
+    test('remainingAfterDeleteDirs：删整组目录 → 组里每一集都摘掉（含老数据）', () {
+      final a = entry('c_1', group: 'content://tree/96093419');
+      final legacy = entry(
+        'c_2',
+        group: null,
+        entryUri: 'content://tree/96093419%2Fc_2',
+      );
+      final outside = entry('c_9', group: 'content://tree/111');
+      final remaining = remainingAfterDeleteDirs(
+        [a, legacy, outside],
+        targets: ['content://tree/96093419'],
+        result: const BiliCacheDeleteResult(deletedCount: 1),
+      );
+      expect(remaining.map((e) => e.dirName), ['c_9']);
+    });
+
+    test('remainingAfterDeleteDirs：整次调用失败（error）→ 列表原样', () {
+      final entries = [entry('c_1')];
+      final remaining = remainingAfterDeleteDirs(
+        entries,
+        targets: ['content://tree/c_1'],
+        result: const BiliCacheDeleteResult(error: '删除失败'),
+      );
+      expect(remaining, same(entries));
+    });
+
+    test('applyDeleteDirs：删掉两集后写回 last_scan', () async {
+      final store = _RecordingStore();
+      final service = BiliCacheService(store: store);
+      final remaining = await service.applyDeleteDirs(
+        entries: [entry('c_1'), entry('c_2'), entry('c_9', group: 'content://tree/111')],
+        result: const BiliCacheDeleteResult(deletedCount: 2, freedBytes: 2048),
+        treeUri: 'tree://x',
+        dirName: 'amoTV',
+        truncated: true,
+        dirUris: ['content://tree/c_1', 'content://tree/c_2'],
+      );
+      expect(remaining.map((e) => e.dirName), ['c_9']);
+      expect(store.saveCalls, 1);
+      expect(store.savedEntries!.single.dirName, 'c_9');
+      expect(store.savedTruncated, isTrue);
+    });
+
+    test('applyDeleteDirs：一条都没摘掉 → 不写缓存', () async {
+      final store = _RecordingStore();
+      final service = BiliCacheService(store: store);
+      final entries = [entry('c_1')];
+      final remaining = await service.applyDeleteDirs(
+        entries: entries,
+        result: const BiliCacheDeleteResult(
+          failures: [
+            BiliCacheDeleteFailure(
+              uri: 'content://tree/c_1',
+              code: 'NO_WRITE_PERMISSION',
+              message: '只读',
+            ),
+          ],
+        ),
+        treeUri: 'tree://x',
+        dirName: 'amoTV',
+        dirUris: ['content://tree/c_1'],
+      );
+      expect(remaining, same(entries));
+      expect(store.saveCalls, 0);
+    });
+  });
 }
 
 /// 记录 `saveLastScan` 参数的替身（验证「删完写回缓存」）。

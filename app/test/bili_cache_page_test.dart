@@ -76,9 +76,13 @@ class _FakeService extends BiliCacheService {
   int scanCalls = 0;
   int deleteEntryCalls = 0;
   int deleteGroupCalls = 0;
+  int deleteDirsCalls = 0;
+  int seedCalls = 0;
   final List<String> scanUris = [];
   final List<String> readTextUris = [];
   final List<String> deletedUris = [];
+  final List<String> seededUris = [];
+  List<String> lastDirs = const [];
 
   @override
   Future<BiliCachePickResult> pickDir() async {
@@ -91,6 +95,20 @@ class _FakeService extends BiliCacheService {
     scanCalls++;
     scanUris.add(treeUri);
     return scanResult;
+  }
+
+  @override
+  Future<int> seedAllowedDeleteUris(List<String> dirUris) async {
+    seedCalls++;
+    seededUris.addAll(dirUris);
+    return dirUris.length;
+  }
+
+  @override
+  Future<BiliCacheDeleteResult> deleteDirs(List<String> dirUris) async {
+    deleteDirsCalls++;
+    lastDirs = List.of(dirUris);
+    return deleteResult;
   }
 
   @override
@@ -567,6 +585,8 @@ void main() {
 
       expect(service.deleteEntryCalls, 1);
       expect(service.deletedUris.single, _kEntryUriP2);
+      expect(service.seedCalls, greaterThanOrEqualTo(2),
+          reason: '进页面播种一次 + 删除前再播种一次（v2.83.0 的提速前提）');
       expect(find.text('第 2 集 · 第二集'), findsNothing);
       // 组里只剩一集 → 组头自己就是点击区（不再挂冗余的分 P 行），条目仍在
       expect(find.byKey(const ValueKey('bili-cache#c_164041745')),
@@ -677,17 +697,264 @@ void main() {
       expect(store.savedScans, 0);
     });
 
-    testWidgets('老数据（没有目录 URI）→ 不显示删除入口，但仍然能播', (tester) async {
+    testWidgets('老数据（没有目录 URI）→ 自动重扫一次；重扫失败仍能播，⋮ 里只有「重扫」',
+        (tester) async {
       final legacy = parseBiliEntry(
         '{"title":"老缓存","bvid":"BV1x","page_data":{"cid":1,"page":1}}',
         videoUri: 'content://x/video.m4s',
         dirName: 'c_1',
       )!;
       final store = _FakeStore(treeUri: 'tree://x', lastScan: scanOf([legacy]));
-      await _pumpPage(tester, service: _FakeService(store: store), store: store);
+      final service = _FakeService(
+        store: store,
+        // v2.82.0：旧数据进页面自动重扫一次（补删除入口）。这里让重扫失败，
+        // 断言「列表照旧留着、能播」这条兜底。
+        scanResult: const BiliCacheScanResult(error: '扫描失败'),
+      );
+      await _pumpPage(tester, service: service, store: store);
+      await tester.pump();
 
-      expect(find.byKey(biliCacheGroupMenuKey('c_1')), findsNothing);
-      expect(find.byKey(const ValueKey('bili-cache#c_1')), findsOneWidget);
+      expect(service.scanCalls, 1, reason: '旧 schema 要自动重扫一次补删除入口');
+      expect(find.byKey(const ValueKey('bili-cache#c_1')), findsOneWidget,
+          reason: '重扫失败也要留着旧列表（文件还在、还能播）');
+      // v2.82.0 起 ⋮ 始终渲染：没有可删目录时菜单里是「重新扫描以启用删除」
+      await openMenu(tester, biliCacheGroupMenuKey('c_1'));
+      expect(find.text(kBiliCacheRescanToDeleteLabel), findsOneWidget);
+    });
+  });
+
+  group('多选删除（v2.83.0）', () {
+    CachedBiliScan scanOf(List<BiliCacheEntry> entries) => CachedBiliScan(
+          treeUri: 'tree://x',
+          dirName: 'amoTV',
+          entries: entries,
+          truncated: false,
+        );
+
+    BiliCacheEntry third() => parseBiliEntry(
+          '{"title":"别的视频","bvid":"BV1other","page_data":{"cid":7,"page":1}}',
+          videoUri: 'content://x/7/video.m4s',
+          dirName: 'c_7',
+          entryDirUri: 'content://x/7',
+          groupDirUri: 'content://x/111',
+        )!;
+
+    Future<void> enterSelect(WidgetTester tester) async {
+      await tester.tap(find.byKey(kBiliCacheManageKey));
+      await tester.pump();
+    }
+
+    testWidgets('进页面把可删目录播种给原生（App 重启后也不必重扫）', (tester) async {
+      final store = _FakeStore(treeUri: 'tree://x', lastScan: scanOf(_twoParts()));
+      final service = _FakeService(store: store);
+      await _pumpPage(tester, service: service, store: store);
+
+      expect(service.seedCalls, 1);
+      expect(service.seededUris, containsAll([_kEntryUriP1, _kEntryUriP2, _kGroupUri]));
+      expect(service.scanCalls, 0, reason: '播种不等于重扫');
+    });
+
+    testWidgets('长按分 P 行 → 进选择模式并选中这一行', (tester) async {
+      final store = _FakeStore(treeUri: 'tree://x', lastScan: scanOf(_twoParts()));
+      final service = _FakeService(store: store);
+      await _pumpPage(tester, service: service, store: store);
+
+      await tester.longPress(
+          find.byKey(const ValueKey('bili-cache-part#c_299371290')));
+      await tester.pump();
+
+      expect(find.text('已选 1 项'), findsOneWidget);
+      expect(find.text('删除选中的 1 集'), findsOneWidget);
+      // 复选框在，且选中的就是那一行
+      final box = tester.widget<Checkbox>(
+          find.byKey(biliCachePartCheckKey('c_299371290')));
+      expect(box.value, isTrue);
+      expect(
+        tester
+            .widget<Checkbox>(find.byKey(biliCachePartCheckKey('c_164041745')))
+            .value,
+        isFalse,
+      );
+    });
+
+    testWidgets('组头复选框 = 选中该组全部分 P；再点一次取消', (tester) async {
+      final store = _FakeStore(treeUri: 'tree://x', lastScan: scanOf(_twoParts()));
+      await _pumpPage(
+          tester, service: _FakeService(store: store), store: store);
+      await enterSelect(tester);
+
+      await tester.tap(find.byKey(biliCacheGroupCheckKey('c_164041745')));
+      await tester.pump();
+      expect(find.text('已选 2 项'), findsOneWidget);
+
+      await tester.tap(find.byKey(biliCacheGroupCheckKey('c_164041745')));
+      await tester.pump();
+      expect(find.text('已选 0 项'), findsOneWidget);
+    });
+
+    testWidgets('底部条：0 项时删除按钮禁用，全选后可用', (tester) async {
+      final store = _FakeStore(treeUri: 'tree://x', lastScan: scanOf(_twoParts()));
+      await _pumpPage(
+          tester, service: _FakeService(store: store), store: store);
+      await enterSelect(tester);
+
+      expect(find.text('已选 0 项'), findsOneWidget);
+      expect(
+        tester.widget<TextButton>(find.byKey(kBiliCacheDeleteSelectedKey)).onPressed,
+        isNull,
+        reason: '0 项时不能删',
+      );
+
+      await tester.tap(find.byKey(kBiliCacheSelectAllKey));
+      await tester.pump();
+      expect(find.text('已选 2 项'), findsOneWidget);
+      expect(
+        tester.widget<TextButton>(find.byKey(kBiliCacheDeleteSelectedKey)).onPressed,
+        isNotNull,
+      );
+      expect(find.text('取消全选'), findsOneWidget, reason: '全选后按钮切成取消全选');
+    });
+
+    testWidgets('取消 → 退出选择模式，标题回到页名', (tester) async {
+      final store = _FakeStore(treeUri: 'tree://x', lastScan: scanOf(_twoParts()));
+      await _pumpPage(
+          tester, service: _FakeService(store: store), store: store);
+      await enterSelect(tester);
+      expect(find.text('已选 0 项'), findsOneWidget);
+
+      await tester.tap(find.byKey(kBiliCacheCancelSelectKey));
+      await tester.pump();
+
+      expect(find.text(kBiliCachePageTitle), findsOneWidget);
+      expect(find.byKey(kBiliCacheDeleteSelectedKey), findsNothing);
+    });
+
+    testWidgets('选择模式下点行 = 切换勾选，**不播放**', (tester) async {
+      final spy = _RouteSpy();
+      final store = _FakeStore(treeUri: 'tree://x', lastScan: scanOf(_twoParts()));
+      await _pumpPage(
+        tester,
+        service: _FakeService(store: store),
+        store: store,
+        observer: spy,
+      );
+      await enterSelect(tester);
+
+      await tester.tap(find.byKey(const ValueKey('bili-cache-part#c_164041745')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      expect(spy.pushed, isNot(contains(kPlayerRouteName)));
+      expect(find.byType(PlayerPage), findsNothing);
+      expect(find.text('已选 1 项'), findsOneWidget);
+    });
+
+    testWidgets('多选删除：一次通道调用、条目消失、last_scan 同步', (tester) async {
+      final store = _FakeStore(
+        treeUri: 'tree://x',
+        lastScan: scanOf([..._twoParts(), third()]),
+      );
+      final service = _FakeService(
+        store: store,
+        deleteResult: const BiliCacheDeleteResult(
+          deletedCount: 3,
+          freedBytes: 31457280,
+        ),
+      );
+      await _pumpPage(tester, service: service, store: store);
+      await enterSelect(tester);
+      await tester.tap(find.byKey(kBiliCacheSelectAllKey));
+      await tester.pump();
+      expect(find.text('删除选中的 3 集'), findsOneWidget);
+
+      await tester.tap(find.byKey(kBiliCacheDeleteSelectedKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      // 确认文案要含集数（用户点下去之前唯一的信息来源）
+      expect(find.textContaining('共 3 集'), findsOneWidget);
+      expect(find.textContaining('不可恢复'), findsOneWidget);
+
+      await tester.tap(find.widgetWithText(TextButton, '全部删除'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      expect(service.deleteDirsCalls, 1, reason: 'N 集只发一次通道调用');
+      expect(service.lastDirs, hasLength(3));
+      expect(service.lastDirs, contains(_kEntryUriP1));
+      expect(service.lastDirs, contains('content://x/7'));
+      expect(find.text('第 1 集 · 第一集'), findsNothing);
+      expect(find.text('别的视频'), findsNothing);
+      expect(find.text(kBiliCacheEmptyTitle), findsOneWidget);
+      expect(store.lastScan!.entries, isEmpty, reason: '删完要写回 last_scan');
+      expect(find.textContaining('已删除 3 集'), findsOneWidget);
+    });
+
+    testWidgets('删除整组：传 avid 目录，文案写清几集', (tester) async {
+      final store = _FakeStore(treeUri: 'tree://x', lastScan: scanOf(_twoParts()));
+      final service = _FakeService(
+        store: store,
+        deleteResult: const BiliCacheDeleteResult(deletedCount: 1),
+      );
+      await _pumpPage(tester, service: service, store: store);
+      await enterSelect(tester);
+      await tester.tap(find.byKey(kBiliCacheSelectAllKey));
+      await tester.pump();
+
+      expect(find.byKey(kBiliCacheDeleteGroupsKey), findsOneWidget);
+      expect(find.text('删除整组（1 个视频）'), findsOneWidget);
+
+      await tester.tap(find.byKey(kBiliCacheDeleteGroupsKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      expect(find.textContaining('会整组删除 1 个视频（共 2 集）'), findsOneWidget);
+      await tester.tap(find.widgetWithText(TextButton, '全部删除'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      expect(service.deleteDirsCalls, 1);
+      expect(service.lastDirs, [_kGroupUri], reason: '整组删传 avid 目录');
+      expect(store.lastScan!.entries, isEmpty);
+    });
+
+    testWidgets('部分失败：失败的条目留在列表上，成功的消失', (tester) async {
+      final store = _FakeStore(treeUri: 'tree://x', lastScan: scanOf(_twoParts()));
+      final service = _FakeService(
+        store: store,
+        deleteResult: const BiliCacheDeleteResult(
+          deletedCount: 1,
+          failures: [
+            BiliCacheDeleteFailure(
+              uri: _kEntryUriP2,
+              code: 'NO_WRITE_PERMISSION',
+              message: '这个目录当初只授了只读权限，请重新选择目录（会请求写入权限）',
+            ),
+          ],
+        ),
+      );
+      await _pumpPage(tester, service: service, store: store);
+      await enterSelect(tester);
+      await tester.tap(find.byKey(kBiliCacheSelectAllKey));
+      await tester.pump();
+
+      await tester.tap(find.byKey(kBiliCacheDeleteSelectedKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.tap(find.widgetWithText(TextButton, '全部删除'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+
+      expect(find.textContaining('只读权限'), findsOneWidget);
+      expect(find.textContaining('已删除 1 集'), findsOneWidget,
+          reason: '失败的那条不算进成功数');
+      expect(find.textContaining('已删除 2 集'), findsNothing);
+      expect(find.byKey(const ValueKey('bili-cache-part#c_299371290')),
+          findsNothing,
+          reason: '删掉的那一集要立刻消失');
+      // 组里只剩第 2 集（删失败的那一集还在）→ 组头自己就是那一集
+      expect(find.textContaining('第 2 集 · 第二集'), findsNothing);
+      expect(find.text('【F大】Morena'), findsOneWidget);
     });
   });
 

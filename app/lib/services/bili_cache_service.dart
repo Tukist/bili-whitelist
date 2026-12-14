@@ -19,6 +19,19 @@
 /// `pickDir` 同时要写权限；旧版本授过只读权限的目录会回 `NO_WRITE_PERMISSION`，
 /// 提示用户重新选目录（**不能**显示成已删除）。
 ///
+/// ## 旧数据（v2.82.0）
+/// `bili_cache:last_scan` 现在带 `schema`（当前 [BiliCacheStore.lastScanSchema]）。
+/// v2.80.0 写的数据没有版本号、条目里也没有删除入口 —— 页面读到会**自动重扫
+/// 一次**再渲染，而不是让用户对着一个没有删除按钮的列表自己想到「重扫」。
+///
+/// ## 删除前播种白名单（v2.83.0）
+/// 原生白名单是**内存**的：App 重启后是空的，v2.81.0 会在第一次删除时把整棵树
+/// 重扫一遍补建（几百条缓存 = 上千次 query，用户看到的是「删一个视频要转好几
+/// 秒」）。现在页面进页面 / 删除前调 [BiliCacheService.seedAllowedDeleteUris]
+/// 把 `last_scan` 里的每个 `entryDirUri` / `groupDirUri` 一次性播种进去，
+/// 正常路径不再触发补扫。播种**不降低安全检查**：原生仍校验 URI 属于同一棵
+/// 授权树、删除时仍由 provider 判写权限。
+///
 /// ## 约定（与 `file_import_service.dart` 同一套）
 /// - **永不抛到界面**：所有异常折成一句中文（[BiliCachePickResult.error] /
 ///   [BiliCacheScanResult.error] / [BiliCacheDeleteResult.error]），原生错误码
@@ -31,6 +44,7 @@
 /// 不碰通道）。字段缺失一律容错：真实缓存里 `page_data.part` / `title` /
 /// `page_data.cid` 都可能缺（老版本 / 第三方缓存），缺了就用目录名兜底。
 /// [remainingAfterDelete] 是「删完该从列表里摘掉哪些条目」的唯一实现。
+/// [remainingAfterDeleteDirs] 是它的批量版（多选删除用，v2.83.0）。
 library;
 
 import 'dart:convert';
@@ -85,8 +99,10 @@ class BiliCacheEntry {
 
   /// 这一集目录（`c_<cid>`）的 documentUri（v2.81.0）。
   ///
-  /// **null = 不能删这一集**：删除只认扫描结果里的目录（原生侧维护白名单），
-  /// 老版本存下的 `bili_cache:last_scan` 里没有这个字段，页面就把删除入口隐藏。
+  /// **null = 不能删这一集**：删除只认扫描结果里的目录（原生侧维护白名单）。
+  /// 老版本存下的 `bili_cache:last_scan` 里没有这个字段，页面读到会**自动重扫**
+  /// 一次把它补齐（v2.82.0，见 [CachedBiliScan.needsUpgrade]）；重扫失败时
+  /// ⋮ 仍然渲染，点了给「先重新扫描」的提示。
   final String? entryDirUri;
 
   /// 整个视频目录（avid）的 documentUri（v2.81.0）；null = 只能删单集。
@@ -412,6 +428,66 @@ List<BiliCacheEntry> remainingAfterDelete(
 bool _insideDir(String child, String dir) =>
     child == dir || child.startsWith('$dir/') || child.startsWith('$dir%2F');
 
+/// 一次批量删除该从列表里摘掉哪些条目（**纯函数**，v2.83.0）。
+///
+/// 与 [remainingAfterDelete] 的区别：那个是「删一集 / 删一整组」的单目标版，
+/// 这个是「多选一批目录、一次通道调用」的版本 —— 原生只回 `deleted` 计数和
+/// 失败列表，成功的是**哪些目录**要靠「目标 − 硬失败」推出来（`PARTIAL` 不算
+/// 硬失败：文件已经删了一半，条目留着点进去必然打不开）。
+///
+/// 匹配规则与 [remainingAfterDelete] 一致：条目自己的目录、或它所属的组目录
+/// 落在被删目录（含其子孙）里 → 摘掉。整组删时子孙条目自然一起没了。
+List<BiliCacheEntry> remainingAfterDeleteDirs(
+  List<BiliCacheEntry> entries, {
+  required List<String> targets,
+  required BiliCacheDeleteResult result,
+}) {
+  if (!result.isOk) return entries;
+  final hardFailed = <String>{
+    for (final f in result.failures)
+      if (f.code != 'PARTIAL') f.uri,
+  };
+  final removed = [
+    for (final t in targets)
+      if (t.isNotEmpty && !hardFailed.contains(t)) t,
+  ];
+  if (removed.isEmpty) return entries;
+
+  bool hit(String? uri) {
+    if (uri == null || uri.isEmpty) return false;
+    for (final dir in removed) {
+      if (_insideDir(uri, dir)) return true;
+    }
+    return false;
+  }
+
+  return [
+    for (final e in entries)
+      if (!hit(e.entryDirUri) && !hit(e.groupDirUri)) e,
+  ];
+}
+
+/// 一次删除要播种给原生的目录 URI（**纯函数**，去重、只留 `content://`）。
+///
+/// 播种的用途只有一个：让原生白名单在 App 重启后**不靠重扫**就完整，从而把
+/// 「第一次删除先扫一遍整棵目录树」这条慢路径从常态里去掉。上限
+/// [kBiliCacheMaxSeedUris] 与原生 `MAX_SEEDED_URIS` 对齐。
+List<String> deletableUrisOf(Iterable<BiliCacheEntry> entries) {
+  final out = <String>{};
+  for (final e in entries) {
+    for (final uri in [e.entryDirUri, e.groupDirUri]) {
+      if (uri == null || uri.isEmpty) continue;
+      if (!uri.startsWith('content://')) continue;
+      if (out.length >= kBiliCacheMaxSeedUris) return out.toList(growable: false);
+      out.add(uri);
+    }
+  }
+  return out.toList(growable: false);
+}
+
+/// 单次最多播种多少条目录 URI（与原生 `BiliCachePlugin.MAX_SEEDED_URIS` 一致）。
+const int kBiliCacheMaxSeedUris = 2000;
+
 /// 单次扫描最多接受多少条（与原生 `BiliCachePlugin.MAX_ENTRIES` 一致）。
 const int kBiliCacheMaxEntries = 500;
 
@@ -536,6 +612,10 @@ class BiliCacheService {
   }
 
   /// 删除若干目录（原生递归删子项，失败按目录粒度带回）。
+  ///
+  /// **一次通道调用传全部目标**（v2.83.0）：多选删 10 集时逐个调用就是 10 次
+  /// 跨线程往返 + 10 次原生队列排队；一次传完原生在同一个 worker 上顺着删，
+  /// 调用方只等一次结果。
   Future<BiliCacheDeleteResult> deleteDirs(List<String> dirUris) async {
     final targets = dirUris.where((u) => u.isNotEmpty).toList(growable: false);
     if (targets.isEmpty) return const BiliCacheDeleteResult();
@@ -581,6 +661,62 @@ class BiliCacheService {
       failures: failures,
       partial: raw['partial'] == true,
     );
+  }
+
+  /// 把列表里的可删目录一次性播种给原生（v2.83.0）。
+  ///
+  /// 调用点：页面进页面拿到 `last_scan` 之后、以及每次删除之前。播种是纯内存
+  /// 操作（原生只是往一个 `Set` 里加），一次通道调用、几百条也是毫秒级。
+  ///
+  /// **失败不影响任何流程**：老版本 App / 通道没实现时返回 0，删除时原生自己
+  /// 会重扫补建（慢，但能删）。
+  Future<int> seedAllowedDeleteUris(List<String> dirUris) async {
+    final accepted = <String>{};
+    for (final raw in dirUris) {
+      final uri = raw.trim();
+      if (uri.isEmpty || !uri.startsWith('content://')) continue;
+      if (accepted.length >= kBiliCacheMaxSeedUris) break;
+      accepted.add(uri);
+    }
+    if (accepted.isEmpty) return 0;
+    try {
+      final raw = await channel.invokeMethod<Object?>(
+        'seedAllowedDeleteUris',
+        {'dirUris': accepted.toList(growable: false)},
+      );
+      return raw is num ? raw.toInt() : accepted.length;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// 批量删除的收尾：算剩余列表 + 刷新 `bili_cache:last_scan`（v2.83.0）。
+  ///
+  /// 与 [applyDelete] 同一套口径，区别是目标是一批目录（多选删除），且「哪些
+  /// 目录删掉了」由 [remainingAfterDeleteDirs] 从「目标 − 硬失败」推出来。
+  /// 一条都没摘掉（整次失败 / 全都是硬失败）时原样返回，**不写缓存**。
+  Future<List<BiliCacheEntry>> applyDeleteDirs({
+    required List<BiliCacheEntry> entries,
+    required BiliCacheDeleteResult result,
+    required String treeUri,
+    required String dirName,
+    bool truncated = false,
+    required List<String> dirUris,
+  }) async {
+    if (!result.isOk) return entries;
+    final remaining = remainingAfterDeleteDirs(
+      entries,
+      targets: dirUris,
+      result: result,
+    );
+    if (remaining.length == entries.length) return entries;
+    await store.saveLastScan(
+      treeUri: treeUri,
+      dirName: dirName,
+      entries: remaining,
+      truncated: truncated,
+    );
+    return remaining;
   }
 
   /// 删除成功后统一收尾：算剩余列表 + 刷新 `bili_cache:last_scan`。
@@ -686,12 +822,37 @@ class CachedBiliScan {
   final List<BiliCacheEntry> entries;
   final bool truncated;
 
+  /// 写入时的 schema 版本（v2.82.0）。
+  ///
+  /// 缺省当 [BiliCacheStore.lastScanSchema]（测试里手搓的假数据按最新算）；
+  /// 从 prefs 里读出来的旧数据没有这个字段，[BiliCacheStore.loadLastScan]
+  /// 会把它还原成 0 → [isLegacySchema] 为真。
+  final int schema;
+
   const CachedBiliScan({
     required this.treeUri,
     required this.dirName,
     required this.entries,
     required this.truncated,
+    this.schema = BiliCacheStore.lastScanSchema,
   });
+
+  /// 这份缓存是不是旧 schema 写的（没有版本号，或版本号低于当前）。
+  bool get isLegacySchema => schema < BiliCacheStore.lastScanSchema;
+
+  /// 有没有条目缺删除入口（[BiliCacheEntry.entryDirUri]）。
+  ///
+  /// v2.80.0 写的 `last_scan` 就是这样：条目能播，但整份数据里没有 `c_<cid>` /
+  /// avid 目录 URI，删除入口无从渲染。这种情况等价于「旧数据」，要重扫一次。
+  bool get hasEntriesWithoutDeleteUri =>
+      entries.any((e) => !e.canDelete);
+
+  /// 这份缓存要不要重扫才能拿到完整功能（删除）。
+  ///
+  /// 空列表不算：没有条目就没有可删的东西，进页面后续的「有授权但没结果」
+  /// 静默扫描本来就会补上。
+  bool get needsUpgrade =>
+      entries.isNotEmpty && (isLegacySchema || hasEntriesWithoutDeleteUri);
 }
 
 /// 上一次的目录授权与扫描结果（`shared_preferences`）。
@@ -703,8 +864,18 @@ class BiliCacheStore {
   /// 目录树 URI（单 key 字符串，见 `docs/DEV_CONTEXT.md` 的存储 key 表）。
   static const String treeUriKey = 'bili_cache:tree_uri';
 
-  /// 上次扫描结果（JSON：`{treeUri, dirName, truncated, entries:[...]}`）。
+  /// 上次扫描结果（JSON：`{schema, treeUri, dirName, truncated, entries:[...]}`）。
   static const String lastScanKey = 'bili_cache:last_scan';
+
+  /// 当前 `last_scan` 的 schema 版本（v2.82.0 起）。
+  ///
+  /// - 1（无版本号的旧数据）：v2.80.0 写的，条目里没有 `entryDirUri` /
+  ///   `groupDirUri`，删除入口渲染不出来；
+  /// - 2：条目带删除入口。页面读到旧版本会**自动重扫一次**，不让用户自己去
+  ///   猜「为什么没有删除按钮」。
+  ///
+  /// 加字段就 +1，并在页面 `_restore` 的重扫判据里跟上（`needsUpgrade`）。
+  static const int lastScanSchema = 2;
 
   const BiliCacheStore();
 
@@ -763,6 +934,11 @@ class BiliCacheStore {
         dirName: (decoded['dirName'] as String?) ?? '',
         entries: entries,
         truncated: decoded['truncated'] == true,
+        // 没有 schema 字段 = v2.80.0 写的旧数据（0 < 2 → 页面自动重扫）。
+        // 坏值（字符串 / null）同样按 0 算：宁可多扫一次，也不要把旧数据当新的。
+        schema: decoded['schema'] is num
+            ? (decoded['schema'] as num).toInt()
+            : 0,
       );
     } catch (_) {
       return null;
@@ -783,6 +959,7 @@ class BiliCacheStore {
       await prefs?.setString(
         lastScanKey,
         jsonEncode({
+          'schema': lastScanSchema,
           'treeUri': treeUri,
           'dirName': dirName,
           'truncated': truncated,

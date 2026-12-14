@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
+import android.util.Log
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.Executors
@@ -49,6 +50,8 @@ import java.util.concurrent.Executors
  * - `readText(uri, maxBytes)`：读小文件（弹幕 XML 等）→ `{content, bytes}`。
  * - `deleteEntries(dirUris)`（v2.81.0）：把每个目录**连同全部子项**递归删掉 →
  *   `{deleted, failed: [{uri, code, message}], freedBytes, partial}`。
+ * - `seedAllowedDeleteUris(dirUris)`（v2.83.0）：把 Dart 侧 `last_scan` 里记着的
+ *   可删目录一次性播种进 [allowedDeleteUris] → 回播种条数。见下面「冷启动的第一次删除」。
  * - `forget(treeUri)`：`releasePersistableUriPermission`（换目录 / 撤销授权用）。
  *
  * ## 删除为什么需要写权限（v2.81.0）
@@ -62,8 +65,23 @@ import java.util.concurrent.Executors
  * ## 只删「扫描见过的目录」
  * 通道是公开的，URI 可以被构造。删除前必须核一遍目标是否在
  * [allowedDeleteUris]（本次扫描收集的 `c_*` 与 avid 目录）里，否则回
- * `NOT_ALLOWED`。App 重启后内存名单是空的（页面用的是 `last_scan` 缓存），
- * 这时先重扫一次把名单补回来 —— 不补的话用户重启后第一次删除会被自己拒掉。
+ * `NOT_ALLOWED`。
+ *
+ * ## 冷启动的第一次删除（v2.83.0，用户报「每次删一个视频要加载很久」）
+ * App 重启后内存白名单是空的（页面用的是 `last_scan` 缓存）。v2.81.0 的做法是
+ * 第一次删除时**先 `scanTree` 把整棵树重扫一遍**再删 —— 几百条缓存就是上千次
+ * `contentResolver.query`，用户看到的是「点了删除，转圈好几秒」。
+ * v2.83.0 起 Dart 侧进页面时把 `last_scan` 里的每个 `entryDirUri` / `groupDirUri`
+ * 通过 [seedAllowedDeleteUris] 一次性播种进来，正常路径**不再触发补扫**；
+ * `deleteEntries` 里那条「不在白名单就重扫」的分支保留兜底（播种失败 / 老 App
+ * 数据 / 进程被回收后 Dart 侧还没播种），日志里能看出走的是哪条路：
+ * - `[bili_cache] 白名单播种 N 条`：播种成功，删除不会扫；
+ * - `[bili_cache] 触发补扫`：兜底生效（这一次会慢，但不该经常出现）。
+ *
+ * 播种只接受 `content://` 且属于**同一棵树**的 document URI：换目录时白名单
+ * 整体清掉，旧目录的 URI 不能留在能删的名单里。SAF 写权限仍在的最终判据还是
+ * provider 自己（抛 `SecurityException` 就回 `NO_WRITE_PERMISSION`），播种
+ * **不降低**这层检查。
  *
  * 错误码（中文只在 Dart 侧映射）：`PERMISSION_DENIED` / `BAD_URI` /
  * `FILE_TOO_LARGE` / `READ_FAILED` / `BUSY` / `NO_PICKER` / `SCAN_FAILED` /
@@ -79,12 +97,21 @@ class BiliCachePlugin(private val activity: Activity) {
     private var lastTreeUri: Uri? = null
 
     /**
-     * 本次扫描见过的目录 URI（可以删的那批：`c_<cid>` 与它的上一层 avid）。
+     * 本次扫描 / 播种见过的目录 URI（可以删的那批：`c_<cid>` 与它的上一层 avid）。
      *
-     * 只在 [worker] 线程读写（`scan` / `deleteEntries` 都跑在那里，单线程不会
-     * 交错），主线程一个字节都不碰 —— 所以这里不用加锁，加了反而掩盖线程假设。
+     * 只在 [worker] 线程读写（`scan` / `seedAllowedDeleteUris` / `deleteEntries`
+     * 都跑在那里，单线程不会交错），主线程一个字节都不碰 —— 所以这里不用加锁，
+     * 加了反而掩盖线程假设。
      */
     private val allowedDeleteUris = mutableSetOf<String>()
+
+    /**
+     * 当前白名单属于哪一棵目录树（worker 线程专用）。
+     *
+     * 播种 / 扫描时更新；播种发现换了树就先清空 —— 用户在页面里换过目录以后，
+     * 旧目录的 URI 不该还留在「可以删」的名单里。
+     */
+    private var allowedTreeUri: String? = null
 
     /**
      * 扫描队列：单线程。
@@ -116,6 +143,10 @@ class BiliCachePlugin(private val activity: Activity) {
                         result.success(forget(uri))
                     }
                     "deleteEntries" -> deleteEntries(
+                        call.argument<List<String>>("dirUris"),
+                        result,
+                    )
+                    "seedAllowedDeleteUris" -> seedAllowedDeleteUris(
                         call.argument<List<String>>("dirUris"),
                         result,
                     )
@@ -323,6 +354,8 @@ class BiliCachePlugin(private val activity: Activity) {
         // 上一次扫到、这次没了的目录不该还能删。
         allowedDeleteUris.clear()
         allowedDeleteUris.addAll(seenDirs)
+        allowedTreeUri = treeUri.toString()
+        Log.i(TAG, "[bili_cache] 扫描重建白名单 ${seenDirs.size} 条")
         return mapOf("items" to items, "truncated" to truncated)
     }
 
@@ -435,6 +468,76 @@ class BiliCachePlugin(private val activity: Activity) {
         DocumentsContract.buildDocumentUriUsingTree(treeUri, docId).toString()
 
     // -------------------------------------------------------------------------
+    // 白名单播种（v2.83.0）
+    // -------------------------------------------------------------------------
+
+    /**
+     * 把一批目录 URI 播种进 [allowedDeleteUris]。
+     *
+     * 为什么需要它：App 重启后内存白名单是空的，而页面手里有 `last_scan`（里面
+     * 每条都带 `entryDirUri` / `groupDirUri`）。不播种的话第一次删除会先
+     * [scanTree] 整棵树重扫一遍 —— 几百条缓存就是上千次 query，这就是用户说的
+     * 「每次删一个视频要加载很久」。播种是纯内存操作，一次通道调用就够。
+     *
+     * 只收：非空、`content://`、`DocumentsContract` 认的树内 document URI
+     * （`.../tree/<id>/document/<id>`）、且属于同一棵树。条数上限
+     * [MAX_SEEDED_URIS]：正常页面最多 500 条 × 2 个 URI，2000 是留的余量，
+     * 超了就忽略（不报错 —— 播种只是提速，失败了删除还能走兜底补扫）。
+     */
+    private fun seedAllowedDeleteUris(dirUris: List<String>?, result: MethodChannel.Result) {
+        worker.execute {
+            var seeded = 0
+            var rejected = 0
+            var tree: String? = null
+            for (raw in dirUris.orEmpty()) {
+                val key = raw.trim()
+                if (key.isEmpty() || key.length > MAX_URI_LEN) {
+                    rejected++
+                    continue
+                }
+                val uri = try {
+                    Uri.parse(key)
+                } catch (_: Exception) {
+                    rejected++
+                    continue
+                }
+                if (uri.scheme != "content" || !DocumentsContract.isTreeUri(uri)) {
+                    rejected++
+                    continue
+                }
+                // 白名单只服务一棵树：第一次见到有效 URI 时确定树，换了就整体换代。
+                val uriTree = treeUriOf(uri)?.toString()
+                if (uriTree == null) {
+                    rejected++
+                    continue
+                }
+                if (tree == null) {
+                    tree = uriTree
+                    if (allowedTreeUri != uriTree) {
+                        allowedDeleteUris.clear()
+                        allowedTreeUri = uriTree
+                    }
+                } else if (uriTree != tree) {
+                    rejected++
+                    continue
+                }
+                if (allowedDeleteUris.size >= MAX_SEEDED_URIS &&
+                    key !in allowedDeleteUris
+                ) {
+                    rejected++
+                    continue
+                }
+                if (allowedDeleteUris.add(key)) seeded++
+            }
+            Log.i(
+                TAG,
+                "[bili_cache] 白名单播种 $seeded 条（拒绝 $rejected，现共 ${allowedDeleteUris.size} 条）",
+            )
+            handler.post { result.success(seeded) }
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // 删除（v2.81.0）
     // -------------------------------------------------------------------------
 
@@ -480,20 +583,25 @@ class BiliCachePlugin(private val activity: Activity) {
         }
     }
 
-    private fun deleteDirectories(targets: List<String>): Map<String, Any> {
+    private fun deleteDirectories(rawTargets: List<String>): Map<String, Any> {
+        // 去重 + 去掉「已被更上层目标覆盖」的子目录：多选时用户可能同时勾到
+        // 整组和它的某一集（UI 上不会，但通道是公开的），重复删同一个文件只会
+        // 让第二条报 FileNotFoundException、在界面上多出一条假失败。
         val uris = mutableListOf<Uri>()
-        for (raw in targets) {
+        for (raw in pruneNestedTargets(rawTargets)) {
             val uri = Uri.parse(raw)
             if (uri.scheme != "content") throw IllegalArgumentException("不是可删除的目录地址")
             uris.add(uri)
         }
 
-        // 白名单补建：App 重启后页面用的是 `last_scan` 缓存，内存白名单是空的。
-        // 不补建的话「重启后第一次删除」会被自己的安全检查拒掉（用户视角就是
-        // 「明明有这个视频却删不了」）。重扫一次只发生在第一次删除时。
+        // 白名单补建（兜底）：正常路径下 Dart 侧进页面时已经用
+        // `seedAllowedDeleteUris` 播种过，这里不会走进来。播种没发生（老数据 /
+        // 播种失败 / 进程刚被回收）时才重扫一次 —— 那一次是「几千次 query」，
+        // 日志里留一条 `触发补扫` 便于验证是不是真的只发生在兜底。
         if (uris.any { it.toString() !in allowedDeleteUris }) {
             val tree = treeUriOf(uris.first())
                 ?: throw IllegalArgumentException("目录地址无效")
+            Log.i(TAG, "[bili_cache] 触发补扫（有目标不在白名单里）")
             scanTree(tree)
         }
 
@@ -518,11 +626,15 @@ class BiliCachePlugin(private val activity: Activity) {
                 deleteTree(tree, uri, 0, budget)
                 deleted++
                 freed += budget.freedBytes
-                allowedDeleteUris.remove(key)
+                // 删掉的目录连同它下面所有「可以删」的条目一起从白名单摘掉：
+                // 整组删完以后，那一批 c_* 已经不存在了，留着只会让下一次
+                // 删除多走一次无用的尝试。
+                allowedDeleteUris.removeAll { it == key || isInsideUri(it, key) }
             } catch (e: DeleteBudgetExceeded) {
                 // 已经删掉一部分：回 PARTIAL（既不能说成功，也不能说没动）
                 partial = true
                 freed += budget.freedBytes
+                Log.w(TAG, "[bili_cache] 删除中止（PARTIAL）$key：${e.message}")
                 failed.add(
                     failure(
                         key,
@@ -532,18 +644,29 @@ class BiliCachePlugin(private val activity: Activity) {
                 )
             } catch (e: SecurityException) {
                 freed += budget.freedBytes
+                Log.w(TAG, "[bili_cache] 删除失败（无写权限）$key：${e.message}")
                 failed.add(
                     failure(key, "NO_WRITE_PERMISSION", e.message ?: "没有写入这个目录的权限")
                 )
             } catch (e: UnsupportedOperationException) {
                 freed += budget.freedBytes
+                Log.w(TAG, "[bili_cache] 删除失败（不支持）$key：${e.message}")
                 failed.add(failure(key, "NOT_SUPPORTED", e.message ?: "这个位置不支持删除"))
             } catch (e: Exception) {
                 freed += budget.freedBytes
+                Log.w(
+                    TAG,
+                    "[bili_cache] 删除失败（${e.javaClass.simpleName}）$key：${e.message}",
+                )
                 failed.add(failure(key, "DELETE_FAILED", e.message ?: e.javaClass.simpleName))
             }
         }
 
+        Log.i(
+            TAG,
+            "[bili_cache] 删除完成：目标 ${uris.size} 个，成功 $deleted，失败 ${failed.size}，" +
+                "释放 $freed 字节（partial=$partial）",
+        )
         return mapOf(
             "deleted" to deleted,
             "failed" to failed,
@@ -552,11 +675,40 @@ class BiliCachePlugin(private val activity: Activity) {
         )
     }
 
+    /**
+     * 去掉重复目标与「被更上层目标覆盖」的子目标（`c_x` 在 `96093419` 里）。
+     *
+     * URI 的 docId 是 URL 编码的，父子关系有两种写法（`/` 或 `%2F`），都认。
+     */
+    private fun pruneNestedTargets(targets: List<String>): List<String> {
+        val out = mutableListOf<String>()
+        for (raw in targets) {
+            val key = raw.trim()
+            if (key.isEmpty()) continue
+            if (out.any { key == it || isInsideUri(key, it) }) continue
+            out.removeAll { isInsideUri(it, key) }
+            out.add(key)
+        }
+        return out
+    }
+
+    /** [child] 是不是 [dir] 自己或它里面的文档（两种分隔符都认）。 */
+    private fun isInsideUri(child: String, dir: String): Boolean =
+        child == dir || child.startsWith("$dir/") || child.startsWith("$dir%2F")
+
     private fun failure(uri: String, code: String, message: String): Map<String, String> =
         mapOf("uri" to uri, "code" to code, "message" to message)
 
     /**
      * 递归删一个目录：先删子项，再删目录本身。
+     *
+     * **每层只 query 一次**：`deleteRowsOf` 一次就拿到这一层的完整子项列表
+     * （DOCUMENT_ID + MIME_TYPE + SIZE），循环里不再对同一层补查。子目录往下
+     * 递归时才查它自己的那一层 —— 这是「删一棵 c_* 目录 = 2 次 query」的下限
+     * （`c_x` 一层、`80` 一层），多查一次都是白等。
+     *
+     * `SIZE` **只在文件上累加**：目录的 `COLUMN_SIZE` 要么是 -1、要么是
+     * provider 自己算的子树大小，算进去会把释放量报成两倍。
      *
      * [depth] 从 0 起；`c_<cid>/80/video.m4s` 只到 2，[MAX_DELETE_DEPTH] = 4
      * 是给异常深的目录留的余量（超了按 PARTIAL 中止，免得把整块存储扫一遍）。
@@ -803,6 +955,9 @@ class BiliCachePlugin(private val activity: Activity) {
     companion object {
         private const val CHANNEL = "bili_whitelist/bili_cache"
 
+        /** logcat 标签：`adb logcat -s bili_cache` 就能看播种 / 补扫 / 删除。 */
+        private const val TAG = "bili_cache"
+
         /** 与 ScheduleImport(9048) / ImagePick(9049) / FilePicker(9050/9051) 错开。 */
         private const val REQ_PICK_DIR = 9052
 
@@ -841,6 +996,17 @@ class BiliCachePlugin(private val activity: Activity) {
 
         /** 删除的目录层级上限（正常只到 2；超过 4 层按 PARTIAL 中止）。 */
         private const val MAX_DELETE_DEPTH = 4
+
+        /**
+         * 播种白名单的条数上限。
+         *
+         * 页面最多 500 条缓存 × 2 个 URI（`c_*` + avid）= 1000，2000 是余量。
+         * 超了只忽略多余的（播种是提速手段，不是正确性依赖）。
+         */
+        private const val MAX_SEEDED_URIS = 2000
+
+        /** 单条 URI 的长度上限（正常一条 150~250 字符，2000 已经异常）。 */
+        private const val MAX_URI_LEN = 2000
 
         /**
          * 单次（每个目录）最多删多少个文档。
