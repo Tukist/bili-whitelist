@@ -15,6 +15,7 @@ import '../cache/playback_progress.dart';
 import '../config.dart';
 import '../models/danmaku.dart';
 import '../models/danmaku_settings.dart';
+import '../models/external_stream.dart';
 import '../models/float_window_prefs.dart';
 import '../models/playlist_context.dart';
 import '../models/subtitle.dart';
@@ -32,6 +33,7 @@ import '../services/keep_screen_on.dart';
 import '../services/last_episode_store.dart';
 import '../services/pip_service.dart';
 import '../services/realtime_transcriber.dart';
+import '../services/rule_stream_resolver.dart';
 import '../services/share_service.dart';
 import '../services/stream_status_store.dart';
 import '../services/ui_prefs_store.dart';
@@ -39,6 +41,7 @@ import '../services/video_shot_service.dart';
 import '../services/watch_stats.dart';
 import '../services/whitelist_writer.dart';
 import '../theme/app_motion.dart';
+import '../theme/app_palette.dart';
 import '../theme/app_tokens.dart';
 import '../theme/motion_control.dart';
 import '../theme/route_names.dart';
@@ -1557,6 +1560,17 @@ class PlayerPage extends StatefulWidget {
   /// 传的都是 null。
   final LocalMedia? localMedia;
 
+  /// 外部流（N2，第三方视频规则源用）。
+  ///
+  /// 非空时播放页**整段跳过 B 站取流**：直接 `setDataSource` 播
+  /// [ExternalStream.url]（HLS / 单文件），并在 `onUrlExpired` / `onError`
+  /// 时用同一个规则重新嗅探这一集。弹幕 / 字幕 / 评论 / 清晰度 / 下载这些
+  /// B 站专有能力在该模式下**入口直接不渲染**（不是置灰）。
+  ///
+  /// 既有三条路径（网络播放 / App 内离线缓存 / 本地媒体）传的都是 null，
+  /// 行为一个字节都不变。
+  final ExternalStream? externalStream;
+
   const PlayerPage({
     super.key,
     required this.video,
@@ -1568,6 +1582,7 @@ class PlayerPage extends StatefulWidget {
     this.api,
     this.playViewFetcher,
     this.localMedia,
+    this.externalStream,
   });
 
   @override
@@ -1582,6 +1597,25 @@ class _PlayerPageState extends State<PlayerPage>
   /// 上。v2.17.1+ 评论链接改走「push 新播放页」（[openVideoInNewPlayer]），
   /// 不再改动本页 [_video]（本页暂停在旧视频 A 上，返回后续播 A）。
   late WhitelistVideo _video;
+
+  // -------------------------------------------------------------------------
+  // 外部流（N2，第三方视频规则源）
+  // -------------------------------------------------------------------------
+
+  /// 外部流参数（非空 = 本次走规则源；见 [PlayerPage.externalStream]）。
+  ExternalStream? get _ext => widget.externalStream;
+
+  /// 是不是「外部流」播放（B 站相关能力整体收掉）。
+  bool get _isExternalStream => _ext != null;
+
+  /// 当前播的是第几集（[ExternalStream.episodes] 下标；切集时更新）。
+  int _extEpisodeIndex = 0;
+
+  /// 正在重新嗅探（挡连点 / 并发续播）。
+  bool _extResolving = false;
+
+  /// 本集已经因错误重解析过一次（预算一次，成功 READY 后清零）。
+  bool _extRecovered = false;
 
   // -------------------------------------------------------------------------
   // 播放上下文（同合集 / 同 UP 主页的上下集切换，v2.30.0+）
@@ -2643,6 +2677,7 @@ class _PlayerPageState extends State<PlayerPage>
   /// 切集（与 [_saveExitProgress] 同一类坑，见其注释）。
   /// 失败静默、同一集重复触发只写一次（见 [_rememberedEpisodeKey]）。
   Future<void> _rememberPage(String bvid, int pageIndex) async {
+    if (_isExternalStream) return; // 外部流不写 B 站「上次看到第几 P」
     if (bvid.isEmpty || pageIndex < 0) return;
     final key = '$bvid#$pageIndex';
     if (_rememberedEpisodeKey == key) return;
@@ -2869,11 +2904,21 @@ class _PlayerPageState extends State<PlayerPage>
     // 应用内小窗（v2.65.0）：读一次上次的窗口大小/位置/锁定。读失败/坏值 →
     // store 内部回退默认（异步，进页面第一帧用的是默认窗口，读回来才校正）。
     unawaited(_loadFloatPrefs());
-    _checkLoginExpiry();
-    // UP 主入口元数据（阶段 C）：拉 view 接口 owner 补齐 mid/face（异步，
-    // 信息行先用 up_name 文本渲染，拉取成功后 setState 换头像+真名）。
-    // future 存起来：[_ensurePagesForInitialPage] 要等它（顺路取 data.pages）。
-    _upownerMetaFuture = _refreshUpownerMeta();
+    // 外部流（N2）：集号来自构造参数（当前线路内的下标）。
+    final ext = _ext;
+    if (ext != null) {
+      _extEpisodeIndex = (ext.episodeIndex >= 0 &&
+              ext.episodeIndex < ext.episodes.length)
+          ? ext.episodeIndex
+          : 0;
+      // 外部流不碰 B 站：登录横幅 / UP 主元数据都不该为它发请求
+    } else {
+      _checkLoginExpiry();
+      // UP 主入口元数据（阶段 C）：拉 view 接口 owner 补齐 mid/face（异步，
+      // 信息行先用 up_name 文本渲染，拉取成功后 setState 换头像+真名）。
+      // future 存起来：[_ensurePagesForInitialPage] 要等它（顺路取 data.pages）。
+      _upownerMetaFuture = _refreshUpownerMeta();
+    }
     // 信息块「补场」：进页即起步（延迟 kInfoBlockDelay 由 Interval 表达，
     // 见 [_withInfoBlockEntrance]）。控制器只在装饰开关打开时才被读取，
     // 但**一律 forward**——否则「测试环境默认关闭动效」时它永远停在第 0 帧，
@@ -3417,6 +3462,7 @@ class _PlayerPageState extends State<PlayerPage>
   /// 视频的进度、旧视频的观看记录丢失；本方法此前只有 dispose 一个调用点，
   /// 所以这个坑一直没暴露）。
   void _saveExitProgress() {
+    if (_isExternalStream) return; // 外部流不写 B 站进度 / 历史
     final store = _progressStore;
     final player = _player;
     final video = _video;
@@ -3521,7 +3567,8 @@ class _PlayerPageState extends State<PlayerPage>
     // 拖动预览：拉当前视频 + 当前分 P 的雪碧图元信息。**不 await**——
     // 预览只是增强，不能让一次视频接口请求拖慢取流（失败由服务层静默降级）。
     // 服务内部对「同 bvid + 同分 P 且已就绪」短路，重复调用不会重复请求。
-    unawaited(_prepareVideoShot());
+    // 外部流（N2）没有 B 站雪碧图，整段跳过。
+    if (!_isExternalStream) unawaited(_prepareVideoShot());
     setState(() {
       _error = null;
       _loginPrompt = false;
@@ -3582,7 +3629,8 @@ class _PlayerPageState extends State<PlayerPage>
       // 「上次看到第几 P」（v2.57.0+）：必须在建播放器之前落定——取流 cid、
       // 缓存命中键、进度恢复 key 全都看 [_currentPageIndex]，晚一步就会先按
       // 第 1 集播一帧再跳。只在首次进页生效（显式传了集号的入口直接跳过）。
-      await _resolveRememberedPage();
+      // 外部流（N2）没有 B 站分 P 记忆，跳过。
+      if (!_isExternalStream) await _resolveRememberedPage();
       final player = await BiliDashPlayer.create();
       _eventSub = player.events.listen(_onPlayerEvent, onError: (Object _, StackTrace __) {
         // 事件流中断（如播放器已释放）静默忽略，以错误态兜底
@@ -3598,6 +3646,7 @@ class _PlayerPageState extends State<PlayerPage>
       // 外部本地媒体（v2.80.0）同理跳过：它的 cid 由调用方在单元素 pages 里
       // 钉死，既不需要、也不该让 view 请求去改它。
       final localFileHit = widget.localMedia != null ||
+          _isExternalStream ||
           (_playSource == PlaySource.local &&
               _downloads.getCached(_video.bvid, _currentPageIndex) != null);
       if (!localFileHit) await _ensurePagesForInitialPage();
@@ -3605,7 +3654,8 @@ class _PlayerPageState extends State<PlayerPage>
       // 「上次播放到哪」。在这里发起纯粹是**提前量**——取流本身也要等网络，
       // 等 onPrepared 到达时这条通常已经回来了（[_maybeRestoreProgress] 只给
       // 它很短的等待预算，绝不为了一个位置把起播拖住）。
-      _primeRemoteProgress();
+      // 外部流（N2）不是 B 站视频，没有可补查的进度。
+      if (!_isExternalStream) _primeRemoteProgress();
       await _loadStreamAndPlay(positionMs: 0);
       _ensureTickTimer();
     } catch (e) {
@@ -3634,6 +3684,20 @@ class _PlayerPageState extends State<PlayerPage>
   Future<void> _loadStreamAndPlay({required int positionMs}) async {
     final player = _player;
     if (player == null) return;
+    // 外部流（N2，第三方视频规则源）：**优先级最高**。它的地址不是 B 站
+    // playurl、也不是本地文件，三条既有分支（网络 / 离线缓存 / 本地媒体）
+    // 一条都不该碰；格式、请求头都按规则源给的来。
+    final ext = _ext;
+    if (ext != null) {
+      await _playExternalStream(
+        url: ext.url,
+        audioUrl: ext.audioUrl,
+        format: ext.format,
+        headers: ext.headers,
+        positionMs: positionMs,
+      );
+      return;
+    }
     // 外部本地媒体（v2.80.0，本地缓存视频页）：优先级最高——它既不是网络流也
     // 不是 App 内离线缓存，两条既有分支都不该碰它（碰了就变成"明明有本地文件
     // 还去取流"，离线时直接播不出来）。URI 原样交给原生：`content:` 由
@@ -3821,6 +3885,383 @@ class _PlayerPageState extends State<PlayerPage>
       }
       rethrow;
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // 外部流（N2，第三方视频规则源）
+  // -------------------------------------------------------------------------
+
+  /// 把规则源给的地址直接交给播放器（**不取流**）。
+  ///
+  /// 与 [LocalMedia] 分支同规格：清掉网络流的候选线路 / deadline（它们属于
+  /// B 站 CDN 那套轮转，规则源没有），并按 [format] 让原生挑 HLS 还是单文件。
+  Future<void> _playExternalStream({
+    required String url,
+    String? audioUrl,
+    required String format,
+    required Map<String, String> headers,
+    required int positionMs,
+  }) async {
+    final player = _player;
+    final ext = _ext;
+    if (player == null || ext == null) return;
+    final episode = (_extEpisodeIndex >= 0 &&
+            _extEpisodeIndex < ext.episodes.length)
+        ? ext.episodes[_extEpisodeIndex]
+        : null;
+    final title =
+        episode == null ? ext.title : '${ext.title} · ${episode.name}';
+    debugPrint('[player_page] 外部流播放 ${ext.sourceName} '
+        '${ext.roadName} #$_extEpisodeIndex format=$format url=$url');
+    _setAudioOnlyPlayback(false);
+    await player.setDataSource(
+      url,
+      audioUrl: audioUrl,
+      positionMs: positionMs,
+      title: title,
+      artist: ext.sourceName,
+      coverUrl: ext.cover ?? '',
+      format: format,
+      headers: headers,
+    );
+    _netStreamDeadlineMs = null;
+    _videoLines = const [];
+    _audioLines = const [];
+    _lineCursor = -1;
+  }
+
+  /// 用同一个规则重新嗅探某一集（**永不抛**，失败折成 [RuleStream.error]）。
+  Future<RuleStream> _sniffExternal(String episodeUrl) async {
+    final ext = _ext;
+    if (ext == null || episodeUrl.trim().isEmpty) {
+      return RuleStream.failure('notFound');
+    }
+    final stream = await RuleStreamResolver().resolve(
+      rule: ext.rule,
+      episodeUrl: episodeUrl,
+      timeoutMs: ext.timeoutMs,
+    );
+    debugPrint('[player_page] 外部流嗅探 ${stream.ok ? stream.url : stream.error} '
+        'episode=$episodeUrl');
+    return stream;
+  }
+
+  /// 切换外部流的集（源面板 / 自动连播共用）。
+  Future<void> _switchExternalEpisode(int index) async {
+    final ext = _ext;
+    if (ext == null || _extResolving) return;
+    if (index < 0 || index >= ext.episodes.length) return;
+    if (index == _extEpisodeIndex && _error == null && _loaded) return;
+    final episode = ext.episodes[index];
+    _extResolving = true;
+    if (mounted) {
+      setState(() {
+        _buffering = true;
+        _error = null;
+        _loginPrompt = false;
+        _canRetry = true;
+        _completed = false;
+      });
+    }
+    try {
+      final stream = await _sniffExternal(episode.url);
+      if (!mounted) return;
+      if (!stream.ok) {
+        _showFatal('这一集取不到可播放的流（${_ruleStreamReason(stream.error)}）');
+        return;
+      }
+      // 成功才移动集号：失败时界面仍指着上一集，重试按钮重新解析的是同一集
+      setState(() {
+        _extEpisodeIndex = index;
+        _extRecovered = false;
+      });
+      await _playExternalStream(
+        url: stream.url,
+        audioUrl: ext.audioUrl,
+        format: _formatOf(stream),
+        headers: stream.headers.isEmpty ? ext.headers : stream.headers,
+        positionMs: 0,
+      );
+    } catch (e) {
+      if (mounted) _showFatal('切换这一集失败：$e');
+    } finally {
+      _extResolving = false;
+      if (mounted) setState(() => _buffering = false);
+    }
+  }
+
+  /// 自动连播：播完切下一集；最后一集就停在「已播完」。
+  Future<void> _playExternalNext() async {
+    final ext = _ext;
+    if (ext == null) return;
+    final next = _extEpisodeIndex + 1;
+    if (next >= ext.episodes.length) return;
+    await _switchExternalEpisode(next);
+  }
+
+  /// 当前集重新嗅探（源面板「重新解析本集」/ onUrlExpired / onError）。
+  ///
+  /// [showFailure] 为真时失败弹错误态；自动恢复路径传 false（由调用方决定
+  /// 是继续退避还是放弃）。
+  Future<bool> _reextResolveCurrent({bool showFailure = true}) async {
+    final ext = _ext;
+    if (ext == null) return false;
+    if (_extResolving) return false;
+    final episode = (_extEpisodeIndex >= 0 &&
+            _extEpisodeIndex < ext.episodes.length)
+        ? ext.episodes[_extEpisodeIndex]
+        : null;
+    if (episode == null) {
+      if (showFailure && mounted) _showFatal('这一集的地址丢了（集列表为空）');
+      return false;
+    }
+    final position = await _player?.getPosition() ?? _positionMs;
+    _extResolving = true;
+    if (mounted) setState(() => _buffering = true);
+    try {
+      final stream = await _sniffExternal(episode.url);
+      if (!mounted) return false;
+      if (!stream.ok) {
+        if (showFailure) {
+          _showFatal('重新解析失败：${_ruleStreamReason(stream.error)}');
+        }
+        return false;
+      }
+      setState(() => _error = null);
+      await _playExternalStream(
+        url: stream.url,
+        audioUrl: ext.audioUrl,
+        format: _formatOf(stream),
+        headers: stream.headers.isEmpty ? ext.headers : stream.headers,
+        positionMs: position,
+      );
+      // 换源后原生倍速会回到 1x：按界面上的档位补一次
+      await _player?.setPlaybackSpeed(_speed);
+      return true;
+    } catch (e) {
+      if (showFailure && mounted) _showFatal('重新解析失败：$e');
+      return false;
+    } finally {
+      _extResolving = false;
+      if (mounted) setState(() => _buffering = false);
+    }
+  }
+
+  /// 外部流的错误恢复：重新嗅探同一集，**每次成功起播只自动试一次**。
+  ///
+  /// 为什么只试一次：第三方站的流地址失效通常意味着页面那一侧的 token 也
+  /// 过期了，同一集连试只会让用户对着转圈看几十秒；一次不行就落错误态，把
+  /// 「重新解析本集」留给用户手动点（源面板里就有）。预算在 onPrepared
+  /// （真的起播了）时复位，所以拖进度后偶发的一次错误仍能自愈。
+  Future<void> _recoverExternal(String reason) async {
+    if (!mounted || _error != null || _extResolving) return;
+    if (_extRecovered) {
+      _showFatal('流地址失效（$reason），本集已重试过一次');
+      return;
+    }
+    _extRecovered = true;
+    debugPrint('[player_page] 外部流恢复：$reason');
+    final ok = await _reextResolveCurrent(showFailure: false);
+    if (!ok && mounted && _error == null) {
+      _showFatal('流地址失效（$reason），重新解析也没拿到可播放的地址');
+    }
+  }
+
+  /// 原生 kind → `setDataSource` 的 format。
+  String _formatOf(RuleStream stream) {
+    if (stream.isHls) return 'hls';
+    if (stream.kind == 'progressive') return 'progressive';
+    return 'auto';
+  }
+
+  String _ruleStreamReason(String? code) => switch (code) {
+        'timeout' => '嗅探超时，换个线路或稍后重试',
+        'cancelled' => '嗅探被取消',
+        'notFound' => '页面里没有找到媒体地址（源可能改版了）',
+        _ => '网络错误，站点可能打不开',
+      };
+
+  /// 底栏「源 · 线路」：当前源 + 本线路集列表 + 重新解析本集。
+  Future<void> _showExternalSourceSheet() async {
+    final ext = _ext;
+    if (ext == null) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (sheetContext) {
+        final palette = sheetContext.palette;
+        return SafeArea(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(sheetContext).height * 0.7,
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(
+                      kPagePadH, 0, kPagePadH, kSpace8),
+                  child: Text(
+                    '${ext.sourceName} · ${ext.roadName}',
+                    style: kTypeTitleS.copyWith(color: kInkBlack),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: kPagePadH),
+                  child: Text(
+                    '共 ${ext.episodes.length} 集 · 当前第 ${_extEpisodeIndex + 1} 集',
+                    style: kTypeBodyS.copyWith(color: kInkGray50),
+                  ),
+                ),
+                const SizedBox(height: kSpace8),
+                Flexible(
+                  child: ListView.builder(
+                    shrinkWrap: true,
+                    itemCount: ext.episodes.length,
+                    itemBuilder: (context, i) {
+                      final episode = ext.episodes[i];
+                      final current = i == _extEpisodeIndex;
+                      return ListTile(
+                        key: ValueKey('player-ext-episode-$i'),
+                        dense: true,
+                        selected: current,
+                        leading: SizedBox(
+                          width: 32,
+                          child: Text(
+                            '${i + 1}',
+                            textAlign: TextAlign.end,
+                            style: kTypeNum.copyWith(
+                              color: current
+                                  ? palette.accentDeep
+                                  : kInkGray50,
+                            ),
+                          ),
+                        ),
+                        title: Text(
+                          episode.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: kTypeBody.copyWith(
+                            color: current ? palette.accentDeep : kInkBlack,
+                          ),
+                        ),
+                        trailing: current
+                            ? Icon(Icons.play_arrow,
+                                size: 18, color: palette.accentDeep)
+                            : null,
+                        onTap: () {
+                          Navigator.of(sheetContext).pop();
+                          if (!current) {
+                            unawaited(_switchExternalEpisode(i));
+                          }
+                        },
+                      );
+                    },
+                  ),
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  key: const ValueKey('player-ext-reparse'),
+                  leading: const Icon(Icons.refresh, size: 20),
+                  title: const Text('重新解析本集'),
+                  subtitle: const Text('地址过期 / 画面卡住时点这里重新嗅探'),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    unawaited(_reextResolveCurrent());
+                  },
+                ),
+                Padding(
+                  padding: EdgeInsets.only(
+                      bottom: kSpace8 +
+                          MediaQuery.viewPaddingOf(sheetContext).bottom),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  /// 外部流的信息条（标题 / 源 / 线路 / 集号）。
+  ///
+  /// 刻意**不复用** [_buildVideoInfoBar]：那一块是 B 站视频的元信息（UP 主 /
+  /// 播放量 / 点赞 / 投币），外部流一个都没有；硬套只会显示一排 0 和死按钮。
+  Widget _buildExternalInfoBar() {
+    final ext = _ext!;
+    final episode = (_extEpisodeIndex >= 0 &&
+            _extEpisodeIndex < ext.episodes.length)
+        ? ext.episodes[_extEpisodeIndex]
+        : null;
+    return AppBlock(
+      key: const ValueKey('player-external-info'),
+      variant: AppBlockVariant.videoInfo,
+      child: Padding(
+        padding: const EdgeInsets.all(kCardPad),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              ext.title,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: kTypeTitleM.copyWith(color: kInkBlack),
+            ),
+            const SizedBox(height: kSpace4),
+            Text(
+              '${ext.sourceName} · ${ext.roadName}'
+              '${episode == null ? '' : ' · ${episode.name}'}'
+              '（第 ${_extEpisodeIndex + 1}/${ext.episodes.length} 集）',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: kTypeBodyS.copyWith(color: kInkGray70),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 外部流的集列表（替代内嵌评论区的位置）。
+  Widget _buildExternalEpisodeList() {
+    final ext = _ext!;
+    final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
+    return ListView.builder(
+      key: const ValueKey('player-external-episodes'),
+      padding: EdgeInsets.only(top: kSpace8, bottom: kSpace16 + bottomInset),
+      itemCount: ext.episodes.length,
+      itemBuilder: (context, i) {
+        final episode = ext.episodes[i];
+        final current = i == _extEpisodeIndex;
+        return ListTile(
+          dense: true,
+          selected: current,
+          leading: SizedBox(
+            width: 32,
+            child: Text(
+              '${i + 1}',
+              textAlign: TextAlign.end,
+              style: kTypeNum.copyWith(
+                color: current ? context.palette.accentDeep : kInkGray50,
+              ),
+            ),
+          ),
+          title: Text(
+            episode.name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: kTypeBody.copyWith(
+              color: current ? context.palette.accentDeep : kInkBlack,
+            ),
+          ),
+          onTap: current ? null : () => unawaited(_switchExternalEpisode(i)),
+        );
+      },
+    );
   }
 
   /// 把解析好的流交给播放器播放（dash 双流 / mp4 单流），并记录网络流
@@ -4255,6 +4696,8 @@ class _PlayerPageState extends State<PlayerPage>
       // 新流成功 READY → 自动续播预算清零：每段播放独立预算，
       // 播放中多次零星网络抖动各自都能拿到完整重试次数
       _autoRecoverFails = 0;
+      // 外部流：本集的重解析预算同样在真正 READY 后复位
+      _extRecovered = false;
     });
     // 画面就绪（含切集/续播后的再次 READY）→ 按新状态更新「保持亮屏」（v2.60.0）
     _syncKeepScreenOn();
@@ -4299,11 +4742,23 @@ class _PlayerPageState extends State<PlayerPage>
     // 播完（画面停在最后一帧）→ 关掉「保持亮屏」（v2.60.0）
     _syncKeepScreenOn();
     unawaited(_syncNowPlaying()); // 通知副标题 → 已播完
+    // 外部流（N2）：有下一集就自动连播（最后一集停在「已播完」）。
+    if (_isExternalStream) {
+      _extRecovered = false;
+      unawaited(_playExternalNext());
+    }
   }
 
   void _onNativeError(int code, String message) {
     debugPrint('[player] onNativeError code=$code msg=$message');
     if (!mounted) return;
+    // 外部流（N2）：原生报错（地址过期以外的各种解码/IO 错误）→ 重新嗅探
+    // 同一集（本集预算一次），拿不到再落错误态。这条分支必须先于下面那套
+    // B 站续播（它重取的是 B 站 playurl，对规则源毫无意义）。
+    if (_isExternalStream) {
+      unawaited(_recoverExternal('播放器报错 code=$code'));
+      return;
+    }
     // 听视频（v2.55.0）：**不可恢复**的音频源错误（本地音频文件被删/损坏、
     // 音频格式异常等）→ 先回到视频画面并明说一句，而不是停在错误页让用户
     // 以为「听视频把播放器弄坏了」。可恢复类（2001/2002 网络）仍交给下面的
@@ -4459,6 +4914,11 @@ class _PlayerPageState extends State<PlayerPage>
   /// （见 [_autoFallbackStreamCompat]）而不是直接放弃；回退后再失败才落到放弃文案。
   Future<void> _onAutoRecover() async {
     if (!mounted || _error != null) return;
+    // 外部流（N2）：没有 B 站候选线路可轮转，直接重新嗅探同一集（预算一次）。
+    if (_isExternalStream) {
+      await _recoverExternal('流地址过期');
+      return;
+    }
     if (_autoRecovering) {
       debugPrint('[player] 自动续播流程进行中，忽略重复事件');
       return;
@@ -5044,6 +5504,9 @@ class _PlayerPageState extends State<PlayerPage>
   /// 时机传 true；每 10s 的定期保存传 false（由 [BiliHistoryReporter] 的
   /// 60s 节流统一收口）。
   Future<void> _saveProgress({bool reportHistoryNow = false}) async {
+    // 外部流（N2）：没有 B 站进度 / 历史可写（把规则源的播放位置写进
+    // `playback_progress:<假 bvid>` 只会污染本机数据）
+    if (_isExternalStream) return;
     final store = _progressStore;
     final player = _player;
     if (store == null || player == null || _completed) return;
@@ -5102,6 +5565,7 @@ class _PlayerPageState extends State<PlayerPage>
     required int cid,
     bool force = false,
   }) async {
+    if (_isExternalStream) return; // 外部流不上报 B 站观看历史
     // 闸门 1：最便宜的判定先来（连 secure storage 都不读）
     final enabled = UiPrefsStore.instance.historyWriteEnabled;
     if (!enabled) return;
@@ -5165,6 +5629,7 @@ class _PlayerPageState extends State<PlayerPage>
     required int cid,
     required int durationMs,
   }) async {
+    if (_isExternalStream) return; // 外部流不进 B 站观看历史
     try {
       await HistoryStore.instance.addOrUpdate(
         HistoryEntry(
@@ -5189,6 +5654,7 @@ class _PlayerPageState extends State<PlayerPage>
 
   /// 清除当前集进度记忆（观看完成 / 从头播放时）。
   Future<void> _clearProgress() async {
+    if (_isExternalStream) return;
     final store = _progressStore;
     if (store == null) return;
     await store.clearProgress(_video.bvid, _currentPageIndex);
@@ -5212,6 +5678,7 @@ class _PlayerPageState extends State<PlayerPage>
   ///
   /// 查询本身在 [_fetchRemoteProgressMs] 里（含登录判定），失败静默。
   void _primeRemoteProgress() {
+    if (_isExternalStream) return; // 外部流不是 B 站视频，没有远程进度
     final store = _progressStore;
     if (store == null) return;
     if (_video.epId != null) return;
@@ -5283,6 +5750,13 @@ class _PlayerPageState extends State<PlayerPage>
   /// - v2.59.0：本机**没有**记忆时，用一次远程补查的结果（见
   ///   [_primeRemoteProgress]）——这就是"PC 上看了一半，手机上接着看"。
   Future<void> _maybeRestoreProgress(int durationMs) async {
+    // 外部流（N2）：没有 B 站进度记忆可恢复；`_pendingSeekMs`（如果显式传了
+    // 定位）仍要消费掉，免得后续错误地影响别的路径
+    if (_isExternalStream) {
+      _pendingRestore = false;
+      _pendingSeekMs = null;
+      return;
+    }
     if (!_pendingRestore) return;
     _pendingRestore = false;
     final overrideMs = _pendingSeekMs;
@@ -5379,6 +5853,7 @@ class _PlayerPageState extends State<PlayerPage>
   /// **失败静默**：接口挂了只留服务 `isReady == false`，拖动仍显示时间气泡。
   /// `index` 是 **1-based** 的分 P 序号（接口约定，与 `_currentPageIndex` 差 1）。
   Future<void> _prepareVideoShot() async {
+    if (_isExternalStream) return; // 外部流没有 B 站雪碧图
     final bvid = _video.bvid;
     if (bvid.isEmpty) return;
     await _videoShot?.prepare(bvid, index: _currentPageIndex + 1);
@@ -7072,6 +7547,8 @@ class _PlayerPageState extends State<PlayerPage>
   /// v2.61.0+：同一 cid 已有在途请求时**直接返回**（热度曲线与弹幕层共用这份
   /// 数据，两边同时触发不该打两次接口）；数据到手/命中缓存后重算热度曲线。
   Future<void> _loadDanmaku() async {
+    // 外部流（N2）：没有 B 站 cid，弹幕能力整体不参与（入口也不渲染）
+    if (_isExternalStream) return;
     final cid = _currentCid;
     final cached = _danmakuCache[cid];
     if (cached != null) {
@@ -8928,20 +9405,28 @@ class _PlayerPageState extends State<PlayerPage>
                     //      竖屏额外支持「滚评论收信息块」：收起/展开见
                     //      [_buildCollapsibleInfoBlock]（横屏置顶不参与，返回原块）。
                     if (!_fullscreen) ...[
-                      // 竖屏：评论区滚动可把这块收起（见 _buildCollapsibleInfoBlock）
-                      _buildCollapsibleInfoBlock(context),
-                      Expanded(
-                        key: const ValueKey('player-comments'),
-                        // 评论滚动 → 信息块显隐的监听放在页面侧（评论区组件自己那个
-                        // NotificationListener 返回 false 会继续冒泡上来，不必改组件）。
-                        child: NotificationListener<ScrollNotification>(
-                          onNotification: _onCommentScrollNotification,
-                          child: SafeArea(
-                            top: false,
-                            child: _buildEmbeddedComments(),
+                      if (_isExternalStream) ...[
+                        // 外部流（N2）：B 站信息块 / 评论区整体替换成
+                        // 「标题+源+集号」信息条与集列表（评论接口按 bvid 拉，
+                        // 这里的视频根本没有 bvid）。
+                        _buildExternalInfoBar(),
+                        Expanded(child: _buildExternalEpisodeList()),
+                      ] else ...[
+                        // 竖屏：评论区滚动可把这块收起（见 _buildCollapsibleInfoBlock）
+                        _buildCollapsibleInfoBlock(context),
+                        Expanded(
+                          key: const ValueKey('player-comments'),
+                          // 评论滚动 → 信息块显隐的监听放在页面侧（评论区组件自己那个
+                          // NotificationListener 返回 false 会继续冒泡上来，不必改组件）。
+                          child: NotificationListener<ScrollNotification>(
+                            onNotification: _onCommentScrollNotification,
+                            child: SafeArea(
+                              top: false,
+                              child: _buildEmbeddedComments(),
+                            ),
                           ),
                         ),
-                      ),
+                      ],
                     ],
                   ],
                 ),
@@ -11183,89 +11668,105 @@ class _PlayerPageState extends State<PlayerPage>
                   // 为什么标签用 [_streamQuality] 而不是 [_qualityQn]：取流尚未
                   // 成功（`_streamQuality == 0`）时无档位可说 → 显示「清晰度」并
                   // 禁用入口（`onTap: null`）；有档位之后它才代表用户选的东西。
-                  _barCell(
-                    key: const ValueKey('player-quality-button'),
-                    onTap: (_player == null || _streamQuality <= 0)
-                        ? null
-                        : _showQualitySheet,
-                    icon: const Icon(Icons.high_quality,
-                        color: kPlayerOn, size: 18),
-                    label: _streamQuality > 0
-                        ? playViewQualityName(_streamQuality)
-                        : '清晰度',
-                    color: kPlayerOn,
-                  ),
-                  // 听视频 / 字幕（**仅全屏**常驻，v2.62.0）：竖屏收进「更多」。
-                  // 状态照样在图标上表达（开启 = 纸白 + 图标下方短线）。
-                  if (_fullscreen) ...[
+                  //
+                  // 外部流（N2）：除倍速外**整组换成「源 · 线路」一格**——
+                  // 清晰度 / 听视频 / 字幕 / 弹幕 / 评论 / 下载 都是 B 站专有
+                  // 能力（按 bvid / cid / 弹幕接口工作），规则源的视频一样都没有，
+                  // 入口直接不渲染（不是置灰）。
+                  if (_isExternalStream)
                     _barCell(
-                      key: const ValueKey('player-listen-button'),
-                      onTap: _player == null ? null : _toggleListenMode,
-                      icon: _barToggleIcon(
-                        _listenMode ? Icons.headset : Icons.headset_off,
-                        on: _listenMode,
-                      ),
-                      label: _listenMode ? '听视频中' : '听视频',
-                      color: _listenMode ? kPlayerOn : kPlayerOff,
+                      key: const ValueKey('player-source-button'),
+                      onTap: _player == null ? null : _showExternalSourceSheet,
+                      icon: const Icon(Icons.dns_outlined,
+                          color: kPlayerOn, size: 18),
+                      label: '源 · 线路',
+                      color: kPlayerOn,
+                    )
+                  else ...[
+                    _barCell(
+                      key: const ValueKey('player-quality-button'),
+                      onTap: (_player == null || _streamQuality <= 0)
+                          ? null
+                          : _showQualitySheet,
+                      icon: const Icon(Icons.high_quality,
+                          color: kPlayerOn, size: 18),
+                      label: _streamQuality > 0
+                          ? playViewQualityName(_streamQuality)
+                          : '清晰度',
+                      color: kPlayerOn,
                     ),
-                    _barCell(
-                      key: const ValueKey('player-subtitle-button'),
-                      onTap: _player == null ? null : _showSubtitleSheet,
-                      icon: _barToggleIcon(
-                        _subtitleEnabled
-                            ? Icons.subtitles
-                            : Icons.subtitles_off,
-                        on: _subtitleEnabled,
+                    // 听视频 / 字幕（**仅全屏**常驻，v2.62.0）：竖屏收进「更多」。
+                    // 状态照样在图标上表达（开启 = 纸白 + 图标下方短线）。
+                    if (_fullscreen) ...[
+                      _barCell(
+                        key: const ValueKey('player-listen-button'),
+                        onTap: _player == null ? null : _toggleListenMode,
+                        icon: _barToggleIcon(
+                          _listenMode ? Icons.headset : Icons.headset_off,
+                          on: _listenMode,
+                        ),
+                        label: _listenMode ? '听视频中' : '听视频',
+                        color: _listenMode ? kPlayerOn : kPlayerOff,
                       ),
-                      label: _subtitleEnabled ? '字幕中' : '字幕',
-                      color: _subtitleEnabled ? kPlayerOn : kPlayerOff,
+                      _barCell(
+                        key: const ValueKey('player-subtitle-button'),
+                        onTap: _player == null ? null : _showSubtitleSheet,
+                        icon: _barToggleIcon(
+                          _subtitleEnabled
+                              ? Icons.subtitles
+                              : Icons.subtitles_off,
+                          on: _subtitleEnabled,
+                        ),
+                        label: _subtitleEnabled ? '字幕中' : '字幕',
+                        color: _subtitleEnabled ? kPlayerOn : kPlayerOff,
+                      ),
+                    ],
+                    // 弹幕按钮：开关态同上。
+                    // 点按 = 开关；长按 = 弹幕设置（屏蔽词/类型/透明度）。
+                    _barCell(
+                      key: const ValueKey('player-danmaku-button'),
+                      onTap: _player == null ? null : _toggleDanmaku,
+                      onLongPress:
+                          _player == null ? null : _showDanmakuSettings,
+                      icon: _barToggleIcon(
+                        _danmakuEnabled
+                            ? Icons.chat_bubble
+                            : Icons.chat_bubble_outline,
+                        on: _danmakuEnabled,
+                      ),
+                      label: '弹幕',
+                      color: _danmakuEnabled ? kPlayerOn : kPlayerOff,
+                    ),
+                    // 评论按钮（v2.17.0+；v2.17.17 横屏置顶共用）：非全屏
+                    // （竖屏/横屏置顶）= 滚动定位到下方内嵌评论区；
+                    // 横屏全屏 = 打开原独立评论页（见 _onCommentsButtonTap）。
+                    // 非开关 → 恒定纸白，无短线。
+                    _barCell(
+                      key: const ValueKey('player-comments-button'),
+                      onTap: _player == null ? null : _onCommentsButtonTap,
+                      icon: const Icon(Icons.comment_outlined,
+                          color: kPlayerOn, size: 18),
+                      label: '评论',
+                      color: kPlayerOn,
+                    ),
+                    // 下载（**仅全屏**，v2.62.0 起竖屏收进「更多」）：
+                    // 未缓存「下载」/ 下载中进度环+百分比 / 已缓存「已缓存」
+                    if (_fullscreen) Expanded(child: _buildDownloadControl()),
+                    // 更多（v2.62.0）：选集 / 听视频 / 字幕 / 下载 / 分享。
+                    // 非开关 → 恒定纸白。
+                    //
+                    // 唯一**不随 `_player` 置灰**的一格：里面装着「分享」，而分享
+                    // 只是把一段文本递给原生（不读流、不联网），取流失败/离线时
+                    // 照样该能用（见 [_shareCurrentVideo]）。其余动作自带 null 守卫。
+                    _barCell(
+                      key: const ValueKey('player-more-button'),
+                      onTap: _showMoreSheet,
+                      icon: const Icon(Icons.more_horiz,
+                          color: kPlayerOn, size: 18),
+                      label: '更多',
+                      color: kPlayerOn,
                     ),
                   ],
-                  // 弹幕按钮：开关态同上。
-                  // 点按 = 开关；长按 = 弹幕设置（屏蔽词/类型/透明度）。
-                  _barCell(
-                    key: const ValueKey('player-danmaku-button'),
-                    onTap: _player == null ? null : _toggleDanmaku,
-                    onLongPress:
-                        _player == null ? null : _showDanmakuSettings,
-                    icon: _barToggleIcon(
-                      _danmakuEnabled
-                          ? Icons.chat_bubble
-                          : Icons.chat_bubble_outline,
-                      on: _danmakuEnabled,
-                    ),
-                    label: '弹幕',
-                    color: _danmakuEnabled ? kPlayerOn : kPlayerOff,
-                  ),
-                  // 评论按钮（v2.17.0+；v2.17.17 横屏置顶共用）：非全屏
-                  // （竖屏/横屏置顶）= 滚动定位到下方内嵌评论区；
-                  // 横屏全屏 = 打开原独立评论页（见 _onCommentsButtonTap）。
-                  // 非开关 → 恒定纸白，无短线。
-                  _barCell(
-                    key: const ValueKey('player-comments-button'),
-                    onTap: _player == null ? null : _onCommentsButtonTap,
-                    icon: const Icon(Icons.comment_outlined,
-                        color: kPlayerOn, size: 18),
-                    label: '评论',
-                    color: kPlayerOn,
-                  ),
-                  // 下载（**仅全屏**，v2.62.0 起竖屏收进「更多」）：
-                  // 未缓存「下载」/ 下载中进度环+百分比 / 已缓存「已缓存」
-                  if (_fullscreen) Expanded(child: _buildDownloadControl()),
-                  // 更多（v2.62.0）：选集 / 听视频 / 字幕 / 下载 / 分享。
-                  // 非开关 → 恒定纸白。
-                  //
-                  // 唯一**不随 `_player` 置灰**的一格：里面装着「分享」，而分享
-                  // 只是把一段文本递给原生（不读流、不联网），取流失败/离线时
-                  // 照样该能用（见 [_shareCurrentVideo]）。其余动作自带 null 守卫。
-                  _barCell(
-                    key: const ValueKey('player-more-button'),
-                    onTap: _showMoreSheet,
-                    icon: const Icon(Icons.more_horiz,
-                        color: kPlayerOn, size: 18),
-                    label: '更多',
-                    color: kPlayerOn,
-                  ),
                 ],
               ),
             ),

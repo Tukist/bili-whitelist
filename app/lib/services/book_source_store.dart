@@ -33,6 +33,14 @@ class BookSourceStore {
   /// 选择页（`pages/book_source_picker_page.dart`）直接拿它当默认下载清单。
   static const String indexUrlsKey = 'reader:index_urls';
 
+  /// 「索引下载线路（镜像前缀）」存储 key（v2.84.0）。
+  ///
+  /// 值就是镜像模板本身（空串 / 缺省 = 直连），见
+  /// `services/book_rule/index_mirror.dart` 的 `kIndexMirrors`。
+  /// 与 [indexUrlsKey] 同一组语义（都是「下载索引」的偏好），所以放这里，
+  /// 选择页读写都不必再认识第三个 store。
+  static const String indexMirrorKey = 'reader:index_mirror';
+
   /// 全局单例（阅读页 / 管理页共用一份）。
   static final BookSourceStore instance = BookSourceStore();
 
@@ -171,6 +179,32 @@ class BookSourceStore {
       return prefs.getStringList(indexUrlsKey) ?? const [];
     } catch (_) {
       return const [];
+    }
+  }
+
+  /// 读索引下载线路（v2.84.0）：镜像模板字符串，空串 / 读失败 = 直连。
+  Future<String> getIndexMirror() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return prefs.getString(indexMirrorKey) ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// 存索引下载线路：**空串时直接删 key**（默认值不落盘，存储里不留空壳）。
+  Future<bool> saveIndexMirror(String template) async {
+    final t = template.trim();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (t.isEmpty) {
+        return prefs.containsKey(indexMirrorKey)
+            ? prefs.remove(indexMirrorKey)
+            : true;
+      }
+      return prefs.setString(indexMirrorKey, t);
+    } catch (_) {
+      return false;
     }
   }
 

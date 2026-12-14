@@ -141,6 +141,16 @@ class _FakeAdapter implements HttpClientAdapter {
   void close({bool force = false}) {}
 }
 
+/// v2.85.0：合集页头部多了「视频源」入口卡（本地缓存卡下方，同宽同高），
+/// 默认 800×600 的测试宿主装不下「三张合集卡 + 两张入口卡」——「未分类」会落到
+/// 视口外（懒建 + 不可拖）。这里统一按手机比例（800×1400）跑本文件的用例，
+/// 断言一条没改。
+void _usePhoneViewport(WidgetTester tester) {
+  tester.view.devicePixelRatio = 1.0;
+  tester.view.physicalSize = const Size(800, 1400);
+  addTearDown(tester.view.reset);
+}
+
 /// 注入带替身 GithubApi 的 PlaylistPage（主页 + 两级导航均可测保存路径）。
 Future<({_FakeAdapter adapter, GithubApi github})> _pumpHomeWithGithub(
   WidgetTester tester,
@@ -157,6 +167,7 @@ Future<({_FakeAdapter adapter, GithubApi github})> _pumpHomeWithGithub(
       DateTime.now().add(const Duration(days: 30)).millisecondsSinceEpoch ~/
           1000;
   _store['bili_sessdata'] = '12345,$expireSec,${'a' * 32}';
+  _usePhoneViewport(tester);
   final adapter = _FakeAdapter();
   final dio = Dio(BaseOptions(baseUrl: 'https://api.github.com'));
   dio.httpClientAdapter = adapter;
@@ -247,6 +258,7 @@ Map<String, int> _savedOrders(_FakeAdapter adapter, String collection) {
 
 /// 注入假数据并 pump 主页。
 Future<void> _pumpHome(WidgetTester tester, WhitelistData data) async {
+  _usePhoneViewport(tester);
   ServiceLocator.overrideSyncService(_FakeSyncService(data));
   await tester.pumpWidget(const BiliWhitelistApp());
   await tester.pump(); // _load 完成（假服务同步返回）

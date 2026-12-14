@@ -1,0 +1,359 @@
+// 视频规则源服务（N2）：原生 HTML 解析 + 搜索 / 详情 / 去重的单测。
+//
+// 这一层不碰网络：所有抓页都由假 [RulePageFetcher] 提供（真实实现是 Dio），
+// 所以这里测的是真正可能出错的三块：
+// 1. 地址模板替换与相对链接归一（规则里最常见、也最容易静默错的）；
+// 2. 「列表出节点、字段相对节点」的解析语义（含去重保序）；
+// 3. 单源失败隔离与「永不抛」。
+import 'package:flutter_test/flutter_test.dart';
+
+import 'package:bili_whitelist_app/models/video_rule.dart';
+import 'package:bili_whitelist_app/services/book_rule/selector.dart';
+import 'package:bili_whitelist_app/services/video_rule_html.dart';
+import 'package:bili_whitelist_app/services/video_rule_service.dart';
+
+/// 按路径返回假页面；未命中的路径抛「连不上」。
+RulePageFetcher _fetcher(
+  Map<String, String> pages, {
+  String base = 'http://127.0.0.1:8080',
+  List<Uri>? requested,
+}) {
+  return (uri, headers) async {
+    requested?.add(uri);
+    final body = pages[uri.path];
+    if (body == null) {
+      throw RuleFetchException('站点返回 HTTP 404');
+    }
+    return RulePage(url: '$base${uri.path}', body: body);
+  };
+}
+
+VideoRule _rule({
+  String name = '测试源',
+  String baseUrl = 'http://127.0.0.1:8080/',
+  String searchUrl = '/search?q=@keyword',
+  String list = 'css:.result-item',
+  String listName = 'css:.title@text',
+  String listHref = 'css:a@href',
+  String roads = 'css:.road',
+  String episodes = 'css:a',
+  bool enabled = true,
+}) =>
+    parseVideoRule({
+      'name': name,
+      'baseUrl': baseUrl,
+      'enabled': enabled,
+      'search': {
+        'url': searchUrl,
+        'list': list,
+        'name': listName,
+        'href': listHref,
+      },
+      'chapters': {
+        'roads': roads,
+        'episodes': episodes,
+      },
+    });
+
+const String _kSearchHtml = '''
+<html><body>
+  <ul class="results">
+    <li class="result-item"><a href="/detail"><span class="title">测试番剧</span></a></li>
+    <li class="result-item"><a href="/detail"><span class="title">测试番剧（重复）</span></a></li>
+    <li class="result-item"><a href="detail2"><span class="title">第二部</span></a></li>
+    <li class="result-item"><span class="title">没有链接的一条</span></li>
+  </ul>
+</body></html>
+''';
+
+const String _kDetailHtml = '''
+<html><body>
+  <h1> 测试番剧 </h1>
+  <div class="road">
+    <a href="/play/1">第1集</a>
+    <a href="/play/2">第2集</a>
+    <a href="/play/2">第2集（重复）</a>
+  </div>
+  <div class="road">
+    <a href="/play/1?line=2">线路二 第1集</a>
+    <a href="/play/2?line=2">线路二 第2集</a>
+    <a href="/play/3?line=2">线路二 第3集</a>
+  </div>
+  <div class="road"></div>
+</body></html>
+''';
+
+void main() {
+  group('地址模板与相对链接（纯函数）', () {
+    test('@keyword 替换成 URL 编码', () {
+      expect(
+        applyRuleKeyword('https://x/search?q=@keyword&p=1', '斗破 苍穹'),
+        'https://x/search?q=%E6%96%97%E7%A0%B4+%E8%8B%8D%E7%A9%B9&p=1',
+      );
+    });
+
+    test('没有占位符时追加 keyword 参数', () {
+      expect(applyRuleKeyword('https://x/search', 'abc'), 'https://x/search?keyword=abc');
+      expect(
+        applyRuleKeyword('https://x/search?type=1', 'abc'),
+        'https://x/search?type=1&keyword=abc',
+      );
+    });
+
+    test('相对链接按 baseUrl 归一', () {
+      expect(resolveRuleUrl('/detail', 'https://site/'), 'https://site/detail');
+      expect(resolveRuleUrl('detail/2', 'https://site/a/'), 'https://site/a/detail/2');
+      expect(resolveRuleUrl('//cdn.x/v/1', 'https://site/'), 'https://cdn.x/v/1');
+      expect(resolveRuleUrl('http://x/y', 'https://site/'), 'http://x/y');
+    });
+
+    test('不可抓的地址返回空串', () {
+      expect(resolveRuleUrl('javascript:void(0)', 'https://site/'), '');
+      expect(resolveRuleUrl('#', 'https://site/'), '');
+      expect(resolveRuleUrl('', 'https://site/'), '');
+      expect(resolveRuleUrl('ftp://x/1.mp4', 'https://site/'), '');
+    });
+  });
+
+  group('原生 HTML 解析', () {
+    test('标签 / 属性 / 文本 / 实体 / 隐式闭合', () {
+      final doc = parseHtml(
+        '<div class=a>甲<p>一段<br>文字<p>第二段'
+        '<ul><li>一<li>二</ul><span data-x="&amp;&lt;">&nbsp;尾</span></div>',
+      );
+      final div = evaluateSelector(doc, parseSelector('div.a')).single.node;
+      expect(div.text, contains('甲'));
+      expect(div.text, contains('第二段'));
+      // 隐式闭合：两个 p 是两个兄弟，不是嵌套
+      final ps = evaluateSelector(doc, parseSelector('css:p'));
+      expect(ps, hasLength(2));
+      final lis = evaluateSelector(doc, parseSelector('css:li'));
+      expect(lis, hasLength(2));
+      final span = evaluateSelector(doc, parseSelector('css:span')).single.node;
+      expect(span.attribute('data-x'), '&<');
+      expect(span.text, '尾');
+    });
+
+    test('CSS 类 / 属性 / 子代与后代', () {
+      final doc = parseHtml(
+        '<div class="box"><ul><li class="row"><a href="/1">一</a></li>'
+        '<li class="row"><a href="/2">二</a></li></ul></div>',
+      );
+      expect(evaluateSelector(doc, parseSelector('css:.box > ul li a')), hasLength(2));
+      expect(evaluateSelector(doc, parseSelector('css:li.row:nth-child(1)')), isEmpty);
+      expect(
+        evaluateSelector(doc, parseSelector('css:a[href="/2"]')).single.value,
+        '二',
+      );
+      // `@href` 取属性
+      expect(
+        evaluateSelector(doc, parseSelector('class.row.1@a@href')).single.value,
+        '/2',
+      );
+    });
+
+    test('XPath 子集：//、/、[N]、[@attr]', () {
+      final doc = parseHtml(
+        '<html><body><div class="a"><a href="/1">一</a></div>'
+        '<div class="a"><a href="/2">二</a></div></body></html>',
+      );
+      expect(evaluateSelector(doc, parseSelector('xpath://a')), hasLength(2));
+      expect(
+        evaluateSelector(doc, parseSelector("xpath://div[@class='a'][2]//a")).single.value,
+        '二',
+      );
+      // 不支持的写法返回空（不抛）
+      expect(
+        evaluateSelector(doc, parseSelector('xpath://div[contains(@class,"a")]')),
+        isEmpty,
+      );
+    });
+
+    test('畸形 HTML 不抛', () {
+      for (final html in <String>[
+        '<div><p>没有闭合',
+        '</div></span><a href=',
+        '<scr<script>ipt>alert(1)</script>',
+        '<a href="x>y">z</a>',
+        '',
+      ]) {
+        expect(() => parseHtml(html), returnsNormally);
+      }
+    });
+  });
+
+  group('searchAll', () {
+    test('按源分组、相对链接归一、同 URL 去重保序、无链接条目丢弃', () async {
+      final requested = <Uri>[];
+      final service = VideoRuleService(
+        fetcher: _fetcher({'/search': _kSearchHtml}, requested: requested),
+      );
+      final groups = await service.searchAll(
+        '测试',
+        rules: [_rule()],
+      );
+      expect(groups, hasLength(1));
+      expect(groups.single.status, RuleSearchStatus.ok);
+      expect(groups.single.items.map((e) => e.name).toList(),
+          ['测试番剧', '第二部']);
+      expect(groups.single.items.first.url, 'http://127.0.0.1:8080/detail');
+      expect(groups.single.items.last.url, 'http://127.0.0.1:8080/detail2');
+      expect(requested.single.queryParameters['q'], '测试',
+          reason: '关键词要 URL 编码后进查询串');
+    });
+
+    test('单源失败不影响其它源（顺序保持）', () async {
+      final service = VideoRuleService(
+        fetcher: _fetcher({'/search': _kSearchHtml}),
+      );
+      final groups = await service.searchAll('测试', rules: [
+        _rule(name: '坏源', searchUrl: '/missing'),
+        _rule(name: '好源'),
+      ]);
+      expect(groups.map((g) => g.sourceName).toList(), ['坏源', '好源']);
+      expect(groups.first.status, RuleSearchStatus.error);
+      expect(groups.first.message, contains('404'));
+      expect(groups.last.status, RuleSearchStatus.ok);
+    });
+
+    test('停用的源不生成分组；永不抛（fetcher 直接抛异常）', () async {
+      final service = VideoRuleService(
+        fetcher: (uri, headers) async => throw StateError('boom'),
+      );
+      final groups = await service.searchAll('测试', rules: [
+        _rule(name: '停用源', enabled: false),
+        _rule(name: '炸了的源'),
+      ]);
+      expect(groups, hasLength(1));
+      expect(groups.single.status, RuleSearchStatus.error);
+      expect(groups.single.message, contains('boom'));
+    });
+
+    test('JS 规则 / 缺列表规则 → unsupported（不发请求）', () async {
+      var calls = 0;
+      final service = VideoRuleService(fetcher: (uri, headers) async {
+        calls++;
+        return RulePage(url: uri.toString(), body: _kSearchHtml);
+      });
+      final groups = await service.searchAll('x', rules: [
+        _rule(name: 'JS源', list: '<js>result</js>'),
+        _rule(name: '空规则', list: ''),
+      ]);
+      expect(groups.map((g) => g.status).toList(),
+          [RuleSearchStatus.unsupported, RuleSearchStatus.unsupported]);
+      expect(calls, 0, reason: '跑不了的规则不该发请求');
+    });
+
+    test('列表匹配到但取不到链接 → error（不是 noResult）', () async {
+      final service = VideoRuleService(
+        fetcher: _fetcher({'/search': _kSearchHtml}),
+      );
+      final groups = await service.searchAll(
+        'x',
+        rules: [
+          _rule(list: 'css:.result-item', listHref: 'css:.none@text'),
+        ],
+      );
+      expect(groups.single.status, RuleSearchStatus.error);
+      expect(groups.single.message, contains('链接'));
+    });
+  });
+
+  group('loadDetail', () {
+    test('两条线路、集去重保序、空线路丢弃、标题取 h1', () async {
+      final service = VideoRuleService(
+        fetcher: _fetcher({'/detail': _kDetailHtml}),
+      );
+      final result = await service.loadDetail(_rule(), '/detail');
+      expect(result.ok, isTrue);
+      expect(result.title, '测试番剧');
+      expect(result.roads, hasLength(2));
+      expect(result.roads.first.name, '线路 1');
+      expect(result.roads.first.episodes.map((e) => e.name).toList(),
+          ['第1集', '第2集']);
+      expect(result.roads.last.episodes, hasLength(3));
+      expect(result.roads.last.episodes.first.url,
+          'http://127.0.0.1:8080/play/1?line=2');
+      expect(result.totalEpisodes, 5);
+    });
+
+    test('没有 roads 规则时整页当一条线路', () async {
+      final service = VideoRuleService(
+        fetcher: _fetcher({'/detail': _kDetailHtml}),
+      );
+      final result = await service.loadDetail(_rule(roads: ''), '/detail');
+      expect(result.ok, isTrue);
+      expect(result.roads, hasLength(1));
+      expect(result.roads.single.episodes, hasLength(5),
+          reason: '整页 6 个链接，其中 /play/2 出现两次 → 去重后 5 条');
+    });
+
+    test('规则不支持 → ruleLikelyBroken（不是网络错误）', () async {
+      final service = VideoRuleService(
+        fetcher: _fetcher({'/detail': _kDetailHtml}),
+      );
+      final js = await service.loadDetail(
+        _rule(episodes: '<js>result</js>'),
+        '/detail',
+      );
+      expect(js.error, contains('规则可能已失效'));
+      expect(js.ruleLikelyBroken, isTrue);
+
+      final noEpisodes = await service.loadDetail(_rule(episodes: ''), '/detail');
+      expect(noEpisodes.ruleLikelyBroken, isTrue);
+    });
+
+    test('抓取失败 → 网络错误（不算规则坏）', () async {
+      final service = VideoRuleService(
+        fetcher: _fetcher({'/detail': _kDetailHtml}),
+      );
+      final result = await service.loadDetail(_rule(), '/nope');
+      expect(result.ok, isFalse);
+      expect(result.error, contains('打开详情页失败'));
+      expect(result.ruleLikelyBroken, isFalse);
+    });
+
+    test('页面结构变了 → ruleLikelyBroken', () async {
+      final service = VideoRuleService(
+        fetcher: _fetcher({
+          '/detail': '<html><body><div class="nothing"></div></body></html>',
+        }),
+      );
+      final result = await service.loadDetail(_rule(), '/detail');
+      expect(result.ruleLikelyBroken, isTrue);
+      expect(result.error, contains('没有解析出剧集'));
+    });
+  });
+
+  group('去重纯函数', () {
+    test('集按 URL 去重保序', () {
+      final out = dedupeRuleEpisodes(const [
+        RuleEpisode(name: '1', url: 'a'),
+        RuleEpisode(name: '2', url: 'b'),
+        RuleEpisode(name: '1dup', url: 'a'),
+        RuleEpisode(name: 'empty', url: ' '),
+      ]);
+      expect(out.map((e) => e.url).toList(), ['a', 'b']);
+    });
+
+    test('线路按「集列表」去重、名字重排', () {
+      final out = dedupeRuleRoads(const [
+        RuleRoad(name: '线路 1', episodes: [RuleEpisode(name: '1', url: 'a')]),
+        RuleRoad(name: '线路 2', episodes: [RuleEpisode(name: '1', url: 'a')]),
+        RuleRoad(name: '空的', episodes: []),
+        RuleRoad(name: '线路 3', episodes: [RuleEpisode(name: '2', url: 'b')]),
+      ]);
+      expect(out.map((r) => r.name).toList(), ['线路 1', '线路 2']);
+      expect(out.last.episodes.single.url, 'b');
+    });
+  });
+
+  group('选择器支持判定', () {
+    test('伪类 / JS / 空规则', () {
+      expect(videoRuleSelectorProblem('css:li:first-child'), isNotNull);
+      expect(videoRuleSelectorProblem('css:ul li a'), isNull);
+      expect(videoRuleSelectorProblem('<js>result</js>'), isNotNull);
+      expect(videoRuleSelectorProblem(''), isNull);
+    });
+  });
+}

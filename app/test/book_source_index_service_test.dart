@@ -73,10 +73,15 @@ Future<ResponseBody> _bytes(
 BookSourceIndexService _service(
   _FakeAdapter adapter, {
   int maxBytes = kBookSourceIndexMaxBytes,
+  String? mirror,
 }) {
   final dio = Dio(BaseOptions(connectTimeout: kBookSourceIndexTimeout));
   dio.httpClientAdapter = adapter;
-  return BookSourceIndexService(dio: dio, maxBytes: maxBytes);
+  return BookSourceIndexService(
+    dio: dio,
+    maxBytes: maxBytes,
+    mirrorTemplateOverride: mirror,
+  );
 }
 
 /// 一个 legado 书源（`fromLegado` 认这套字段）。
@@ -398,6 +403,83 @@ void main() {
       expect(expandBookSourceEnvelope(jsonEncode(_legado('甲'))), isNull);
       expect(expandBookSourceEnvelope('不是 JSON'), isNull);
       expect(expandBookSourceEnvelope('{"version":3}'), isNull);
+    });
+  });
+
+  // v2.84.0：下载线路接线 —— 纯函数（index_mirror_test.dart）之外，
+  // 这里验「服务真的按候选顺序发请求、失败真的回落直连」。
+  group('下载线路（镜像优先、直连兜底）', () {
+    const mirror = 'https://gh-proxy.com/<url>';
+    const viaMirror = 'https://gh-proxy.com/https://index.example/a.json';
+
+    test('选中镜像且镜像通：只请求镜像地址，outcome 记下实际线路', () async {
+      final adapter = _FakeAdapter({
+        viaMirror: (_) => _json([_legado('甲')]),
+      });
+      final result =
+          await _service(adapter, mirror: mirror).fetchIndexes(urls: [_u1]);
+
+      expect(adapter.requested, [viaMirror], reason: '镜像通了就不该再试直连');
+      final outcome = result.outcomes.single;
+      expect(outcome.status, IndexUrlStatus.ok);
+      expect(outcome.usedUrl, viaMirror);
+      expect(outcome.attempts, 1);
+      expect(outcome.message, contains('gh-proxy.com'));
+      expect(result.sources.map((s) => s.name), ['甲']);
+    });
+
+    test('镜像失败 → 自动回落直连（原来能用的路不能被镜像拖坏）', () async {
+      // viaMirror 不配 → 假适配器一律 404
+      final adapter = _FakeAdapter({
+        _u1: (_) => _json([_legado('甲')]),
+      });
+      final result =
+          await _service(adapter, mirror: mirror).fetchIndexes(urls: [_u1]);
+
+      expect(adapter.requested, [viaMirror, _u1]);
+      final outcome = result.outcomes.single;
+      expect(outcome.status, IndexUrlStatus.ok);
+      expect(outcome.usedUrl, isEmpty, reason: '最终走的是直连');
+      expect(outcome.attempts, 2);
+      expect(result.sources.map((s) => s.name), ['甲']);
+    });
+
+    test('两条线路都失败 → 一条 failed，原因写明两条都试过', () async {
+      final adapter = _FakeAdapter({});
+      final result =
+          await _service(adapter, mirror: mirror).fetchIndexes(urls: [_u1]);
+
+      expect(adapter.requested, [viaMirror, _u1]);
+      final outcome = result.outcomes.single;
+      expect(outcome.status, IndexUrlStatus.failed);
+      expect(outcome.attempts, 2);
+      expect(outcome.message, contains('直连与镜像均失败'));
+      expect(outcome.message, contains('gh-proxy.com'));
+    });
+
+    test('直连线路只请求一次（默认行为不变）', () async {
+      final adapter = _FakeAdapter({
+        _u1: (_) => _json([_legado('甲')]),
+      });
+      final result =
+          await _service(adapter, mirror: '').fetchIndexes(urls: [_u1]);
+
+      expect(adapter.requested, [_u1]);
+      expect(result.outcomes.single.attempts, 1);
+      expect(result.outcomes.single.usedUrl, isEmpty);
+    });
+
+    test('非 .json 索引地址不套镜像（「只改索引 JSON」这条边界的服务侧证据）',
+        () async {
+      const plain = 'https://index.example/sources';
+      final adapter = _FakeAdapter({
+        plain: (_) => _json([_legado('甲')]),
+      });
+      final result =
+          await _service(adapter, mirror: mirror).fetchIndexes(urls: [plain]);
+
+      expect(adapter.requested, [plain]);
+      expect(result.sources.map((s) => s.name), ['甲']);
     });
   });
 }

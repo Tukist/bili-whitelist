@@ -3,12 +3,25 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../models/book_source.dart';
+import '../services/book_rule/index_mirror.dart';
 import '../services/book_source_index_service.dart';
 import '../services/book_source_store.dart';
 import '../theme/app_palette.dart';
 import '../theme/app_tokens.dart';
 import '../widgets/app_snack.dart';
 import '../widgets/app_state_view.dart';
+
+/// 「下载线路」下拉的 key（测试锚点；v2.84.0）。
+const Key kIndexMirrorSelectorKey = Key('index-mirror-selector');
+
+/// 「自定义前缀」输入框的 key（测试锚点；v2.84.0）。
+const Key kIndexMirrorCustomFieldKey = Key('index-mirror-custom-field');
+
+/// 「下载线路」那一行的小字（非空白字符 ≤ 42，同设置页同一条约束）。
+///
+/// 两句都不能省：**镜像可能失效**（第三方公益代理，随时关停）与
+/// **失败会自动回退直连**（用户不必自己去改回来）。
+const String kIndexMirrorHint = '镜像可能失效；失败会自动回退直连。';
 
 /// 索引书源选择页（R3 新增）：把「4 行 .json 地址」变成「挑几个导进去」。
 ///
@@ -93,6 +106,9 @@ class _BookSourcePickerPageState extends State<BookSourcePickerPage> {
   /// 最近一次下载的结果（汇总行 + 逐条失败原因）。
   BookSourceIndexResult? _result;
 
+  /// 当前下载线路模板（空串 = 直连；见 `book_rule/index_mirror.dart`）。
+  String _mirrorTemplate = kIndexMirrorDirect;
+
   BookSourceStore get _store => widget.store ?? BookSourceStore.instance;
   BookSourceIndexService get _service =>
       widget.service ?? (_defaultService ??= BookSourceIndexService());
@@ -140,15 +156,18 @@ class _BookSourcePickerPageState extends State<BookSourcePickerPage> {
   Future<void> _loadExisting() async {
     var existing = <String>{};
     var urls = <String>[];
+    var mirror = kIndexMirrorDirect;
     try {
       existing = {for (final s in await _store.getAll()) s.key};
       urls = await _store.getIndexUrls();
+      mirror = await _store.getIndexMirror();
     } catch (_) {
       // 读存储失败不该让选择页打不开：退化成「没有已导入的源 + 空链接表」
     }
     if (!mounted) return;
     setState(() {
       _existingKeys = existing;
+      _mirrorTemplate = mirror;
       if (_urlController.text.trim().isEmpty && urls.isNotEmpty) {
         _urlController.text = urls.join('\n');
       }
@@ -367,12 +386,24 @@ class _BookSourcePickerPageState extends State<BookSourcePickerPage> {
               style: kTypeBodyS.copyWith(color: kInkGray70),
             ),
           ],
+          const SizedBox(height: kSpace4),
+          _mirrorRow(),
           if (!_downloading && _result != null) ...[
             const SizedBox(height: kSpace8),
             Text(
               _result!.summary,
               style: kTypeBodyS.copyWith(color: kInkGray70),
             ),
+            // 走镜像下成功的链接也报一句：用户据此判断"这条镜像值不值得留着"
+            for (final outcome in _result!.outcomes)
+              if (outcome.isOk && outcome.message.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: kSpace2),
+                  child: Text(
+                    '· ${_shortUrl(outcome.url)}：${outcome.message}',
+                    style: kTypeBodyS.copyWith(color: kInkGray50),
+                  ),
+                ),
             // 失败 / 跳过逐条列原因：一行里塞 4 个链接的失败原因读不完
             for (final outcome in _result!.problems)
               Padding(
@@ -388,6 +419,152 @@ class _BookSourcePickerPageState extends State<BookSourcePickerPage> {
         ],
       ),
     );
+  }
+
+  /// 下载线路（v2.84.0）：直连 / 三个公共镜像 / 自定义前缀，选中即存。
+  ///
+  /// 为什么默认直连而不是「自动挑一个镜像」：公共加速代理是第三方公益服务
+  /// （随时关停 / 限速），默认替用户走别人的域名不合适；而且**任何镜像失败
+  /// 都会自动回落直连**（见 `book_rule/index_mirror.dart`），选错也不会更糟。
+  Widget _mirrorRow() {
+    // 当前模板不在内置清单里 → 那是用户手填的「自定义前缀」
+    final known = kIndexMirrors.any((m) => m.template == _mirrorTemplate);
+    final value = known ? _mirrorTemplate : kIndexMirrorCustomId;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text('下载线路', style: kTypeBodyS.copyWith(color: kInkGray70)),
+            const SizedBox(width: kSpace8),
+            Expanded(
+              child: DropdownButton<String>(
+                key: kIndexMirrorSelectorKey,
+                isExpanded: true,
+                isDense: true,
+                value: value,
+                style: kTypeBodyS.copyWith(color: kInkBlack),
+                underline: const SizedBox.shrink(),
+                onChanged: _downloading
+                    ? null
+                    : (v) {
+                        if (v != null) unawaited(_onMirrorChanged(v));
+                      },
+                items: [
+                  for (final m in kIndexMirrors)
+                    DropdownMenuItem<String>(
+                      value: m.template,
+                      child: Text(
+                        m.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: kTypeBodyS.copyWith(color: kInkBlack),
+                      ),
+                    ),
+                  DropdownMenuItem<String>(
+                    value: kIndexMirrorCustomId,
+                    child: Text(
+                      known ? '自定义前缀…' : indexMirrorLabel(_mirrorTemplate),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: kTypeBodyS.copyWith(color: kInkBlack),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        Text(
+          kIndexMirrorHint,
+          style: kTypeBodyS.copyWith(color: kInkGray50),
+        ),
+      ],
+    );
+  }
+
+  /// 换了线路：选中即存（下次打开选择页还是它）。
+  Future<void> _onMirrorChanged(String value) async {
+    if (value == kIndexMirrorCustomId) {
+      final next = await _promptCustomMirror();
+      if (next == null || !mounted) return;
+      await _applyMirror(next);
+      return;
+    }
+    await _applyMirror(value);
+  }
+
+  Future<void> _applyMirror(String template) async {
+    await _store.saveIndexMirror(template);
+    if (!mounted) return;
+    setState(() => _mirrorTemplate = template.trim());
+  }
+
+  /// 「自定义前缀」输入框；取消 → null。
+  ///
+  /// 只收 http(s)：写别的（`gh-proxy.com` 少了协议）拼出来的地址发不出去，
+  /// 而 Dio 报的是「不是有效的 http(s) 地址」，用户很难联想到是这里少写了。
+  Future<String?> _promptCustomMirror() async {
+    final seed = _mirrorTemplate.trim().isEmpty ||
+            kIndexMirrors.any((m) => m.template == _mirrorTemplate)
+        ? 'https://gh-proxy.com/'
+        : _mirrorTemplate;
+    final controller = TextEditingController(text: seed);
+    final value = await showDialog<String>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('自定义镜像前缀'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              '下载索引时把原地址拼在这个前缀后面。'
+              '可用 <url> 表示原地址的位置（如 https://gh-proxy.com/<url>）。',
+            ),
+            const SizedBox(height: kSpace8),
+            TextField(
+              key: kIndexMirrorCustomFieldKey,
+              controller: controller,
+              autofocus: true,
+              style: kTypeBodyS.copyWith(color: kInkBlack),
+              decoration: const InputDecoration(
+                isDense: true,
+                hintText: 'https://gh-proxy.com/',
+                border: OutlineInputBorder(),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogCtx).pop(controller.text),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (value == null) return null;
+    if (!mounted) return null;
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) {
+      AppSnack.show(context, '前缀不能为空；想回到直连请选「直连」', kind: SnackKind.error);
+      return null;
+    }
+    if (!(trimmed.startsWith('http://') || trimmed.startsWith('https://'))) {
+      AppSnack.show(
+        context,
+        '前缀要以 http:// 或 https:// 开头',
+        kind: SnackKind.error,
+      );
+      return null;
+    }
+    return trimmed;
   }
 
   /// 搜索 + 筛选 + 全选/清空。

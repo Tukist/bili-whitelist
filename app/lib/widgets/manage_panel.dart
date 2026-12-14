@@ -8,7 +8,9 @@ import '../api/translate_api.dart';
 import '../cache/download_manager.dart';
 import '../pages/offline_page.dart';
 import '../services/clipboard_link_store.dart';
+import '../services/data_backup_service.dart';
 import '../services/diag_log.dart';
+import '../services/file_import_service.dart';
 import '../services/inbox_card_style_store.dart';
 import '../services/share_service.dart';
 import '../services/theme_store.dart';
@@ -200,6 +202,27 @@ const Key kLogoutButtonKey = Key('bili-logout');
 /// 「导出日志」入口按钮的 key（测试锚点；v2.67.0）。
 const Key kDiagExportButtonKey = Key('diag-export');
 
+/// 「导出备份」入口按钮的 key（测试锚点；v2.84.0）。
+const Key kBackupExportButtonKey = Key('data-backup-export');
+
+/// 「导入备份」入口按钮的 key（测试锚点；v2.84.0）。
+const Key kBackupImportButtonKey = Key('data-backup-import');
+
+/// 「数据备份」小节的两句说明（v2.84.0）。
+///
+/// 第二句是**硬要求**：用户必须一眼看到「不含凭据」，否则不敢把备份发给自己
+/// （或者更糟：以为备份里有登录态，换机后发现还得重新登录）。
+const String kBackupHint =
+    '换机 / 重装前一键带走：书源、书架、阅读进度、观看历史、日程、界面偏好。';
+const String kBackupExcludeHint = '不含 B 站账号、GitHub token、翻译服务密钥。';
+
+/// 「上次导出：2026-12-14 10:30」里的时间部分（设备本地时间）。
+String formatBackupTime(DateTime at) {
+  String two(int v) => v.toString().padLeft(2, '0');
+  return '${at.year}-${two(at.month)}-${two(at.day)} '
+      '${two(at.hour)}:${two(at.minute)}';
+}
+
 /// 诊断日志小节的小字（v2.67.0）。
 ///
 /// 两件事都不能省：**已脱敏**（让用户敢发）、**发之前自己看一眼**（脱敏是按
@@ -217,6 +240,16 @@ class _ManagePanelState extends State<ManagePanel> {
 
   /// 「导出日志」正在打包中（v2.67.0）：连点两次会打包出两个 zip。
   bool _exportingDiag = false;
+
+  /// 备份服务（v2.84.0）：默认读写共享 prefs；测试可注入替身。
+  final DataBackupService _backup = const DataBackupService();
+
+  /// 「导出备份」/「导入备份」进行中（连点两次会生成两份文件 / 跑两遍导入）。
+  bool _exportingBackup = false;
+  bool _importingBackup = false;
+
+  /// 上次导出时间（读 prefs 的 `backup:last_export_at`；null = 没导出过）。
+  DateTime? _lastBackupAt;
 
   /// B 站账号状态（读取 secure storage 的 SESSDATA 剩余有效期判断）。
   _AccountState _account = _AccountState.loading;
@@ -247,6 +280,14 @@ class _ManagePanelState extends State<ManagePanel> {
     unawaited(UiCopyStore.instance.ensureLoaded());
     _loadConfig();
     _loadAccount();
+    unawaited(_loadBackupInfo());
+  }
+
+  /// 读「上次导出时间」（失败静默：只是少显示一行）。
+  Future<void> _loadBackupInfo() async {
+    final at = await _backup.lastExportedAt();
+    if (!mounted || at == null) return;
+    setState(() => _lastBackupAt = at);
   }
 
   @override
@@ -963,6 +1004,56 @@ class _ManagePanelState extends State<ManagePanel> {
         const SizedBox(height: 16),
         const Divider(height: 1),
         const SizedBox(height: 16),
+        // ---- 数据备份（v2.84.0）----
+        // 放在「写操作」之后、「版本更新」之前：它是**换机前**该做的事，
+        // 与"检查更新"一样属于低频但重要的整块动作。
+        Text('数据备份', style: theme.textTheme.titleMedium),
+        const SizedBox(height: 4),
+        Text(
+          kBackupHint,
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          kBackupExcludeHint,
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          _lastBackupAt == null
+              ? '还没有导出过备份'
+              : '上次导出：${formatBackupTime(_lastBackupAt!)}',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 8),
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            key: kBackupExportButtonKey,
+            onPressed: _exportingBackup ? null : _exportBackup,
+            icon: const Icon(Icons.backup_outlined, size: 18),
+            label: Text(_exportingBackup ? '正在导出…' : '导出备份'),
+          ),
+        ),
+        const SizedBox(height: 8),
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            key: kBackupImportButtonKey,
+            onPressed: _importingBackup ? null : _importBackup,
+            icon: const Icon(Icons.restore, size: 18),
+            label: Text(_importingBackup ? '正在导入…' : '导入备份'),
+          ),
+        ),
+        const SizedBox(height: 16),
+        const Divider(height: 1),
+        const SizedBox(height: 16),
         // ---- 版本更新 ----
         Text('版本更新', style: theme.textTheme.titleMedium),
         const SizedBox(height: 4),
@@ -1042,6 +1133,69 @@ class _ManagePanelState extends State<ManagePanel> {
       if (!result.ok) _showSnack(result.message, kind: SnackKind.error);
     } finally {
       if (mounted) setState(() => _exportingDiag = false);
+    }
+  }
+
+  /// 导出备份（v2.84.0）：生成 JSON → 写文件 → 系统分享。
+  ///
+  /// 与「导出日志」同样的口径：成功不弹提示（分享面板本身就是反馈），
+  /// 失败给一句人话。**先写文件再分享**：分享是异步的，文件必须已经落盘。
+  Future<void> _exportBackup() async {
+    if (_exportingBackup) return;
+    setState(() => _exportingBackup = true);
+    try {
+      final backup = await _backup.buildBackup();
+      if (backup.isEmpty) {
+        _showSnack('没有可导出的数据（书源 / 书架 / 历史都还是空的）');
+        return;
+      }
+      final path = await _backup.writeExportFile(backup);
+      if (path == null) {
+        _showSnack('导出失败：写不了备份文件', kind: SnackKind.error);
+        return;
+      }
+      final result = await ShareService.shareFile(
+        path: path,
+        mimeType: 'application/json',
+        subject: 'amoTV 数据备份',
+      );
+      if (!result.ok) {
+        _showSnack(result.message, kind: SnackKind.error);
+        return;
+      }
+      await _backup.markExported(backup.exportedAt);
+      if (mounted) setState(() => _lastBackupAt = backup.exportedAt);
+    } finally {
+      if (mounted) setState(() => _exportingBackup = false);
+    }
+  }
+
+  /// 导入备份（v2.84.0）：选文件 → 解析 → 合并 → 一句计数提示。
+  ///
+  /// 计数写进 SnackBar（「已导入：书源 +12、书架 +3…」）而不是静默成功：
+  /// 用户必须能确认"备份里那 12 个源确实回来了"，否则只能一个个页面去点。
+  Future<void> _importBackup() async {
+    if (_importingBackup) return;
+    setState(() => _importingBackup = true);
+    try {
+      final picked = await const FileImportService().pickTextFile();
+      if (picked.isCancelled) return; // 用户取消：什么都不提示
+      if (picked.file == null) {
+        _showSnack(picked.error ?? '选择文件失败', kind: SnackKind.error);
+        return;
+      }
+      final result = await _backup.importBackup(picked.file!.content);
+      if (!mounted) return;
+      if (!result.ok) {
+        _showSnack(result.error, kind: SnackKind.error);
+        return;
+      }
+      // 补充说明（上限裁剪、日程保留本机…）并进同一条，避免连弹好几条
+      _showSnack(
+        [result.summary, ...result.notes].join('；'),
+      );
+    } finally {
+      if (mounted) setState(() => _importingBackup = false);
     }
   }
 

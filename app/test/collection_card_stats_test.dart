@@ -103,6 +103,12 @@ void _seedHistory(List<HistoryEntry> entries) {
 
 /// 注入假数据并 pump 首页（统计是异步加载的，多 pump 两次等它上屏）。
 Future<void> _pumpHome(WidgetTester tester, WhitelistData data) async {
+  // v2.85.0：合集页头部多了「视频源」入口卡（本地缓存卡下方、同宽同高），
+  // 默认 800×600 装不下「两张入口卡 + 三张合集卡」——「未分类」会落到视口外
+  // 不构建。按手机比例（800×1400）跑，断言一条没改。
+  tester.view.devicePixelRatio = 1.0;
+  tester.view.physicalSize = const Size(800, 1400);
+  addTearDown(tester.view.reset);
   ServiceLocator.overrideSyncService(_FakeSyncService(data));
   await tester.pumpWidget(
     MaterialApp(

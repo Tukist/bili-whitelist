@@ -106,6 +106,15 @@ class BiliDashPlayer {
   /// [isLive]（v2.27.0+）= 直播：原生侧走 `HlsMediaSource`（B 站直播是 HLS），
   /// 且关掉 seek（不上报 onSeeked、忽略 seekTo）；[positionMs] 在直播下无意义
   /// （原生会用「窗口默认位置」≈ 最新处）。默认 false = 保持 VOD 行为。
+  ///
+  /// [format]（N1，第三方视频规则源）：`'dash'` / `'hls'` / `'progressive'` /
+  /// `'auto'`（默认 = 原有判定，非法值原生也当 `auto`）。`'hls'` 让 VOD `.m3u8`
+  /// 走原生 `HlsMediaSource` 并**保留 seek** —— 以前只有直播分支用 HLS，
+  /// 点播的 m3u8 落到 `ProgressiveMediaSource` 会直接解析失败。
+  ///
+  /// [headers]（N1）：**本次调用**的附加请求头，键名大小写不敏感，`userAgent` /
+  /// `referer` 会被原生归一成标准头名。只在这次 `setDataSource` 生效，下一次不带
+  /// 就回到默认（Referer 仍是 B 站），**不污染全局**。空 Map / null 时不传。
   Future<void> setDataSource(
     String videoUrl, {
     String? audioUrl,
@@ -115,6 +124,8 @@ class BiliDashPlayer {
     String artist = '',
     String coverUrl = '',
     bool isLive = false,
+    String format = 'auto',
+    Map<String, String>? headers,
   }) =>
       _channel.invokeMethod('setDataSource', {
         'textureId': textureId,
@@ -127,6 +138,9 @@ class BiliDashPlayer {
         'artist': artist,
         'coverUrl': normalizeCoverUrl(coverUrl),
         'isLive': isLive,
+        // N1：流格式 + 按次请求头（原生做校验；这里原样透传）
+        'format': format,
+        if (headers != null && headers.isNotEmpty) 'headers': headers,
       });
 
   Future<void> play() =>

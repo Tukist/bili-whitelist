@@ -1,0 +1,185 @@
+// 视频源搜索页（N2）：空态 / 分组渲染 / 取消 / 进详情 / 360dp。
+//
+// 搜索服务注入假 fetcher（不起网络），规则存 SharedPreferences。
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:bili_whitelist_app/models/video_rule.dart';
+import 'package:bili_whitelist_app/pages/rule_search_page.dart';
+import 'package:bili_whitelist_app/services/video_rule_service.dart';
+import 'package:bili_whitelist_app/services/video_rule_store.dart';
+
+Map<String, dynamic> _ruleJson({
+  String name = '测试源',
+  String baseUrl = 'http://127.0.0.1:8080/',
+  String searchUrl = '/search?q=@keyword',
+  bool enabled = true,
+}) =>
+    {
+      'name': name,
+      'baseUrl': baseUrl,
+      'enabled': enabled,
+      'search': {
+        'url': searchUrl,
+        'list': 'css:.result-item',
+        'name': 'css:.title@text',
+        'href': 'css:a@href',
+      },
+      'chapters': {'roads': 'css:.road', 'episodes': 'css:a'},
+    };
+
+const String _kSearchHtml = '''
+<html><body>
+  <ul>
+    <li class="result-item"><a href="/detail"><span class="title">测试番剧</span></a></li>
+    <li class="result-item"><a href="/detail2"><span class="title">第二部</span></a></li>
+  </ul>
+</body></html>
+''';
+
+const String _kDetailHtml = '''
+<html><body><h1>测试番剧</h1>
+  <div class="road"><a href="/play/1">第1集</a><a href="/play/2">第2集</a></div>
+</div></body></html>
+''';
+
+VideoRule _rule({String name = '测试源', String searchUrl = '/search?q=@keyword'}) =>
+    parseVideoRule(_ruleJson(name: name, searchUrl: searchUrl));
+
+void _seed(List<VideoRule> rules) {
+  SharedPreferences.setMockInitialValues({
+    if (rules.isNotEmpty)
+      VideoRuleStore.storageKey: jsonEncode([for (final r in rules) r.toJson()]),
+  });
+}
+
+RulePageFetcher _fetcher({
+  bool failSecondSource = false,
+  Completer<void>? gate,
+}) {
+  return (uri, headers) async {
+    if (gate != null) await gate.future;
+    if (failSecondSource && uri.path == '/broken') {
+      throw const RuleFetchException('站点返回 HTTP 500');
+    }
+    if (uri.path == '/detail' || uri.path == '/detail2') {
+      return RulePage(url: uri.toString(), body: _kDetailHtml);
+    }
+    return RulePage(url: uri.toString(), body: _kSearchHtml);
+  };
+}
+
+Future<void> _pump(
+  WidgetTester tester, {
+  VideoRuleService? service,
+  bool narrow = false,
+}) async {
+  tester.view.devicePixelRatio = 1.0;
+  tester.view.physicalSize = Size(narrow ? 360 : 411, narrow ? 640 : 914);
+  addTearDown(tester.view.reset);
+  await tester.pumpWidget(MaterialApp(home: RuleSearchPage(service: service)));
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 200));
+}
+
+Future<void> _search(WidgetTester tester, String keyword) async {
+  await tester.enterText(find.byType(TextField), keyword);
+  await tester.tap(find.text('搜索'));
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 300));
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+  });
+
+  testWidgets('没有规则：空态 + 「去管理视频源」（360dp 不溢出）', (tester) async {
+    await _pump(tester, narrow: true);
+    expect(find.text('还没有视频源规则'), findsOneWidget);
+    expect(find.textContaining('本 App 不内置任何视频源'), findsOneWidget);
+    expect(find.text('去管理视频源'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('结果按源分组：标题带「源名 · N 条 · 状态」，失败的源不影响好源',
+      (tester) async {
+    _seed([
+      _rule(name: '好源'),
+      _rule(name: '坏源', searchUrl: '/broken?q=@keyword'),
+    ]);
+    await _pump(
+      tester,
+      service: VideoRuleService(fetcher: _fetcher(failSecondSource: true)),
+    );
+    await _search(tester, '测试');
+
+    expect(find.textContaining('好源 · 2 条 · 正常'), findsOneWidget);
+    expect(find.textContaining('坏源 · 0 条 · 失败'), findsOneWidget);
+    expect(find.text('测试番剧'), findsOneWidget);
+    expect(find.text('第二部'), findsOneWidget);
+    expect(find.textContaining('500'), findsOneWidget, reason: '失败原因写清楚');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('点一条结果 → 进详情页（标题 = 番剧名）', (tester) async {
+    _seed([_rule()]);
+    await _pump(tester, service: VideoRuleService(fetcher: _fetcher()));
+    await _search(tester, '测试');
+
+    await tester.tap(find.text('测试番剧'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('共 1 条线路 · 2 集'), findsOneWidget);
+    expect(find.text('线路 1 (2 集)'), findsOneWidget);
+  });
+
+  testWidgets('搜索中可取消：回来的结果被丢弃', (tester) async {
+    _seed([_rule()]);
+    final gate = Completer<void>();
+    await _pump(
+      tester,
+      service: VideoRuleService(fetcher: _fetcher(gate: gate)),
+    );
+
+    await tester.enterText(find.byType(TextField), '测试');
+    await tester.tap(find.text('搜索'));
+    await tester.pump();
+    expect(find.text('取消'), findsOneWidget, reason: '搜索中按钮变「取消」');
+
+    await tester.tap(find.text('取消'));
+    await tester.pump();
+    gate.complete();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('测试番剧'), findsNothing, reason: '取消后结果整批丢弃');
+    expect(find.text('搜一部番剧'), findsOneWidget, reason: '回到未搜索空态');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('所有源都没结果时说明原因，而不是干说「没找到」', (tester) async {
+    _seed([_rule()]);
+    await _pump(
+      tester,
+      service: VideoRuleService(
+        fetcher: (uri, headers) async => RulePage(
+          url: uri.toString(),
+          body: '<html><body><div class="nothing"></div></body></html>',
+        ),
+      ),
+    );
+    await _search(tester, '查不到');
+
+    expect(find.text('没有找到「查不到」'), findsOneWidget);
+    expect(find.textContaining('规则没匹配到结果'), findsOneWidget);
+  });
+}

@@ -41,13 +41,20 @@ private const val kReqNotification = 9048
  *   [DashExoPlayer]），旧调用不带该参数 → 默认 false（VOD，行为不变）。
  *   `userAgent`（v2.51.0+）为取流请求的 UA，**由 Dart 侧传**（设置页「免流兼容
  *   （实验）」开关决定值）；缺省 / 空串 → 回退 [kBrowserUA]（旧调用行为不变）
- * - `setDataSource(videoUrl, audioUrl, positionMs, title, artist, coverUrl, isLive, audioOnly)`：
+ * - `setDataSource(videoUrl, audioUrl, positionMs, title, artist, coverUrl, isLive, audioOnly,
+ *   format, headers)`：
  *   VOD 走 MergingMediaSource 组源后播放；`isLive` = true 走 HlsMediaSource
  *   （B 站直播是 HLS）；`audioOnly` = true（v2.55.0+）**只听音频**——只用
  *   audioUrl 建一条 ProgressiveMediaSource（视频轨零请求，App 内「听视频」用）。
  *   后三个字段只写进 MediaItem 元信息，供会话侧消费者 /
  *   Android Auto 读；通知文案见 `updateNowPlaying`。`isLive` / `audioOnly`
  *   缺省 false（容错旧调用）
+ * - `format`（N1，第三方视频规则源）：`dash` / `hls` / `progressive` / `auto`，
+ *   缺省 / 非法值 = `auto`（保持原有判定）。`hls` 走 **VOD HlsMediaSource**
+ *   且保留 seek（只对 `.m3u8` 规则源有意义，B 站 VOD 不走这条）
+ * - `headers`（N1）：**本次调用**的附加请求头，只收 `String: String`、过滤空键；
+ *   `userAgent` / `referer` 归一成标准头名。下一次不带就回到默认（Referer 仍是
+ *   B 站），不污染全局
  * - `play` / `pause` / `seekTo` / `setVolume` / `setPlaybackSpeed` / `getPosition` / `dispose`
  * - `updateNowPlaying(textureId, title, artist, coverUrl, status, playing, positionMs,
  *   durationMs, hasPrev, hasNext)`：同步媒体通知内容（v2.25.x，见 [DashMediaNotification]）。
@@ -149,13 +156,21 @@ class BiliDashPlayerPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
                     val isLive = call.argument<Boolean>("isLive") ?: false
                     // 只听音频（v2.55.0+）：缺省 false = 旧的「视频(+音频)」行为
                     val audioOnly = call.argument<Boolean>("audioOnly") ?: false
+                    // 流格式（N1）：缺省 / 非法值当 auto（旧调用行为不变）
+                    val format = parseStreamFormat(call.argument<String>("format"))
+                    // 按次请求头（N1）：只收 String:String、过滤空键；
+                    // 下一调用不带就回到默认头（不污染共享工厂）
+                    val headers = parseStreamHeaders(call.argument<Any>("headers"))
                     // 展示元信息（可空）：只影响 MediaItem 元数据，不影响取流/解码
                     val meta = DashExoPlayer.Meta(
                         title = call.argument<String>("title") ?: "",
                         artist = call.argument<String>("artist") ?: "",
                         coverUrl = call.argument<String>("coverUrl") ?: "",
                     )
-                    player(id).prepare(videoUrl, audioUrl, positionMs, meta, isLive, audioOnly)
+                    player(id).prepare(
+                        videoUrl, audioUrl, positionMs, meta, isLive, audioOnly,
+                        format, headers,
+                    )
                     result.success(null)
                 }
                 "play" -> {

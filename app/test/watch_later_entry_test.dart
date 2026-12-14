@@ -19,6 +19,7 @@ import 'package:bili_whitelist_app/models/whitelist_video.dart';
 import 'package:bili_whitelist_app/pages/bili_cache_page.dart';
 import 'package:bili_whitelist_app/pages/playlist_page.dart';
 import 'package:bili_whitelist_app/pages/watch_later_page.dart';
+import 'package:bili_whitelist_app/pages/rule_search_page.dart';
 import 'package:bili_whitelist_app/pages/watch_stats_page.dart';
 import 'package:bili_whitelist_app/services/bili_toview_api.dart';
 import 'package:bili_whitelist_app/services/service_locator.dart';
@@ -343,6 +344,47 @@ void main() {
       await tester.pump();
       expect(find.byKey(kBiliCacheEntryKey), findsOneWidget);
       expect(find.text('B 站下载的视频'), findsOneWidget);
+    });
+
+    testWidgets('N2：下方还有一张同规格「视频源」卡（同宽同高、不挤同一 Row）',
+        (tester) async {
+      await _pumpHomeWithData(tester);
+
+      expect(find.byKey(kVideoRuleEntryKey), findsOneWidget);
+      expect(find.text('视频源'), findsOneWidget);
+      expect(find.text('规则驱动的在线视频'), findsOneWidget);
+
+      final cacheRect = tester
+          .getRect(find.descendant(
+            of: find.byKey(kBiliCacheEntryKey),
+            matching: find.byType(AppBlock),
+          )
+              .first);
+      final ruleRect = tester
+          .getRect(find.descendant(
+            of: find.byKey(kVideoRuleEntryKey),
+            matching: find.byType(AppBlock),
+          )
+              .first);
+
+      expect(ruleRect.top, greaterThan(cacheRect.bottom),
+          reason: '在本地缓存卡下面（360dp 塞第三列会挤爆）');
+      expect(ruleRect.width, moreOrLessEquals(cacheRect.width),
+          reason: '同宽（同一套通栏版式）');
+      expect(ruleRect.height, moreOrLessEquals(cacheRect.height),
+          reason: '同高');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('N2：点「视频源」进规则源搜索页（无登录门禁）', (tester) async {
+      await _pumpHomeWithData(tester);
+      await tester.tap(find.byKey(kVideoRuleEntryKey));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.byType(RuleSearchPage), findsOneWidget);
+      expect(find.text('视频源搜索'), findsOneWidget);
     });
 
     testWidgets('点击进入「本地缓存视频」页（无登录门禁）', (tester) async {

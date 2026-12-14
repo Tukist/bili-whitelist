@@ -50,6 +50,7 @@ import 'login_page.dart';
 import 'player_page.dart';
 import 'reading_page.dart';
 import 'recommend_page.dart';
+import 'rule_search_page.dart';
 import 'schedule_screen.dart';
 import 'search_page.dart';
 import 'update_dialog.dart';
@@ -1114,6 +1115,16 @@ class _PlaylistPageState extends State<PlaylistPage> {
     );
   }
 
+  /// 打开「视频源」（N2）：规则源的搜索 / 选集 / 播放入口。
+  ///
+  /// 同样**没有登录门禁**：规则源是用户自己导入的第三方站点，与 B 站账号无关。
+  Future<void> _openVideoRules() async {
+    if (!mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => const RuleSearchPage()),
+    );
+  }
+
   /// 打开导入对话框（解析分享链接 → 加入白名单）。
   void _openImport() {
     showDialog<void>(
@@ -2035,12 +2046,24 @@ class _PlaylistPageState extends State<PlaylistPage> {
                     padding: const EdgeInsets.all(12),
                     physics: const AlwaysScrollableScrollPhysics(),
                     buildDefaultDragHandles: false,
-                    // 通栏「本地缓存」卡：进列表一起滚（不占固定高度，理由见上）
+                    // 通栏入口卡：本地缓存 + 视频源（N2），进列表一起滚
+                    // （不占固定高度，理由见上）。两张卡同宽同高、上下叠放：
+                    // 360dp 屏上再往同一个 Row 里塞第三列必挤爆（见
+                    // _BiliCacheEntryCard 的类注释）。
                     header: Padding(
                       padding: const EdgeInsets.only(bottom: kSpace8),
-                      child: _BiliCacheEntryCard(
-                        key: kBiliCacheEntryKey,
-                        onTap: _openBiliCache,
+                      child: Column(
+                        children: [
+                          _BiliCacheEntryCard(
+                            key: kBiliCacheEntryKey,
+                            onTap: _openBiliCache,
+                          ),
+                          const SizedBox(height: kSpace8),
+                          _VideoRuleEntryCard(
+                            key: kVideoRuleEntryKey,
+                            onTap: _openVideoRules,
+                          ),
+                        ],
                       ),
                     ),
                     itemCount: cards.length,
@@ -2097,6 +2120,7 @@ class _PlaylistPageState extends State<PlaylistPage> {
                     // 时候他更想看点本地的。不能放进上面的固定头部（理由见
                     // _buildCollectionHome 里那段注释）。
                     onOpenBiliCache: _openBiliCache,
+                    onOpenVideoRules: _openVideoRules,
                   ),
           ),
         ),
@@ -3010,6 +3034,31 @@ class _BiliCacheEntryCard extends StatelessWidget {
   }
 }
 
+/// 通栏「视频源」入口卡（N2）：与「本地缓存」同规格、同位置（上下叠放）。
+///
+/// 为什么不塞进上面那个 Row 变三列：360dp 屏上三列每张只剩约 107dp，
+/// 标题会一律省略号（与 [_BiliCacheEntryCard] 的类注释同一个理由）。
+/// 副标写「规则驱动的在线视频」，点进去是 [RuleSearchPage]（搜索 → 选集 →
+/// 播放都在那一摞页面里）。
+class _VideoRuleEntryCard extends StatelessWidget {
+  final VoidCallback onTap;
+
+  const _VideoRuleEntryCard({super.key, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return _AccountEntryCard(
+      icon: Icons.dns_outlined,
+      title: '视频源',
+      subtitle: '规则驱动的在线视频',
+      gradient: [scheme.secondaryContainer, scheme.surfaceContainerHighest],
+      iconColor: scheme.onSecondaryContainer,
+      onTap: onTap,
+    );
+  }
+}
+
 /// 首页账号入口卡的**唯一**版式（v2.59.0 从 [_FavoritesCard] 抽出）：
 /// 40dp 代表视觉（渐变 + 图标）+ 标题 + 副标，底板
 /// [AppBlockVariant.collectionCard]。
@@ -3344,12 +3393,16 @@ class _EmptyView extends StatelessWidget {
   /// 同步失败两态不给——那两种状态下用户要解决的是同步，不是找本地文件）。
   final VoidCallback? onOpenBiliCache;
 
+  /// 「视频源」入口回调（N2）：与本地缓存同一组位置（真·空名单才给）。
+  final VoidCallback? onOpenVideoRules;
+
   const _EmptyView({
     required this.syncing,
     required this.onCreateCollection,
     this.error,
     this.onRetry,
     this.onOpenBiliCache,
+    this.onOpenVideoRules,
   });
 
   @override
@@ -3403,9 +3456,20 @@ class _EmptyView extends StatelessWidget {
           const SizedBox(height: kSpace16),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: kSpace12),
-            child: _BiliCacheEntryCard(
-              key: kBiliCacheEntryKey,
-              onTap: onOpenBiliCache!,
+            child: Column(
+              children: [
+                _BiliCacheEntryCard(
+                  key: kBiliCacheEntryKey,
+                  onTap: onOpenBiliCache!,
+                ),
+                if (onOpenVideoRules != null) ...[
+                  const SizedBox(height: kSpace8),
+                  _VideoRuleEntryCard(
+                    key: kVideoRuleEntryKey,
+                    onTap: onOpenVideoRules!,
+                  ),
+                ],
+              ],
             ),
           ),
         ],

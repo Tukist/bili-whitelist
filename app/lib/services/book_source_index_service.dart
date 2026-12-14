@@ -20,6 +20,10 @@
 ///    [expandBookSourceEnvelope]），不改解析器语义。
 /// 4. **[fetchIndexes] 永不抛异常**：下载是「一堆可能失败的 IO」，一个坏链接
 ///    不该让整个页面报错 —— 每个 URL 的成败都落在 [IndexUrlOutcome] 里。
+/// 5. **下载线路（v2.84.0）**：索引文件大多在 GitHub 上，国内直连经常超时。
+///    线路由 `book_rule/index_mirror.dart` 提供（纯函数：模板拼接 + 候选顺序），
+///    本服务只负责「按候选顺序试，失败换下一条」。**只对索引 JSON 生效**，
+///    书源站自身的请求一概不改（见那个文件的边界说明）。
 library;
 
 import 'dart:async';
@@ -30,6 +34,7 @@ import 'package:dio/dio.dart';
 
 import '../models/book_source.dart';
 import '../utils/book_source_import.dart';
+import 'book_rule/index_mirror.dart';
 import 'book_rule/legado_compat.dart';
 import 'book_source_store.dart';
 
@@ -73,11 +78,20 @@ class IndexUrlOutcome {
   /// 给人看的一句话（失败 / 跳过时必填；成功时可能是「疑似非 UTF-8」这类告警）。
   final String message;
 
+  /// 实际下载用的地址（v2.84.0）：走镜像时与 [url] 不同。
+  /// 与 [url] 相同或未知时是空串（老调用点多传一个字段没意义）。
+  final String usedUrl;
+
+  /// 这个链接一共试了几条线路（v2.84.0；直连一次成功 = 1）。
+  final int attempts;
+
   const IndexUrlOutcome({
     required this.url,
     required this.status,
     this.count = 0,
     this.message = '',
+    this.usedUrl = '',
+    this.attempts = 1,
   });
 
   bool get isOk => status == IndexUrlStatus.ok;
@@ -183,9 +197,19 @@ class BookSourceIndexService {
   /// 单文件上限（测试可传小值，免得真造 25MB 字节）。
   final int maxBytes;
 
+  /// 固定下载线路（v2.84.0，测试 / 调用点注入用）。
+  ///
+  /// null = 每次下载前读一次 `reader:index_mirror`（选择页存的那份）；
+  /// 传了就用传的，**不读存储** —— 单测不必预备 prefs，也不会被上一用例
+  /// 留下的设置串味。空串 = 直连。
+  final String? mirrorTemplateOverride;
+
   /// 每次下载最多吃进内存的字节数（= [maxBytes]）。
-  BookSourceIndexService({Dio? dio, this.maxBytes = kBookSourceIndexMaxBytes})
-      : _dio = dio ?? _buildDio();
+  BookSourceIndexService({
+    Dio? dio,
+    this.maxBytes = kBookSourceIndexMaxBytes,
+    this.mirrorTemplateOverride,
+  }) : _dio = dio ?? _buildDio();
 
   static Dio _buildDio() => Dio(BaseOptions(
         connectTimeout: kBookSourceIndexTimeout,
@@ -217,6 +241,8 @@ class BookSourceIndexService {
     }
     if (targets.isEmpty) return const BookSourceIndexResult();
 
+    // 线路只读一次：同一批链接用同一条线路（中途改设置不该让一半链接走另一条路）
+    final mirror = await _resolveMirror();
     final outcomes = <IndexUrlOutcome>[];
     final merged = <BookSource>[];
     final seen = <String>{};
@@ -224,7 +250,7 @@ class BookSourceIndexService {
     for (var i = 0; i < targets.length; i++) {
       onProgress?.call(i, targets.length);
       // 串行：await 到底再下一个（见文件头第 1 条）
-      final one = await _fetchOne(targets[i]);
+      final one = await _fetchOne(targets[i], mirror);
       outcomes.add(one.outcome);
       // 跨文件去重：**先出现的赢**（先下到的索引文件保持权威，不让后面
       // 文件里的同名旧条目把前面覆盖掉）
@@ -261,12 +287,81 @@ class BookSourceIndexService {
 
   // ==================== 内部：单个 URL ====================
 
-  Future<_SingleOutcome> _fetchOne(String url) async {
+  /// 读下载线路（读不到 = 直连；注入优先）。
+  Future<String> _resolveMirror() async {
+    final override = mirrorTemplateOverride;
+    if (override != null) return override;
+    try {
+      return await BookSourceStore.instance.getIndexMirror();
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// 一个索引地址：按 [mirror] 依次试候选线路（镜像先、直连兜底）。
+  ///
+  /// 只有**失败**才换下一条：成功或「超限跳过」都停手 —— 跳过是「这份文件
+  /// 本身超过 25MB」，换条线路下到的还是同一个 21MB 的包，重试只是白等。
+  Future<_SingleOutcome> _fetchOne(String originalUrl, String mirror) async {
+    final candidates = mirrorCandidates(originalUrl, mirror);
+    if (candidates.isEmpty) {
+      return _SingleOutcome.failed(originalUrl, _kBadUrlMessage);
+    }
+    final failures = <({String label, String message})>[];
+    for (var i = 0; i < candidates.length; i++) {
+      final candidate = candidates[i];
+      final one = await _fetchAttempt(candidate);
+      final outcome = one.outcome;
+      final isDirect = candidate == originalUrl;
+      if (!outcome.isFailed) {
+        // 走镜像成功：把「经哪条线路」写进 message（UI 的小字会显示它，
+        // 用户下次看到「镜像 2 慢」时才知道该换回直连）
+        final note = isDirect ? '' : '经 ${_hostOf(candidate)} 下载';
+        final message = [
+          if (outcome.message.isNotEmpty) outcome.message,
+          if (note.isNotEmpty) note,
+        ].join('；');
+        return _SingleOutcome(
+          sources: one.sources,
+          outcome: IndexUrlOutcome(
+            url: originalUrl,
+            status: outcome.status,
+            count: outcome.count,
+            message: message,
+            usedUrl: isDirect ? '' : candidate,
+            attempts: i + 1,
+          ),
+        );
+      }
+      failures.add((
+        label: isDirect ? '直连' : _hostOf(candidate),
+        message: outcome.message,
+      ));
+      // 地址本身不合法（书源索引链接写错了）：换线路也救不回来
+      if (outcome.message == _kBadUrlMessage) break;
+    }
+    // 只试过一条线路：原样给原因，别写成「直连与镜像均失败」（其实是没走过镜像）
+    final message = failures.length <= 1
+        ? (failures.isEmpty ? '下载失败' : failures.first.message)
+        : '直连与镜像均失败（${failures.map((f) => '${f.label}：${f.message}').join('；')}）';
+    return _SingleOutcome(
+      sources: const [],
+      outcome: IndexUrlOutcome(
+        url: originalUrl,
+        status: IndexUrlStatus.failed,
+        message: message,
+        attempts: failures.isEmpty ? 1 : failures.length,
+      ),
+    );
+  }
+
+  /// 试**一条**具体地址（原 `_fetchOne` 的实现，行为一个字没改）。
+  Future<_SingleOutcome> _fetchAttempt(String url) async {
     final uri = Uri.tryParse(url);
     if (uri == null ||
         !(uri.scheme == 'http' || uri.scheme == 'https') ||
         uri.host.isEmpty) {
-      return _SingleOutcome.failed(url, '不是有效的 http(s) 地址');
+      return _SingleOutcome.failed(url, _kBadUrlMessage);
     }
 
     // ---- 发请求（要的是流，不是一次性读进内存） ----
@@ -534,3 +629,13 @@ String _describeDio(DioException e) {
 
 /// 字节数 → 「12.3 MB」。
 String _mbText(int bytes) => '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+
+/// 「链接本身不合法」这句话（重试判定与文案共用一份，别写成两个串）。
+const String _kBadUrlMessage = '不是有效的 http(s) 地址';
+
+/// 取 host 给用户看（`gh-proxy.com`），拿不到就原样返回。
+String _hostOf(String url) {
+  final uri = Uri.tryParse(url);
+  final host = uri?.host ?? '';
+  return host.isEmpty ? url : host;
+}

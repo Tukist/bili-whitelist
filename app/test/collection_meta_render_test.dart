@@ -138,6 +138,11 @@ Future<({_FakeAdapter adapter, GithubApi github})> _pumpHomeWithGithub(
   WidgetTester tester,
   WhitelistData data,
 ) async {
+  // v2.85.0：头部多一张「视频源」入口卡后，800×600 装不下所有合集卡；
+  // 按手机比例跑，断言一条没改（见 collection_page_test 的同款说明）。
+  tester.view.devicePixelRatio = 1.0;
+  tester.view.physicalSize = const Size(800, 1400);
+  addTearDown(tester.view.reset);
   _store.clear();
   _mockSecureStorage();
   _store[GithubApi.kTokenKey] = 'ghp_fake';

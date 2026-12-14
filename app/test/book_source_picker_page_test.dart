@@ -13,6 +13,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:bili_whitelist_app/models/book_source.dart';
 import 'package:bili_whitelist_app/pages/book_source_picker_page.dart';
+import 'package:bili_whitelist_app/services/book_rule/index_mirror.dart';
 import 'package:bili_whitelist_app/services/book_source_index_service.dart';
 import 'package:bili_whitelist_app/services/book_source_store.dart';
 
@@ -301,6 +302,29 @@ void main() {
 
     expect(service.lastUrls, [_kLink]);
     expect(await store.getIndexUrls(), [_kLink]);
+  });
+
+  testWidgets('下载线路：选中即存，重开页面还是它（v2.84.0）', (tester) async {
+    final store = BookSourceStore();
+    await _pump(tester, store: store, service: _FakeIndexService(_result([])));
+
+    DropdownButton<String> dropdown() => tester
+        .widget<DropdownButton<String>>(find.byKey(kIndexMirrorSelectorKey));
+
+    expect(dropdown().value, kIndexMirrorDirect, reason: '默认直连');
+    expect(find.text(kIndexMirrorHint), findsOneWidget);
+
+    await tester.tap(find.byKey(kIndexMirrorSelectorKey));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(kIndexMirrors[1].label).last);
+    await tester.pumpAndSettle();
+
+    expect(await store.getIndexMirror(), kIndexMirrors[1].template);
+    expect(dropdown().value, kIndexMirrors[1].template);
+
+    // 重开一页（新 State）：值从 prefs 读回来，不是只在内存里
+    await _pump(tester, store: store, service: _FakeIndexService(_result([])));
+    expect(dropdown().value, kIndexMirrors[1].template);
   });
 
   testWidgets('汇总行：几个源、几个需 JS、哪个链接失败了', (tester) async {

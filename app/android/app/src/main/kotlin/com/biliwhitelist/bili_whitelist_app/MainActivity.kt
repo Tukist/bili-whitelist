@@ -112,6 +112,11 @@ class MainActivity : FlutterActivity() {
         // 不需要权限（清单里只有 supportsPictureInPicture），理由见 PipPlugin 文件头。
         pip = PipPlugin(this)
         pip.register(flutterEngine)
+        // 第三方视频规则源的流嗅探（N1）：无 widget 的 WebView 打开播放页，
+        // 拦截 .m3u8 / .mp4 请求回给 Dart。不需要 Activity 回调、也不需要权限
+        // （只有 INTERNET），注册即走；WebView 空闲 60 秒自动销毁。
+        // 用 applicationContext：插件不持有 Activity，避免旋转 / 退出时的泄漏。
+        RuleStreamSnifferPlugin(applicationContext).register(flutterEngine)
     }
 
     /**

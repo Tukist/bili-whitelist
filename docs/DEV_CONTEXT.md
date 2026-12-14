@@ -4,13 +4,30 @@
 > 不是设计愿景。改完代码如果动了模块职责、红线、存储 key，**顺手改这里**
 > （这份文档随开发维护；`CHANGELOG.md` 归发布脚本，别手改）。
 >
-> 最近一次对齐：v2.83.0（2026-12-14，本地缓存视频**多选删除 + 删除提速**：进页面把
+> 最近一次对齐：v2.85.0（2026-12-14，**视频规则源接通（N2）**：搜索 → 选线路 / 集 →
+> 播放 → 手动换源 / 换线路。新增 `services/video_rule_html.dart`（手写极简 DOM +
+> CSS / XPath 子集，**不引 html 包**）、`services/video_rule_service.dart`（Dio 抓页 +
+> 原生解析 + 单源隔离）、3 个页面（搜索 / 详情选集 / 视频源管理）与
+> `models/external_stream.dart`；播放页新增 `externalStream` 分支（跳过 B 站取流、
+> 播完自动连播、`onUrlExpired` / `onError` 重新嗅探同一集、底栏「源 · 线路」面板），
+> B 站专有能力（弹幕 / 字幕 / 评论 / 清晰度 / 下载）在该模式下**入口不渲染**。
+> 合集页「本地缓存」卡下方多一张同规格「视频源」卡。见第 3.2 / 3.3 / 3.4 节、
+> 第 6 节坑 25）。
+>
+> 上一版：v2.84.0（2026-12-14，**一键数据备份 / 恢复** + **索引下载镜像前缀**：
+> 个人页设置里「导出备份 / 导入备份」，只带白名单里的本地偏好（黑名单再挡一层，
+> 凭据一个都不导出），导入按「本机已有优先」逐类合并、任何校验不过就一个 key 都不写；
+> 索引页多了「下载线路」下拉（直连 / 三个公共 GitHub 加速），**只改写索引 JSON 的
+> 下载地址**，镜像失败自动回落直连。见第 3.4 / 3.5 节与第 5 节的
+> `reader:index_mirror` / `backup:last_export_at`）。
+>
+> 更早：v2.83.0（2026-12-14，本地缓存视频**多选删除 + 删除提速**：进页面把
 > `last_scan` 里的可删目录播种给原生白名单（`seedAllowedDeleteUris`），冷启动后
 > 第一次删除不再重扫整棵树；列表加选择模式（长按进、组头全选、一次通道调用删
 > 一批）。同批还含此前未发布的 v2.82.0：`last_scan` 加 `schema`、旧数据进页面自动
 > 重扫一次、⋮ 始终渲染。详见第 3.3/3.4/3.9 节与坑 24 的补充）。
 >
-> 上一版：v2.81.0（2026-12-03，本地缓存视频**删除**：单集删 `c_<cid>`、
+> 更早：v2.81.0（2026-12-03，本地缓存视频**删除**：单集删 `c_<cid>`、
 > 整组删 avid 目录，原生递归删 + 写权限 + 扫描白名单，见第 3.9 节的
 > `BiliCachePlugin` 与坑 24 的三条补充；v2.80.0 是这批缓存视频的扫描与播放
 > （`entry.json` + `video.m4s` + `audio.m4s` + `danmaku.xml`，见第 3.3/3.4 节的
@@ -49,7 +66,7 @@ bash app/tools/gate.sh --quick test/history_store_test.dart
 bash app/tools/gate.sh --quick history          # 简写：test/ 下找 *history*_test.dart
 bash app/tools/gate.sh --quick                  # 只有 analyze
 
-# 发版前全量门禁：analyze + 271 个测试文件分 7 批 + build apk --debug
+# 发版前全量门禁：analyze + 279 个测试文件分 7 批 + build apk --debug
 bash app/tools/gate.sh
 bash app/tools/gate.sh --no-build               # 不构建 APK
 
@@ -92,6 +109,8 @@ bash app/tools/release_all.sh 2.71.0 --notes C:/Users/HP/.kimi-tmp/v2710.md
 |------|------|
 | `models/whitelist_video.dart` | 白名单 v4 结构：`WhitelistData` / `WhitelistVideo` / `CollectionInfo` / `PageInfo`，含 v1→v4 兼容解析 |
 | `models/book_source.dart` | legado 书源模型：search / detail / toc / content 四段规则 + 原始 JSON |
+| `models/video_rule.dart` | **N1 新增**：第三方「视频规则源」模型（搜索 / 剧集线路 / 播放页 / headers）。选择器**复用** `book_rule/selector.dart` 的 `parseSelector`，`<js>` / `@js:` / `@get:` 在 `validateVideoRuleSelectors` 里一律判 `js` 并给原因；`parseVideoRule` / `normalizeVideoRule` / `videoRuleIdFor` / `isUsableVideoRule` 都是纯函数。**不做 UI、不内置任何规则 JSON** |
+| `models/external_stream.dart` | **N2 新增**：播放页的外部流参数（`ExternalStream`：url / audioUrl / format / headers / episodes / episodeIndex / sourceName / title / roadName / **rule + episodeUrl**（重新嗅探要用）/ timeoutMs）与最小集引用 `RuleEpisodeRef`。为什么带规则本体：直链几分钟就过期，`onUrlExpired` / `onError` 要用同一条规则重嗅同一集，页面不必回头查存储 |
 | `models/search_result.dart` | B 站搜索单条结果（只用于展示与「加入白名单」，不参与同步） |
 | `models/schedule.dart` | 日程（`ScheduleData`，本机 `schedule:data_v1`） |
 | `models/playlist_context.dart` | 播放页的「当前播放上下文」（来自哪个合集 / 分 P 序号等） |
@@ -105,13 +124,14 @@ bash app/tools/release_all.sh 2.71.0 --notes C:/Users/HP/.kimi-tmp/v2710.md
 
 | 功能组 | 文件 |
 |--------|------|
-| 首页壳 / 合集 | `playlist_page.dart`（**5 页签顺序的唯一定义处**：`kTabCollections`=0 / `kTabRecommend`=1 / `kTabReading`=2 / `kTabHistory`=3 / `kTabPersonal`=4；个人页 = `WatchStatsPage` 的统计 + 设置区）、`collection_page.dart`（多层合集导航） |
-| 播放 / 播放器 | `player_page.dart`（核心，约 1.2 万行：手势、倍速、弹幕、评论、取流、小窗、上报；**v2.80.0 起支持外部本地媒体** `LocalMedia`：只给 `content://` 音视频 URI + 本地弹幕，整段跳过取流）、`live_player_page.dart`、`lib/player/bili_dash_player.dart`（原生 DASH 播放器的 Dart 封装） |
+| 首页壳 / 合集 | `playlist_page.dart`（**5 页签顺序的唯一定义处**：`kTabCollections`=0 / `kTabRecommend`=1 / `kTabReading`=2 / `kTabHistory`=3 / `kTabPersonal`=4；个人页 = `WatchStatsPage` 的统计 + 设置区；合集页「本地缓存」通栏卡下方**N2 起还有一张同规格「视频源」卡**，同宽同高、不塞进同一个 Row）、`collection_page.dart`（多层合集导航） |
+| 播放 / 播放器 | `player_page.dart`（核心，约 1.2 万行：手势、倍速、弹幕、评论、取流、小窗、上报；**v2.80.0 起支持外部本地媒体** `LocalMedia`：只给 `content://` 音视频 URI + 本地弹幕，整段跳过取流；**v2.85.0（N2）加 `ExternalStream`**：外部规则源直链，跳过 B 站取流 / 分 P / 弹幕 / 字幕 / 评论 / 清晰度 / 下载，播完自动连播，`onUrlExpired` / `onError` 重嗅同一集，底栏只剩「倍速 / 源 · 线路」）、`live_player_page.dart`、`lib/player/bili_dash_player.dart`（原生 DASH 播放器的 Dart 封装） |
 | 搜索 | `search_page.dart`（视频 / 番剧 / 专栏等 Tab）、`watch_later_page.dart`、`favorites_page.dart` + `favorite_videos_page.dart`（收藏夹三级浏览）、`followings_import_page.dart` |
 | UP 主 | `upowner_page.dart`（详情 / 合集 / 动态 / 专栏）、`followings_import_page.dart` |
 | 信箱 | `inbox_page.dart`（白名单 UP 的新视频，卡片堆 + 热度榜） |
 | 历史 / 统计 | `history_page.dart`、`daily_history_page.dart`、`watch_stats_page.dart`（**同时是个人页**：热力图 + 设置区） |
 | 阅读（书源 / 本地书） | `reading_page.dart`（阅读页签；v2.72.0 起顶部还有「导入本地书」，本地书点进直接读）、`book_search_page.dart`、`book_detail_page.dart`（**只服务网络书**：本地书不会出现在搜索里，书架点本地书也不经详情页）、`book_reader_page.dart`（网络书与本地书共用：正文来源走 `ChapterContentLoader`；**三种呈现**：滚动 `SingleChildScrollView`+`SelectableText` / 左右翻页 `PageView`+`book_paginator` / **图片页** `Image.file`（PDF，v2.73.0，强制逐页滚动、按钮叫「上一页 / 下一页」））、`book_source_page.dart`、`book_source_picker_page.dart` |
+| 视频规则源（第三方站，N2） | `rule_search_page.dart`（搜索：按源分组「源名 · N 条 · 状态」，可取消、离开即丢结果；空态指向视频源管理）、`rule_detail_page.dart`（线路 chips + 集列表；**点某一集才嗅探**，失败按分类给话；解析不出线路说「规则可能已失效」而不是网络错误）、`video_rule_page.dart`（规则管理：列表 / 启停 / 删除 / 长按看 JSON / 剪贴板 / 文件导入；**不内置任何源**） |
 | 日程 | `schedule_screen.dart`（全屏页，入口在个人 → 设置 → 日程）、`schedule_page.dart`（日程本体） |
 | 杂项 | `comment_page.dart`、`article_page.dart`、`dynamic_detail_page.dart`、`image_viewer_page.dart`、`offline_page.dart`、`bili_cache_page.dart`（**v2.80.0**：播放 B 站安卓客户端下载的缓存视频 —— 选一个 SAF 目录 → 递归扫 `entry.json` → 列表按 bvid 归组 → 点开播 `content://` 双轨 + 本地弹幕；空态写清「Android 11 读不到 Android/data」的三条路；**v2.81.0 加删除**：分 P 行 ⋮「删除这一集」、组头 ⋮「删除整个视频」，都有二次确认；**v2.82.0**：⋮ 始终渲染（没有可删目录时菜单里是「重新扫描以启用删除」），旧 `last_scan` 进页面自动重扫一次；**v2.83.0 加多选**：长按进选择模式（不再弹底部菜单），每行左侧复选框、顶部「已选 N 项 / 全选」、底部「取消 / 删除整组 / 删除选中的 N 集」，一次通道调用删一批；进页面与删除前把可删目录播种给原生（见坑 24）；**没有「清空全部」**，误触代价太大）、`update_dialog.dart`、`login_page.dart`（**红线**）、`cmcc_page.dart`（移动掌厅流量抓取） |
 
@@ -124,8 +144,10 @@ bash app/tools/release_all.sh 2.71.0 --notes C:/Users/HP/.kimi-tmp/v2710.md
 | 信箱 | `inbox_service.dart`、`inbox_heat.dart`、`inbox_handled_store.dart`、`inbox_sort_store.dart`、`inbox_card_style_store.dart` |
 | 搜索 / 推荐 | `search_history_store.dart`、`recommend_service.dart`（兴趣标签 + 推荐池 + 30 分钟 TTL） |
 | 播放辅助 | `stream_status_store.dart`、`video_shot_service.dart`（进度条预览雪碧图）、`last_episode_store.dart`、`danmaku_settings_store.dart`、`float_window_store.dart`、`keep_screen_on.dart`、`pip_service.dart`、`live_danmaku_service.dart`、`realtime_transcriber.dart`、`device_media.dart` |
-| 阅读 / 书源 | `book_source_store.dart`（上限 200 个源）、`book_source_health_service.dart`（**v2.73.0 新建**：书源可用性检测 —— `probe` 对一个源**真搜一次**并归类成 `ok` / `noResult` / `blocked` / `networkError` / `unsupportedJs` / `badRule`，`probeAll` 并发 2 + 可取消 + 进度回调，结果存 `reader:source_health`；抓取逻辑**全部复用** `BookSearchService`，本文件只做编排与归类；`classifyGroup` / `summarizeSearchFailures` 是纯函数）、`book_source_index_service.dart`、`book_search_service.dart`、`book_detail_service.dart`、`book_content_service.dart`（`restoreParagraphs` 是正文清洗的**唯一**实现，EPUB 也复用它；v2.73.0 `BookContentResult` 加 `imagePath`，非空 = 图片页）、`bookshelf_store.dart`（书架 / 进度 / 阅读设置，`reader:*` 三个 key 都在这里）、`chapter_cache_store.dart`、`file_import_service.dart`、`book_paginator.dart`（**v2.72.0**：左右翻页的分页纯函数 `paginateText` + `pageText/pageStart/pageEnd`，不碰 Widget 树，可单测）、`chapter_content_loader.dart`（**v2.72.0**：`ChapterContentLoader.load(int)` 抽象 + `NetworkChapterLoader`，阅读页正文来源的唯一入口）、`local_chapter_loader.dart`（**v2.72.0**：`LocalChapterLoader` 读本地文件、`localBookToc` 把 manifest 拼成 `TocChapter`，不发网络；v2.73.0 起 PDF 书走 `pageImagePath` 返回图片页）、`local_book_parser.dart`（**v2.73.0**：`LocalBookParser` 抽象 + `TxtBookParser` / `EpubBookParser` + `LocalBookParsers.dispatcher`，统一产出 `ParsedLocalBook`；EPUB 用**手写极简 XML 扫描**，理由见文件头；加 `PdfBookParser`（实现 `FileBasedLocalBookParser`，只读页数、每页一章 `imagePage: true`）+ `ParsedChapter.imagePage` / `ParsedLocalBook.sourcePath` / `pageWidth` / `pageHeight`；**v2.74.0 加 `MobiBookParser`**：PalmDB → PalmDOC LZ77 → UTF-8/cp1252 → HTML，按 `<mbp:pagebreak>` + `<h1>`–`<h3>` 启发式分章，退化到 `splitTxtChapters`；HUFF/CDIC 与 AZW3/KF8 明确拒绝）、`pdf_renderer_bridge.dart`（**v2.73.0**：`PdfRendererBridge` 抽象 + `NativePdfRenderer` 包 `bili_whitelist/pdf` 通道，错误码→中文只在这里做；测试注入假实现）、`pdf_cache_policy.dart`（**v2.73.0**：纯函数 `planPdfCacheEviction`，300MB / 每本 500 页，按 mtime 最旧先删，`keepPath` 永不被删）、`local_book_store.dart`（**v2.72.0 新建 / v2.73.0 升 schema 2 + 支持 PDF**：本地书落盘 `<support>/reader/local/<id>/manifest.json` + `chapters/N.txt` + 可选封面 + `book.pdf`，含 v1 惰性迁移；`local:<id>` 伪 URL 是全项目识别本地书的唯一键；`pageImagePath(id,index)` 惰性渲染 + 缓存淘汰）、`local_book_import_service.dart`（**v2.72.0 新建 / v2.73.0 按格式分派 + 文件路径分派（PDF）**：选文件 → 读字节（PDF 直接给路径）→ dispatcher 解析 → 落盘 → 上书架的编排，错误文案只在这里） |
+| 阅读 / 书源 | `book_source_store.dart`（上限 200 个源）、`book_source_health_service.dart`（**v2.73.0 新建**：书源可用性检测 —— `probe` 对一个源**真搜一次**并归类成 `ok` / `noResult` / `blocked` / `networkError` / `unsupportedJs` / `badRule`，`probeAll` 并发 2 + 可取消 + 进度回调，结果存 `reader:source_health`；抓取逻辑**全部复用** `BookSearchService`，本文件只做编排与归类；`classifyGroup` / `summarizeSearchFailures` 是纯函数）、`book_source_index_service.dart`（**v2.84.0**：下载线路按 `book_rule/index_mirror.dart` 的候选序列走 —— 选中镜像优先、**直连兜底**，`mirrorTemplateOverride` 是测试注入点，`IndexUrlOutcome` 加 `usedUrl` / `attempts`）、`book_search_service.dart`、`book_detail_service.dart`、`book_content_service.dart`（`restoreParagraphs` 是正文清洗的**唯一**实现，EPUB 也复用它；v2.73.0 `BookContentResult` 加 `imagePath`，非空 = 图片页）、`bookshelf_store.dart`（书架 / 进度 / 阅读设置，`reader:*` 三个 key 都在这里）、`chapter_cache_store.dart`、`file_import_service.dart`、`book_paginator.dart`（**v2.72.0**：左右翻页的分页纯函数 `paginateText` + `pageText/pageStart/pageEnd`，不碰 Widget 树，可单测）、`chapter_content_loader.dart`（**v2.72.0**：`ChapterContentLoader.load(int)` 抽象 + `NetworkChapterLoader`，阅读页正文来源的唯一入口）、`local_chapter_loader.dart`（**v2.72.0**：`LocalChapterLoader` 读本地文件、`localBookToc` 把 manifest 拼成 `TocChapter`，不发网络；v2.73.0 起 PDF 书走 `pageImagePath` 返回图片页）、`local_book_parser.dart`（**v2.73.0**：`LocalBookParser` 抽象 + `TxtBookParser` / `EpubBookParser` + `LocalBookParsers.dispatcher`，统一产出 `ParsedLocalBook`；EPUB 用**手写极简 XML 扫描**，理由见文件头；加 `PdfBookParser`（实现 `FileBasedLocalBookParser`，只读页数、每页一章 `imagePage: true`）+ `ParsedChapter.imagePage` / `ParsedLocalBook.sourcePath` / `pageWidth` / `pageHeight`；**v2.74.0 加 `MobiBookParser`**：PalmDB → PalmDOC LZ77 → UTF-8/cp1252 → HTML，按 `<mbp:pagebreak>` + `<h1>`–`<h3>` 启发式分章，退化到 `splitTxtChapters`；HUFF/CDIC 与 AZW3/KF8 明确拒绝）、`pdf_renderer_bridge.dart`（**v2.73.0**：`PdfRendererBridge` 抽象 + `NativePdfRenderer` 包 `bili_whitelist/pdf` 通道，错误码→中文只在这里做；测试注入假实现）、`pdf_cache_policy.dart`（**v2.73.0**：纯函数 `planPdfCacheEviction`，300MB / 每本 500 页，按 mtime 最旧先删，`keepPath` 永不被删）、`local_book_store.dart`（**v2.72.0 新建 / v2.73.0 升 schema 2 + 支持 PDF**：本地书落盘 `<support>/reader/local/<id>/manifest.json` + `chapters/N.txt` + 可选封面 + `book.pdf`，含 v1 惰性迁移；`local:<id>` 伪 URL 是全项目识别本地书的唯一键；`pageImagePath(id,index)` 惰性渲染 + 缓存淘汰）、`local_book_import_service.dart`（**v2.72.0 新建 / v2.73.0 按格式分派 + 文件路径分派（PDF）**：选文件 → 读字节（PDF 直接给路径）→ dispatcher 解析 → 落盘 → 上书架的编排，错误文案只在这里） |
+| 视频规则源 | `video_rule_store.dart`（**N1 新增**：规则整表落 `video_rules:list` 单 key，上限 100 条，读失败回空 / 脏数据逐条过滤，写法照 `book_source_store.dart`）、`rule_stream_resolver.dart`（**N1 新增**：通道 `bili_whitelist/rule_stream` 的封装；`resolve` **永不抛**，失败分类成 `timeout` / `cancelled` / `notFound` / `network`；`parseRuleStreamResponse` / `ruleStreamErrorCode` / `guessRuleStreamKind` / `ruleStreamHeaders` 是纯函数）、`video_rule_html.dart`（**N2 新增**：手写 tokenizer + 标签栈的极简 DOM（实体解码 / 隐式闭合 / raw text / 畸形输入不抛）+ CSS 子集（tag / `*` / `#id` / `.class` / 属性 6 种比较符 / 后代与 `>` / 逗号分组）+ XPath 子集（`/` `//` `*` `[N]` `[@a='v']` `last()`）；求值层支持 `@text/@html/@href/@src/@ownText/@textNodes/@all`、`.N` / `!N`、`&&`、`%%`、`@` 链式、`##正则##替换`。**伪类 / `contains()` / 变量表一律静态判不支持**）、`video_rule_service.dart`（**N2 新增**：`searchAll`（Dio 按字节抓 + `decodeTextBytes` 解码、并发默认 4、单源 20s、单源失败隔离、永不抛）/ `loadDetail`（线路 + 集，按 URL 去重保序、空线路丢弃、名字重排「线路 N」）/ `resolveStream`（转调 N1 嗅探器）；纯函数 `applyRuleKeyword` / `resolveRuleUrl` / `dedupeRuleEpisodes` / `dedupeRuleRoads` / `videoRuleSelectorProblem`） |
 | 存储 / 偏好 | `secure_store.dart`（flutter_secure_storage 统一封装）、`ui_prefs_store.dart`、`ui_copy_store.dart`、`theme_store.dart`、`collection_cover_store.dart`、`traffic_snapshot_store.dart`、`cmcc_session_store.dart` |
+| 备份 / 恢复 | `data_backup_service.dart`（**v2.84.0 新建**：把「不进 Gist 的本机数据」打成一个 JSON 走系统分享，换机 / 重装后选文件导入。三条硬规矩：**只导出白名单 `kBackupKeys`，再叠一层黑名单 `kBackupBlockedSubstrings`**（token / secret / cookie / sessdata / jct / api_key / phone… 命中即拒，且**只读 SharedPreferences、不碰 secure storage**）；每个 key 存成 `{type, value}`，**不反序列化再序列化**（书源原始 JSON 一字不改）；**解析 → 全量校验 → 再写**，任何一步不过一个 key 都不写。合并逐类（`mergeBookSources` / `mergeShelfBooks` / `mergeReadingProgress` / `mergeHistoryEntries` / `mergeWatchStats` / `mergeLastEpisode` / `mergeSearchKeywords` / `mergeSchedule` 都是纯函数）：**本机已有优先**，源与书架只补缺、进度与记忆取 `updatedAt` 新的、历史取 `watchedAt` 新的、**观看时长逐日取大不相加**、日程只在本地为空时导入、UI 偏好整条保留本地；各上限（200 / 500 / 100 / 1000 / 400 天 / 200 / 20）超出即裁剪并给说明。导出文件落 `<应用支持目录>/backup/`（FileProvider 只映射 `getFilesDir()`，**不能用缓存目录**），保留最近 5 份） |
 | 基础设施 | `diag_log.dart`（环形日志落盘 + 导出）、`crash_guard.dart`、`loading_copy.dart`、`update_service.dart` + `update_storage.dart` + `apk_installer.dart`、`share_service.dart`、`xlsx_reader.dart`、`gallery_saver.dart`、`image_pick_service.dart`、`schedule_import.dart`、`traffic_stats_service.dart`、`cmcc_*.dart`（掌厅抓取：AES / 驱动 / 注入脚本 / 解析 / 轮询 / 会话）、`bili_cache_service.dart`（**v2.80.0**：本地缓存视频的通道封装 —— 对应原生 `bili_whitelist/bili_cache`，`pickDir` / `scan` / `readText` / `forget`，**永不抛** + 错误码集中映射；`parseBiliEntry` 是 `entry.json` → `BiliCacheEntry` 的唯一纯函数实现（字段全容错，cid 可从 `c_<cid>` 目录名兜底）；`BiliCacheStore` 管 `bili_cache:*` 两个 key。**v2.81.0 加删除**：`deleteEntry` / `deleteGroup` / `deleteDirs` → `deleteEntries`，`remainingAfterDelete` 是「删完摘哪些条目」的唯一纯函数，`applyDelete` 负责「摘条目 + 刷新 `last_scan`」的收尾；新增错误码 `NO_WRITE_PERMISSION` / `NOT_ALLOWED` / `NOT_SUPPORTED` / `PARTIAL` / `DELETE_FAILED`。**v2.82.0**：`CachedBiliScan` 加 `schema`（`BiliCacheStore.lastScanSchema = 2`）与 `needsUpgrade`，旧数据（无版本号 / 条目缺删除入口）页面自动重扫。**v2.83.0**：`seedAllowedDeleteUris(List<String>)`（过滤 `content://` + 去重 + 上限 `kBiliCacheMaxSeedUris = 2000`，**一次通道调用**，失败回 0 不抛）、`deletableUrisOf(entries)` 纯函数（从条目里凑 `entryDirUri` / `groupDirUri`）、`remainingAfterDeleteDirs(entries, targets, result)` 与 `applyDeleteDirs(...)`（批量版「摘条目 + 刷新 `last_scan`」，成功的目录由「目标 − 硬失败」推出，`PARTIAL` 算已删）） |
 
 ### 3.5 `services/book_rule/` —— 书源规则引擎
@@ -137,6 +159,7 @@ bash app/tools/release_all.sh 2.71.0 --notes C:/Users/HP/.kimi-tmp/v2710.md
 | `js_builder.dart` | 选择器 → 待求值 JS 表达式（纯函数，可单测）。v2.77.0 起 `queryAll` 自己走链式 + 索引（`applyIndex`），`firstValue` 处理 `&&` 并列；**v2.78.0**：`textFilter`（按 ownText 筛）、`%%` 按行交错（`pickNodes`）、`buildQueryFieldsMixedJs`（选择器 + **逐行**静态 JS 一次求值）、`buildExtractHtmlWithJsJs`（正文规则本身是 JS 时的「删节点 → 取值 → 跑脚本」）。**书源 JS 的 `result` 初值不转绝对**（语料里 `'https://x'+result` 的 result 是页面里的相对 href） |
 | `legado_compat.dart` | legado 字段名映射 + `jsUsageOf(source, {stage})`（**v2.76.0 建，v2.78.0 分阶段**：`SourceStage.search/detail/toc/content` 各管自己那一段，JS 目录地址不再挡住搜索）；`JsUsage{executedJs, unexecutedJs, runnableJs, executedFields, blockedApis}`（`runnableJs` = 执行字段的 JS **全部**静态可跑，**v2.79.0 起地址模板里可求值的 `{{…}}` 也算可跑**）+ `kNetworkJsApis` / `jsNeedsAjax` / **`sourceCapabilityOf`（书源管理页三态角标：可搜索 / 静态 JS / 需 JS）** + `normalizeUrl`。**v2.77.0 起 `legadoSelector` 是 `parseSelector` 的薄别名** |
 | `request_options.dart` | **v2.79.0（I4）新增，纯 Dart**：`parseRequestSpec` 把 legado 的「地址 + `,{…}` 请求选项」拆开（`method` / `body` / `headers` / `charset` / `webView` / `type`；坏 JSON **退回整串当地址 + warning**，不报错）；`applyUrlTemplate` / `applyUrlPlaceholders` 处理两种 `{{…}}`（白名单变量同步替换、`{{key}}` URL 编码；JS 表达式交给注入的 `UrlJsEvaluator` 在空白页求值，结果**原样拼接**）；`inspectUrlTemplate` / `urlTemplateJsProblem` 是静态判定（`document`/`window`、ajax、变量表、DOM 桥、JSONPath 一律判不可跑）；`resolveRequestField` 是四个服务共用的「字段 → 可发请求」出口；`inferContentType` 判 POST 的 content-type |
+| `index_mirror.dart` | **v2.84.0 新增，纯函数不碰 IO**：书源索引（`.json`）的下载线路。`IndexMirror{id,label,template}` + `kIndexMirrors`（直连 + gh-proxy.com / ghfast.top / ghproxy.net）、`applyMirror(url, template)`（`<url>` 占位符原地替换；无占位符当前缀拼并自动补斜杠；**不做 URL 编码**）、`isIndexDocumentUrl`（**只认 http(s) + `.json`**）、`mirrorCandidates(url, selected)`（选中优先 + **直连永远兜底** + 去重 + `kMaxIndexFetchAttempts=3`）、`indexMirrorLabel`。**边界**：只被 `book_source_index_service.dart` 调用，书源站自身的请求走 `rule_engine.dart`，两条路不相通 —— 非索引文档 `mirrorCandidates` 只回原地址 |
 | `rule_engine.dart` | 引擎接口 + WebView 实现；**I3a 加 `evalJsRule`**（复用当前页面、`base` 前置选择器取值当 `result` 初值、`checkJsRuleAllowed` 纯函数安全门、3 秒超时 + 超时重载空白页终止脚本、执行期禁止导航）；**I3b**：`queryFieldMap` 支持**选择器 + 逐行 JS 混在一次求值**（`bindings` 为新增可选参数）、`extractHtml` 支持 JS 正文规则、`_loadPage`/`_runJsRaw` 拆开；**载页不再死等 `onPageFinished`**（v2.78.0：轮询 `document.readyState` + `amotv-load` 标记，见「已知坑 20」）。**v2.79.0（I4）**：`fetchHtml` 加 `method` / `body`（POST 真发；content-type 显式 > JSON > 表单串；GET 路径一行没改）、新增 `evalUrlTemplateJs`（**空白页**上求值地址模板的 JS）；`FakeRuleEngine` 记录 `fetchedRequests`（方法 / body / 头）。**v2.75.0 起 `fetchHtml` 的字节解码交给 `utils/text_decoding.dart`**，结果带出 `lastDecodeEncoding` / `lastDecodeWarning`。**controller 懒建**（`fetchHtml` 不需要 WebView），单测能注入假 Dio 直接验 GBK 字节；`loadHtmlString` 求值仍走同一个串行队列 |
 | `engine_holder.dart` | 全 App 唯一引擎单例（一个实例一个 WebView 页面），求值必须串行 |
 | `example_sources.dart` | **内置书源清单**（常量名仍是 `kExampleBookSources`）：维基文库（中文经典）+ 标准电子书（英文经典）。每条的搜索 / 详情 / 目录 / 正文选择器都是**先 curl 真页、再写规则**（证据写在文件头注释里）；改动前必须重新抓页面 |
@@ -207,7 +230,8 @@ bash app/tools/release_all.sh 2.71.0 --notes C:/Users/HP/.kimi-tmp/v2710.md
 | 文件 | 职责 |
 |------|------|
 | `MainActivity.kt` | `configureFlutterEngine` 里逐个注册下面的插件；PIP 的 `onPictureInPictureModeChanged` 必须在这里接 |
-| `BiliDashPlayerPlugin.kt` / `DashExoPlayer.kt` / `MediaController.kt` / `DashMediaNotification.kt` | DASH 双流（video/audio 各一条 m4s）播放、倍速/字幕轨、音量与亮度、媒体通知卡片。**v2.80.0**：`DashExoPlayer.isLocalUri` 认 `content:`（SAF 的 URI）→ 走 `DefaultDataSource`（内部自动分派到 `ContentDataSource`），播放链路一行没改 |
+| `BiliDashPlayerPlugin.kt` / `DashExoPlayer.kt` / `MediaController.kt` / `DashMediaNotification.kt` | DASH 双流（video/audio 各一条 m4s）播放、倍速/字幕轨、音量与亮度、媒体通知卡片。**v2.80.0**：`DashExoPlayer.isLocalUri` 认 `content:`（SAF 的 URI）→ 走 `DefaultDataSource`（内部自动分派到 `ContentDataSource`），播放链路一行没改。**N1**：`setDataSource` 新增 `format`（`dash`/`hls`/`progressive`/`auto`，非法值当 `auto`；`hls` 走 **VOD `HlsMediaSource` 且保留 seek**，只有 `isLive` / `liveMode` 才关 seek）与**按次** `headers`（只收 `String:String`、过滤空键，`userAgent`/`referer` 归一成标准头名；本次调用新建数据源工厂，下一次不带就回到默认的 B 站 Referer，**不污染共享工厂**）。纯函数 `parseStreamFormat` / `parseStreamHeaders` / `normalizeStreamHeaders` / `mergeRequestProperties` 有 Kotlin 单测 |
+| `RuleStreamSnifferPlugin.kt` | **N1 新增**：第三方视频规则源的**无头 WebView 嗅探**（通道 `bili_whitelist/rule_stream`）。`sniff(url, headers, timeoutMs)` 用**不在视图树里**的 `WebView` 打开播放页：`shouldInterceptRequest`（IO 线程）命中 `.m3u8` / `.mp4` / `.m4v` / `.flv` 即回 `{url, kind, contentType?}`，DOM 兜底每 500ms 查 `<video currentSrc\|src>` / `<source src>`（排除 `blob:` / `data:`）；**单实例串行**（新请求先取消旧请求，旧的回 `CANCELLED`）、超时默认 15s / clamp 1–60s、取消立即 `about:blank` + `stopLoading` + `destroy`、空闲 60s 销毁且下一次复用同一个 WebView。没有新增任何权限（只要 INTERNET）。判定纯函数 `sniffKindFor` / `extractVideoUrlFromJsResult` / `unquoteJsString` / `findHeader` 有 Kotlin 单测 |
 | `ApkInstaller.kt` | 应用内更新：触发系统 APK 安装 |
 | `GalleryController.kt` / `ImagePickPlugin.kt` / `FilePickerPlugin.kt` / `ScheduleImportPlugin.kt` | 系统相册保存、相册选图、SAF 选文件（`pickTextFile` 读成 UTF-8 字符串回传，8MB，v2.70 书源导入；`pickBookFile` **流式拷到 `<filesDir>/reader/incoming/` 只回路径**，100MB，v2.72 本地书导入，v2.73.0 的 MIME 加 `application/pdf`，v2.74.0 再加 `application/x-mobipocket-ebook` 与 `application/vnd.amazon.ebook`（MIME→扩展名兜底认 `mobi` / `azw3`），requestCode 9050/9051）、SAF 选 Excel |
 | `PdfRenderPlugin.kt` | **v2.73.0**：系统 `PdfRenderer` 把 PDF 一页渲染成 PNG 落盘（`<filesDir>/reader/pdfcache/<书id>/<页号>@<宽>.png`），通道 `bili_whitelist/pdf`；`openPdf` / `renderCover` / `renderPage` / `clearCache` / `cacheFiles` / `deleteCacheFiles`。**单线程串行**（PdfRenderer 不能并发）+ `openPage/close` 成对；位图不回传只回路径 |
@@ -264,8 +288,10 @@ bash app/tools/release_all.sh 2.71.0 --notes C:/Users/HP/.kimi-tmp/v2710.md
 | `inbox:meta:total_unseen` / `last_check_at` / `checked_mids` / `rotate_cursor` / `known_mids` | 信箱扫描元数据 | — |
 | `inbox:handled_bvids` | 已滑过的 bvid | `maxEntries = 500` |
 | `reader:sources` | 书源列表（单 key 整份 JSON，**不进 Gist**） | 上限 200 个源 |
+| `video_rules:list` | 第三方视频规则源整表（单 key 整份 JSON，**不进 Gist**；N1） | `VideoRuleStore.maxRules = 100`，超出**拒绝整次写入**；缺 name / baseUrl 的脏条目逐条过滤 |
 | `reader:source_health` | 书源可用性检测结果：`{源名小写: {status, at, count, message, keyword}}`（**不进 Gist**） | `kSourceHealthMaxEntries = 200`，按 `at` 裁最旧 |
 | `reader:index_urls` | 索引下载地址（每行一个 .json） | — |
+| `reader:index_mirror` | 索引下载线路（镜像模板字符串；空串 / 缺省 = 直连） | v2.84.0；空串时**删 key 不落盘**（`BookSourceStore.saveIndexMirror`）；在备份白名单里，合并按「本地已有保留本地」 |
 | `reader:books` | 书架 | `maxBooks = 500` |
 | `reader:progress` | 阅读进度（`chapterIndex` / `chapterName` / `chapterUrl` / `scrollOffset`（滚动模式）/ `pageIndex`（分页模式，v2.72.0）/ `updatedAt`） | `maxProgress = 100` |
 | `reader:settings` | 阅读设置：`fontSize`（12–32，默认 18）/ `lineHeight`（1.2–2.6，默认 1.8）/ `theme`（`auto`/`paper`/`dark`，默认 `auto`）/ `pageMode`（`scroll` 默认 / `paged`，v2.72.0；非法值与缺失一律回落 `scroll`） | — |
@@ -284,6 +310,7 @@ bash app/tools/release_all.sh 2.71.0 --notes C:/Users/HP/.kimi-tmp/v2710.md
 | `collection_covers` | 合集路径 → 本机封面文件名映射 | — |
 | `cmcc:session` | 掌厅抓取的非敏感状态（登录态 / 尾号 / 读数） | 手机号全号不进这里 |
 | `update:last_check_at` | 上次检查更新（24h 节流） | — |
+| `backup:last_export_at` | 上次导出备份的时间（ISO 串；个人页「上次导出：…」那行） | v2.84.0；**刻意不在备份白名单里**（导进另一台机器只会显示错的"上次导出"） |
 | `bili_cache:tree_uri` | 本地缓存视频选的 SAF 目录树 URI（`takePersistableUriPermission` 拿到的那份） | 单 key 字符串 |
 | `bili_cache:last_scan` | 上次扫描结果：`{treeUri, dirName, truncated, entries:[…]}`；每条 entry 里还有 `entryDirUri` / `groupDirUri`（v2.81.0，删除入口；老数据没有这两个字段 → 页面隐藏删除入口） | 条目 ≤ 500（`kBiliCacheMaxEntries`）；与 `bili_cache:tree_uri` 不一致时整份忽略；**删除成功后要重写这份**（`BiliCacheService.applyDelete`），否则切页回来删掉的又出现 |
 
@@ -1188,22 +1215,50 @@ v2.74.0 加 MOBI）**：
       那种按 0 计（宁少报释放量，不瞎猜）。
     - 删除入口只挂在列表项上，且只在条目带 `entryDirUri` / `groupDirUri` 时出现；
       老 `last_scan` 没有这两个字段 → 入口隐藏（不是给一个点了必然失败的按钮）。
+25. **规则源取流只能靠原生 WebView 的请求拦截，`webview_flutter` 做不到**（N2 实测）：
+    - `RuleStreamSnifferPlugin.kt` 用的是 `WebViewClient.shouldInterceptRequest`
+      —— 这是「抓住页面自己发出的 `.m3u8` / `.mp4` 请求」的唯一可靠手段；
+      `webview_flutter` 的 Dart API 没有对应回调，也做不了 document-start 注入，
+      所以**别想着用现有依赖替换这个插件**。
+    - **http 站点的播放页会被 Android 的明文策略直接拦掉**（targetSdk 28+ 默认
+      `usesCleartextTraffic=false`）：Dart 的 dio 走裸 socket 不受影响（搜索 / 详情
+      能成），但 WebView 主文档加载会立刻回 `ERR_CLEARTEXT_NOT_PERMITTED`，Dart 侧
+      只看到 `NETWORK`（「网络错误」）。实测证据：`adb logcat` 里插件打的
+      `主文档加载失败 ... code=-10 desc=net::ERR_CLEARTEXT_NOT_PERMITTED`。
+      **正式包没有开这个开关**（不给全 App 降级），所以**规则源的播放页必须是
+      https**；本地 mock 实测时只在 `src/debug/AndroidManifest.xml` 临时加
+      `android:usesCleartextTraffic="true"`，测完还原。
+    - 嗅探命中的那一刻，**页面自己的请求和播放器的请求会各打一次**媒体地址
+      （日志里同一条 `/media/epX.mp4` 出现两次是正常的，不是重复播放）。
+    - 别把 HLS 的 `.ts` 分片当候选（命中它只会拿到第一片）；插件只认
+      `.m3u8` / `.mp4` / `.m4v` / `.flv` 与 `mpegurl` / `video/mp4` 响应类型。
+    - 宿主机自建 mock 时**必须用多线程 HTTP 服务**：嗅探命中后会 `about:blank`
+      掐断页面，那条半开连接会把单线程服务器的下一请求挡住，实测播放要等 60 秒
+      才起播（`socketserver.ThreadingTCPServer` 后立刻正常）。
 
 ---
 
 ## 7. 测试与门禁
 
-- 测试目录：`app/test/`，共 **277** 个 `*_test.dart`（v2.80.0 加 `bili_cache_parse_test` /
-  `bili_cache_service_test` / `bili_cache_page_test` / `player_local_media_test`）；
+- 测试目录：`app/test/`，共 **288** 个 `*_test.dart`（v2.80.0 加 `bili_cache_parse_test` /
+  `bili_cache_service_test` / `bili_cache_page_test` / `player_local_media_test`；
+  N1 加 `video_rule_test` / `video_rule_store_test` / `rule_stream_resolver_test` /
+  `bili_dash_player_test`；N2 加 `video_rule_service_test` / `rule_search_page_test` /
+  `rule_detail_page_test` / `video_rule_page_test` / `player_external_stream_test`）；
   `test/live_danmaku_fakes.dart` 与 `test/mobi_test_builder.dart` 是辅助文件（没有
   `main()`；后者文件名不匹配 `*_test.dart`，门禁根本不会把它当测试文件）。
-- 当前基线：**277 个文件、7 批、通过用例数见下**（v2.83.0 实跑）：
+- 当前基线：**288 个文件、7 批、通过用例数见下**（v2.85.0 + N2 实跑）：
 
 | 项 | 结果 |
 |----|------|
-| `flutter analyze` | 0 issue（10–70s，冷启动更久；本次实测 115s） |
-| `flutter test` 分批 | 7 批全部通过，合计 **4439** 个用例（v2.76.0 是 4153，I2 批 +32，I3a 批 +53，I3b 批 +31，I4 批 +50，v2.79.0 分卷修复 +6，2026-11-24 复核修复 +11，v2.80.0 本地缓存视频 +58，v2.81.0 缓存删除 +25，v2.83.0 多选删除 / 白名单播种 +20） |
-| `flutter build apk --debug` | 通过（本次 73s） |
+| `flutter analyze` | 0 issue（10–70s，冷启动更久；本次实测 14s） |
+| `flutter test` 分批 | 7 批全部通过，合计 **4595** 个用例（v2.76.0 是 4153，I2 批 +32，I3a 批 +53，I3b 批 +31，I4 批 +50，v2.79.0 分卷修复 +6，2026-11-24 复核修复 +11，v2.80.0 本地缓存视频 +58，v2.81.0 缓存删除 +25，v2.83.0 多选删除 / 白名单播种 +20，v2.84.0 备份 / 索引镜像 +65，N1 视频规则地基 +40，**N2 规则源搜索 / 选集 / 播放 +51**（含合集页入口 2 条）） |
+| `flutter build apk --debug` | 通过（v2.85.0 本次 26s） |
+
+- 原生 Kotlin 单测（`app/android/app/src/test/kotlin/...`，纯 JVM）：
+  `./gradlew :app:testDebugUnitTest`。当前两组：`RecoverableSourceErrorTest`（错误码
+  可恢复判定）+ N1 的 `StreamFormatHeadersTest` / `RuleStreamSniffTest`（流格式与
+  按次请求头 / 嗅探 URL 与 JS 回调判定）。
 
 - 分层策略：
   - **开发中**：`bash app/tools/gate.sh --quick test/你改的_test.dart`（analyze + 目标文件）
@@ -1219,6 +1274,7 @@ v2.74.0 加 MOBI）**：
 
 | 版本 | 主题 | 关键文件 |
 |------|------|----------|
+| v2.85.0 | **视频规则源接通（N2）：搜索 → 选线路 / 集 → 播放 → 手动换源 / 换线路**。① **原生 HTML 解析**（`services/video_rule_html.dart`，纯 Dart、**不引 html 包**）：手写 tokenizer + 标签栈（实体解码 / void 与自闭合 / `p` `li` `tr` `td` `option` 等隐式闭合 / `script` `style` raw text 整段跳过 / 畸形输入就近闭合、永不抛），CSS 子集（tag / `*` / `#id` / `.class` / `[attr]` 与 `= ~= ^= $= *= \|=` / 后代与 `>` / 逗号分组）+ XPath 子集（`/` `//` `*` `[N]` `[last()]` `[@a]` `[@a='v']`）；求值层复用 `parseSelector` 的结果，支持 `@text/@html/@href/@src/@ownText/@textNodes/@all`、`.N` / `!N`、`||`、`&&`、`%%`、`@` 链式、`##正则##替换`。**伪类 / `contains()` / JSONPath / JS 一律静态判不支持**（`videoRuleSelectorProblem`），绝不「静默取空」。② **`services/video_rule_service.dart`**：`searchAll`（Dio **按字节抓**再走 `decodeTextBytes`，并发默认 4 / 单源 20s / 单源独立 try-catch / **永不抛**；`@keyword` URL 编码替换，没有占位符则追加 `keyword=`）、`loadDetail`（`chapters.roads` 出线路、每条线路内 `chapters.episodes` 出集；按 URL **去重保序**、空线路丢弃、名字重排「线路 N」；抓取失败与「解析不出线路」分开：后者 `ruleLikelyBroken`）、`resolveStream`（转调 N1 嗅探器）。纯函数 `applyRuleKeyword` / `resolveRuleUrl` / `dedupeRuleEpisodes` / `dedupeRuleRoads` 单独可测。③ **三个页面**：`rule_search_page.dart`（按源分组「源名 · N 条 · 状态」、可取消、离开即丢结果、复用 `search_history:keywords`；空态写「规则由你自己导入；本 App 不内置任何视频源」）、`rule_detail_page.dart`（线路 chips + 集列表；**点集才嗅探**，失败按 `timeout/cancelled/notFound/network` 给不同话）、`video_rule_page.dart`（列表 / 启停 / 删除二次确认 / 长按看 JSON / 剪贴板与文件导入；支持单个对象、数组与 `{"rules":[…]}`；同名 id 覆盖时**保留原 enabled**；跳过条目给原因）。④ **播放页 `ExternalStream` 分支**：跳过 B 站取流 / 分 P / 进度 / 历史 / 弹幕 / 雪碧图 / UP 主元数据，`setDataSource(url, format, headers, positionMs)` 直接播；`onCompleted` **自动连播下一集**（失败落错误态）；`onUrlExpired` / `onError` 用同一条规则**重嗅同一集一次**（成功 READY 后预算复位）；底栏只剩「倍速 / 源 · 线路」，面板列出本线路集 + 「重新解析本集」；非全屏下方用「源 + 集列表」替代评论区。**既有三条路径（网络 / 离线缓存 / 本地媒体）零行为变化**（5 格底栏断言与本地媒体用例照旧）。⑤ **合集页**：「本地缓存」卡下方加一张**同规格**「视频源 / 规则驱动的在线视频」通栏卡（同宽同高、不进同一个 Row —— 360dp 三列必然挤爆）。代价是列表头部高 ~113dp：`collection_page_test` / `collection_card_stats_test` / `collection_meta_render_test` 三个文件把测试视口从默认 800×600 改成手机比例 800×1400（**断言一条没改**，只是让「未分类」卡在懒建列表里仍被构建、可拖拽）；`watch_later_entry_test` 新增两条：视频源卡在本地缓存卡下方、同宽同高、点进去是规则搜索页。⑥ **实测（模拟器 `bili_test`，API 35，`adb install -r`，`adb reverse tcp:8080 tcp:8080`）**：宿主机 mock 站点（`/search` → `/detail` 两条线路共 4 集 → `/play/N` 的**媒体地址只写在 JS 的 `fetch()` 里** → `/media/epN.mp4` 真彩条视频）。规则从 SharedPreferences 直灌（`video_rules:list`）→ 搜索得到「N2 Mock 源 · 1 条 · 正常」→ 详情「共 2 条线路 · 4 集」→ 选线路 1 第 2 集：嗅探命中 `/media/ep2.mp4`（页面里没有 `<video>`，证明靠请求拦截）、起播可见画面→ 播完自动切第 2 集（日志 `外部流嗅探 … /play/2`）→ 回详情播第 1 集（8 秒彩条）并在 0:02 截图、拖动进度条 `seekTo 602ms` → 播完自动连播 → 切「线路 2」播第 3 集（`/play/3`、`ep3.mp4`、rgbtestsrc 画面）→ 底栏「源 · 线路」面板（「N2 Mock 源 · 线路 1 / 共 2 集 · 当前第 2 集 / 重新解析本集」）点集切回第 1 集成功。⑦ **实测踩到的两个外部问题（已写进坑 25）**：http 播放页会被 Android 明文策略拦（`ERR_CLEARTEXT_NOT_PERMITTED`，正式包不开 cleartext，规则源必须是 https）；mock 服务单线程时被嗅探掐断的半开连接挡住，起播要等 60 秒（改 `ThreadingTCPServer` 后正常）。测完已清掉 mock 规则 / `adb reverse` / 临时 debug manifest 的 cleartext 开关。 | `services/video_rule_html.dart`（新）、`services/video_rule_service.dart`（新）、`models/external_stream.dart`（新）、`pages/rule_search_page.dart`（新）、`pages/rule_detail_page.dart`（新）、`pages/video_rule_page.dart`（新）、`pages/player_page.dart`、`pages/playlist_page.dart`、`RuleStreamSnifferPlugin.kt`（主文档失败留痕）、`test/video_rule_service_test`（新）、`test/rule_search_page_test`（新）、`test/rule_detail_page_test`（新）、`test/video_rule_page_test`（新）、`test/player_external_stream_test`（新）、`test/watch_later_entry_test`、`docs/DEV_CONTEXT.md` |
 | v2.83.0 | **本地缓存视频：多选删除 + 删除提速（含未发布的 v2.82.0 旧数据修复）**。① **冷启动首次删除不再重扫整棵树**（用户报「每次删一个视频要加载很久」）：原生白名单是内存的，App 重启后为空，v2.81.0 的第一次删除会先 `scanTree` 全盘扫描（几百条缓存 = 上千次 query，实测 26 条就要 ~2.6 s）。现在 **页面进页面与每次删除前**把 `last_scan` 里每条的 `entryDirUri` / `groupDirUri` 经新通道方法 `seedAllowedDeleteUris` **一次性播种**（纯内存、去重、只收 `content://` 树内 URI、只服务同一棵树、上限 2000）；原生 `deleteEntries` 的「不在白名单就补扫」**保留兜底**并留 `触发补扫` 日志。实测冷启动后首次删除 **728 ms**（原生 435 ms），logcat 只有 `白名单播种 51 条`、无补扫。② **删除本身**：`deleteDirectories` 先 `pruneNestedTargets`（去重 + 去掉被上层目标覆盖的子目录，避免同文件删两次产生假失败），整组删成功后把子孙 URI 一并从白名单摘掉；`deleteTree` 每层**只 query 一次**（DOCUMENT_ID + MIME_TYPE + SIZE），`SIZE` 只累加文件、目录的 -1 不参与；失败逐条打码（`NO_WRITE_PERMISSION` / `NOT_SUPPORTED` / `PARTIAL` …）便于现场定位。③ **多选删除**：长按任一行进选择模式并选中该行（原长按底部菜单取消，单条删除仍走行尾 ⋮）；顶部「已选 N 项」+「全选/取消全选」，底部「取消 / 删除整组（M 个视频）/ 删除选中的 N 集」；组头复选框 = 选中该组全部分 P（删除仍按集列 `c_*`），「删除整组」传 avid 目录；确认弹窗写清「N 集 / M 个整组」与「释放空间 —（删完才知道）」「不可恢复」；**一次通道调用**传全部目录，部分失败按目录列出且不计入成功数，成功的立刻从列表摘掉并刷新 `last_scan`；选择模式下点行 = 切换勾选、**不播放**；删除期间只把目标行置灰 + 转圈（其它行照常可点，不整页锁死）。④ **v2.82.0（同批未发布）**：`bili_cache:last_scan` 加 `schema`（=2），旧数据（无版本号 / 条目缺删除入口）进页面**自动重扫一次**补齐，失败保留旧列表 + 顶部提示；⋮ **始终渲染**（没有可删目录时菜单里是「重新扫描以启用删除」），避免用户面对一个「没有删除按钮」的列表自己猜。⑤ **实机（模拟器 `bili_test`，API 35，`adb install -r`）**：夹具 = 真实 `96093419`（2 集）+ 24 个改过 bvid/avid/cid 的合成副本（共 26 条 / 174 MB）。冷启动播种 51 条 → 单集删除 728 ms 且释放 6309248 B；多选 3 集一次调用 `目标 3 个，成功 3，释放 18927744 字节`（1.3 s），三个 `c_*` 目录消失、其余 21 个 avid 目录不动；勾满整组后「删除整组」一次 `目标 21 个，成功 21，释放 156117773 字节`（6.6 s），`96093419` 与全部合成目录消失。**顺带实测出只读授权**：这台机器上 v2.80.0 留下的 SAF 授权确实只读，删除逐条回 `NO_WRITE_PERMISSION`（`Permission Denial ... requires MANAGE_DOCUMENTS`），重新选一次目录（授写）后立刻能删 —— 坑 24 的旧备注据此更正 | `BiliCachePlugin.kt`、`services/bili_cache_service.dart`、`pages/bili_cache_page.dart`、`test/bili_cache_service_test`、`test/bili_cache_page_test`、`docs/DEV_CONTEXT.md` |
 | v2.81.0 | **本地缓存视频的删除（单集 / 整组，递归删干净）**。① **原生 `BiliCachePlugin`**：`pickDir` 同时要 `FLAG_GRANT_WRITE_URI_PERMISSION` 并持久化 `READ\|WRITE`（SAF 的写权限只能在选目录那一刻一起拿）；`scan` 每条多回 `entryDirUri`（`c_<cid>`）与 `groupDirUri`（avid，条目就长在授权根上时不给），并把这两个目录记进**扫描白名单** `allowedDeleteUris`；新增 `deleteEntries(dirUris)`：**先递归删子项、再删目录**（深度 ≤4、单目录 ≤3000 个文档，超限回 `PARTIAL`）、`COLUMN_SIZE` **先取后删**算释放量（拿不到按 0）、白名单为空时（App 重启后页面用的是 `last_scan`）**先重扫补建**再核一遍才删；错误码 `NO_WRITE_PERMISSION` / `NOT_ALLOWED` / `NOT_SUPPORTED` / `PARTIAL` / `DELETE_FAILED`。② **`services/bili_cache_service.dart`**：模型加 `entryDirUri` / `groupDirUri`（可空 → 老 `last_scan` 隐藏删除入口，条目照常能播），`deleteEntry` / `deleteGroup` / `deleteDirs`，纯函数 `remainingAfterDelete`（整组按 `groupDirUri` + 目录前缀兜底，祖先删了但自己没 `groupDirUri` 的条目也要摘），`applyDelete` 统一做「算剩余列表 + 刷新 `last_scan`」（删完不写缓存，切页回来又冒出来）；`NO_WRITE_PERMISSION` 映射成「这个目录当初只授了只读权限，请重新选择目录（会请求写入权限）」。③ **页面**：分 P 行 ⋮「删除这一集」、组头 ⋮「删除整个视频」（单 P 的组头两个都有），二次确认把范围写死 —— 单集列 `video.m4s / audio.m4s / entry.json / danmaku.xml`，整组写「全部分 P（共 N 集）… 不可恢复」；删除中该行右侧转圈 + 顶部细进度条 + 选目录/重扫置灰；成功 SnackBar「已删除 N 集，释放 X MB」（删空追加「目录已清空」），失败**逐条列原因且不计入成功数**，`NO_WRITE_PERMISSION` 不当成已删除。**故意不做「清空全部」**（一次误触就是几百集，代价太大）。④ **实机（模拟器 `bili_test`，API 35，`adb install -r`）**：真实夹具 `96093419`（`c_164041745` / `c_299371290` 两个 `c_` 目录）→ 单集删除后 `adb shell ls` 只剩 `c_164041745`（`c_299371290` 整个目录连同 `80/`、两个 m4s、`entry.json`、`danmaku.xml` 全没了），`last_scan` 同步成 1 条、`am force-stop` 重开不再出现；整组删除后 `ls /sdcard/Download/amoTV` 为空（`96093419/` 整个消失）；SnackBar 实测「已删除 1 集，释放 22.5 MB」。**旧只读授权的失败路径未能复现** —— 这台机器上 v2.80.0 留下的「只授读」的持久化授权实际带写，删除直接成功了；该分支由 service/page 单测覆盖，代码按最坏情况处理（抛 `SecurityException` 就回 `NO_WRITE_PERMISSION`），见坑 24 的实测备注 | `BiliCachePlugin.kt`、`services/bili_cache_service.dart`、`pages/bili_cache_page.dart`、`test/bili_cache_parse_test`、`test/bili_cache_service_test`、`test/bili_cache_page_test`、`docs/DEV_CONTEXT.md` |
 | v2.80.0 | **本地缓存视频（播放 B 站安卓客户端下载的缓存）**。用户手机里 `Download/…/96093419/c_164041745/{entry.json, 80/video.m4s, 80/audio.m4s, danmaku.xml}` 这一套以前在 App 里完全看不见（`Android/data/tv.danmaku.bili/download` 自 Android 11 起任何 App 都读不到，`MANAGE_EXTERNAL_STORAGE` 也不行）。本批：① **原生 `BiliCachePlugin.kt`**（通道 `bili_whitelist/bili_cache`，requestCode **9052**）：`pickDir` 走 `ACTION_OPEN_DOCUMENT_TREE` + `takePersistableUriPermission`（跨进程重启仍可读）；`scan` 用 `buildChildDocumentsUriUsingTree` + `contentResolver.query` **递归**（深度 ≤3、跳过隐藏目录、≤500 条 / ≤4000 个目录并回 `truncated`），凡含 `entry.json` 的目录算一条，多清晰度目录取目录名数字最大的那份（80 > 64 > 32），**只回 `content://` URI、大文件一个字节都不搬**；`readText` 读弹幕 XML（≤8MB）；`forget` 释放持久授权。扫描在单线程 executor 上跑（上千次 query 不能卡主线程）。② **`DashExoPlayer.isLocalUri` 认 `content:`** → 走 `DefaultDataSource`（内部自动分派到 media3 自带的 `ContentDataSource`），播放链路一行没改；不认的话 `DefaultHttpDataSource` 会直接报 `Unsupported uri scheme`。③ **`services/bili_cache_service.dart`**：通道封装（**永不抛** + 错误码集中映射，同 `file_import_service` 约定）、纯函数 `parseBiliEntry`（`entry.json` → `BiliCacheEntry`；`title` 空 → `page_data.part` → 目录名，`cid` 优先 `page_data.cid`、回退目录名 `c_<cid>`，`page` 1 基 → 0 基）、`BiliCacheStore` 管 `bili_cache:tree_uri` / `bili_cache:last_scan`（进页先秒显上次结果、要最新点「重新扫描」）。④ **`pages/bili_cache_page.dart`**：选目录 / 重新扫描 / 已选目录名 + 条目数；按 bvid 归组（同视频多 P 一组，复用 `groupCachedByBvid` 口径）；点条目读 `danmaku.xml` → 进播放页。空态**必须写清三条路**（Android 11 限制不是本 App 权限问题 / 复制到 `Download/amoTV/` / `adb pull`）。⑤ **`PlayerPage` 新增 `LocalMedia`**（`videoUri` + 可选 `audioUri` + 可选本地弹幕）：非空时 `_loadStreamAndPlay` **整段跳过取流**、直接把两条 URI 交给原生 `MergingMediaSource`；进页把弹幕预塞进 `_danmakuCache[cid]`（`_loadDanmaku` 自然命中，取弹幕逻辑零改动）；构造 `WhitelistVideo` 时带**单元素 `pages`**（把 cid 钉死，防进页 view 请求按 P1 串号）。⑥ **合集页入口**：通栏卡「本地缓存 / B 站下载的视频」放在有数据时的**列表 `header`** 与空名单空态的**内容末尾**（数量上等价于「两张账号卡下方」）—— ⚠️ **不放进固定头部**：那一摞每加一行都从列表视口里抠，800×600 的测试宿主上多 68dp 就会把空态/加载态标题顶出视口（`stale_read_visibility_test` 两条断言实测红过）。⑦ **实机（模拟器 `bili_test`，API 35，`adb install -r`）**：把真实夹具 `96093419.zip`（两个 `c_` 目录、同一个 bvid 的 P1/P2）`adb push` 到 `/sdcard/Download/amoTV/` → DocumentsUI 选 `Download/amoTV` → **扫出 2 条**（组头「女装王者 · 1:24 · 1080P · 2 个分 P」）→ 播放**有画面有声音**（logcat `onVideoSizeChanged 1920x1080`，`dumpsys audio` 里本 App uid 的 `AudioPlaybackConfiguration state:started`、44100Hz 立体声）→ 拖进度（`seekTo 60207ms`）→ 退出重进 `已从上次 1:14 继续` → **force-stop 后重开**目录与列表仍在且能直接播第 2 集（持久授权生效）→ 弹幕开关一开就是本地 `danmaku.xml` 的 600 条（`弹幕缓存命中 cid=164041745 600 条`，无网络请求）。⑧ 新增 57 个用例（`bili_cache_parse_test` / `bili_cache_service_test` / `bili_cache_page_test` / `player_local_media_test` 四个新文件 + `watch_later_entry_test` 两条入口断言），既有断言一条没删没放宽 | `BiliCachePlugin.kt`（新）、`MainActivity.kt`、`DashExoPlayer.kt`、`services/bili_cache_service.dart`（新）、`pages/bili_cache_page.dart`（新）、`pages/player_page.dart`、`pages/playlist_page.dart`、`test/bili_cache_*_test.dart`（新）、`test/player_local_media_test.dart`（新）、`test/watch_later_entry_test.dart` |

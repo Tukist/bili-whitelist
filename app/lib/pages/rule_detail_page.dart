@@ -1,0 +1,304 @@
+/// 视频详情 / 选集页（N2）：线路 chips + 该线路的集列表 → 播放。
+///
+/// ## 两次网络动作分开放
+/// - 进页面先 `loadDetail`（抓一张详情页，纯 HTML 解析）——失败给「重试」；
+/// - **点某一集**才做嗅探（`resolveStream`，原生无头 WebView）——这一步慢，
+///   所以放在点击时而不是进页面时：用户可能只想看目录，不该为没点的集
+///   等三秒。
+///
+/// ## 「规则失效」与「网络错误」要分开说
+/// 抓到了页面但目录规则一条都没匹配到（站点改版 / 选择器写错）时，错误文案
+/// 是「这个源的规则可能已失效」，而不是让用户以为网络不好、反复点重试。
+library;
+
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import '../models/external_stream.dart';
+import '../models/video_rule.dart';
+import '../models/whitelist_video.dart';
+import '../services/video_rule_service.dart';
+import '../theme/app_palette.dart';
+import '../theme/app_tokens.dart';
+import '../widgets/app_snack.dart';
+import '../widgets/app_state_view.dart';
+import 'player_page.dart';
+
+class RuleDetailPage extends StatefulWidget {
+  /// 规则（搜索命中时的那一条）。
+  final VideoRule rule;
+
+  /// 详情页地址（搜索结果里已归一成绝对地址）。
+  final String url;
+
+  /// 搜索结果里的标题（详情页取不到标题时兜底）。
+  final String seedTitle;
+
+  /// 测试注入：服务（默认 Dio + 真嗅探器）。
+  final VideoRuleService? service;
+
+  const RuleDetailPage({
+    super.key,
+    required this.rule,
+    required this.url,
+    this.seedTitle = '',
+    this.service,
+  });
+
+  @override
+  State<RuleDetailPage> createState() => _RuleDetailPageState();
+}
+
+class _RuleDetailPageState extends State<RuleDetailPage> {
+  RuleDetailResult? _result;
+  String? _error;
+  bool _ruleLikelyBroken = false;
+  bool _loading = true;
+  int _roadIndex = 0;
+
+  /// 正在嗅探的集下标（-1 = 没有；挡连点，并在那一行显示进度）。
+  int _resolvingIndex = -1;
+
+  VideoRuleService get _service => widget.service ?? VideoRuleService();
+
+  String get _title {
+    final fromPage = _result?.title.trim() ?? '';
+    if (fromPage.isNotEmpty) return fromPage;
+    final seed = widget.seedTitle.trim();
+    return seed.isEmpty ? '选集' : seed;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    if (mounted) {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+    }
+    final result = await _service.loadDetail(widget.rule, widget.url);
+    if (!mounted) return;
+    setState(() {
+      _result = result;
+      _error = result.error;
+      _ruleLikelyBroken = result.ruleLikelyBroken;
+      _loading = false;
+      _roadIndex = 0;
+    });
+  }
+
+  List<RuleRoad> get _roads => _result?.roads ?? const [];
+
+  RuleRoad? get _currentRoad {
+    if (_roads.isEmpty) return null;
+    final index = _roadIndex < 0 || _roadIndex >= _roads.length ? 0 : _roadIndex;
+    return _roads[index];
+  }
+
+  // ==================== 播放 ====================
+
+  Future<void> _playEpisode(int index) async {
+    final road = _currentRoad;
+    if (road == null || _resolvingIndex >= 0) return;
+    if (index < 0 || index >= road.episodes.length) return;
+    final episode = road.episodes[index];
+    setState(() => _resolvingIndex = index);
+    final stream = await _service.resolveStream(widget.rule, episode.url);
+    if (!mounted) return;
+    setState(() => _resolvingIndex = -1);
+    if (!stream.ok) {
+      AppSnack.show(
+        context,
+        '这一集取不到可播放的流：${ruleStreamFailureText(stream.error)}',
+        kind: SnackKind.error,
+      );
+      return;
+    }
+    final refs = [
+      for (final item in road.episodes)
+        RuleEpisodeRef(name: item.name, url: item.url),
+    ];
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => PlayerPage(
+          // 外部流不读写 B 站数据；这个 video 只用来满足既有构造函数
+          // （标题 / 时长等展示字段），bvid 用一个不会与真实视频撞的串。
+          video: WhitelistVideo(
+            bvid: 'rule_${widget.rule.id}',
+            cid: index + 1,
+            title: _title,
+            cover: '',
+            duration: 0,
+            upName: widget.rule.name,
+            addedAt: '',
+          ),
+          externalStream: ExternalStream(
+            url: stream.url,
+            audioUrl: null,
+            format: stream.isHls ? 'hls' : 'progressive',
+            headers: stream.headers.isEmpty
+                ? widget.rule.headers.toRequestHeaders()
+                : stream.headers,
+            episodes: refs,
+            episodeIndex: index,
+            sourceName: widget.rule.name,
+            title: _title,
+            roadName: road.name,
+            rule: widget.rule,
+            episodeUrl: episode.url,
+            timeoutMs: widget.rule.play.timeoutMs,
+          ),
+        ),
+      ),
+    );
+  }
+
+  // ==================== 构建 ====================
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(_title)),
+      body: _body(context),
+    );
+  }
+
+  Widget _body(BuildContext context) {
+    if (_loading) {
+      return const AppLoadingHero(title: '正在读取剧集…', seed: 'ruledetail');
+    }
+    if (_error != null) {
+      final message = _ruleLikelyBroken
+          ? '$_error\n（不是网络问题，是这个源的规则取不到目录）'
+          : _error!;
+      return AppErrorView(
+        message: message,
+        onRetry: _load,
+        illustrationSeed: 'ruledetail',
+      );
+    }
+    final roads = _roads;
+    if (roads.isEmpty) {
+      return AppErrorView(
+        message: '这个源的规则可能已失效：详情页里没有解析出剧集',
+        onRetry: _load,
+        illustrationSeed: 'ruledetail',
+      );
+    }
+    final road = _currentRoad!;
+    final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _header(context, road),
+        Expanded(
+          child: ListView.separated(
+            padding: EdgeInsets.only(top: kSpace8, bottom: kSpace24 + bottomInset),
+            itemCount: road.episodes.length,
+            separatorBuilder: (_, __) =>
+                const Divider(height: 1, indent: kPagePadH),
+            itemBuilder: (context, i) => _episodeTile(context, road, i),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _header(BuildContext context, RuleRoad road) {
+    final roads = _roads;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(kPagePadH, kSpace12, kPagePadH, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            widget.rule.name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: kTypeBodyS.copyWith(color: kInkGray50),
+          ),
+          const SizedBox(height: kSpace4),
+          Text(
+            '共 ${roads.length} 条线路 · ${_result?.totalEpisodes ?? 0} 集',
+            style: kTypeBodyS.copyWith(color: kInkGray70),
+          ),
+          const SizedBox(height: kSpace8),
+          // 线路 chips：一行放不下就横向滚（360dp 下两条线路刚好，三条就滚）
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (var i = 0; i < roads.length; i++) ...[
+                  ChoiceChip(
+                    key: ValueKey('rule-road-$i'),
+                    label: Text('${roads[i].name} (${roads[i].episodes.length} 集)'),
+                    selected: i == _roadIndex,
+                    onSelected: (_) => setState(() => _roadIndex = i),
+                  ),
+                  if (i != roads.length - 1) const SizedBox(width: kSpace8),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: kSpace4),
+          Text(
+            '${road.name} · ${road.episodes.length} 集',
+            style: kTypeBodyS.copyWith(color: kInkGray50),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _episodeTile(BuildContext context, RuleRoad road, int index) {
+    final palette = context.palette;
+    final episode = road.episodes[index];
+    final resolving = _resolvingIndex == index;
+    return ListTile(
+      key: ValueKey('rule-episode-$index'),
+      dense: true,
+      leading: SizedBox(
+        width: 32,
+        child: Text(
+          '${index + 1}',
+          textAlign: TextAlign.end,
+          style: kTypeNum.copyWith(color: kInkGray50),
+        ),
+      ),
+      title: Text(
+        episode.name,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: kTypeBody.copyWith(color: kInkBlack),
+      ),
+      trailing: resolving
+          ? SizedBox(
+              width: 18,
+              height: 18,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: palette.accentDeep,
+              ),
+            )
+          : Icon(Icons.play_circle_outline, size: 20, color: palette.inkText),
+      onTap: resolving ? null : () => unawaited(_playEpisode(index)),
+    );
+  }
+}
+
+/// 嗅探失败分类 → 一句能直接给用户看的话。
+///
+/// 与 `rulestream` 的原生错误码同口径（分类由 `rule_stream_resolver.dart` 做），
+/// 这里只负责措辞：用户能据此决定「重试」「换线路」还是「这个源废了」。
+String ruleStreamFailureText(String? code) => switch (code) {
+      'timeout' => '嗅探超时（页面可能加载太慢，或这个源的地址已经变了）',
+      'cancelled' => '嗅探被取消',
+      'notFound' => '播放页里没有找到媒体地址（这个源的规则可能已失效）',
+      _ => '网络错误（站点打不开或需要其它访问方式）',
+    };
