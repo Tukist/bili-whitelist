@@ -64,6 +64,9 @@ bool _noComments = false;
 /// true → `/x/v2/reply/main` 返回 -412（测错误态 + 重试）。
 bool _commentsFail = false;
 
+/// 第二条根评论（5002）附带的内嵌预览（默认空；预览折叠测试用）。
+List<Map<String, dynamic>> _extraPreviews = [];
+
 // ---------------------------------------------------------------------------
 // mock HTTP：按 URI 路径返回合法 JSON
 // ---------------------------------------------------------------------------
@@ -348,6 +351,7 @@ Map<String, dynamic> _firstPageBody() => {
             uname: '评论丙',
             message: '第二条评论正文',
             count: 3,
+            previews: _extraPreviews,
           ),
         ],
         'top_replies': [],
@@ -478,6 +482,7 @@ void main() {
     _replyMainCalls = 0;
     _noComments = false;
     _commentsFail = false;
+    _extraPreviews = [];
   });
 
   tearDown(MotionControl.reset);
@@ -515,6 +520,42 @@ void main() {
     expect(find.text('楼中楼回复一'), findsOneWidget);
     expect(find.text('楼中楼回复二'), findsOneWidget);
     expect(_dividerInComments(), findsNothing);
+  });
+
+  testWidgets('楼中楼预览折叠：默认 2 条 + 展开其余 N 条回复 / 收起回复',
+      (tester) async {
+    _installEnv();
+    _extraPreviews = [
+      _replyJson(rpid: 5301, uname: '预览一', message: '预览正文一'),
+      _replyJson(rpid: 5302, uname: '预览二', message: '预览正文二'),
+      _replyJson(rpid: 5303, uname: '预览三', message: '预览正文三'),
+    ];
+    await _pumpComments(tester);
+
+    // 两个预览块（各自是一个 reply 块）：第一条根评论 1 条预览，
+    // 第二条根评论 3 条预览折叠成默认 2 条
+    expect(_blocks(tester, AppBlockVariant.reply).length, 2);
+    expect(find.text('预览正文一'), findsOneWidget);
+    expect(find.text('预览正文二'), findsOneWidget);
+    expect(find.text('预览正文三'), findsNothing, reason: '默认只显示前 2 条预览');
+    expect(find.text('展开其余 1 条回复'), findsOneWidget);
+
+    // 展开本地预览：全部 3 条渲染，且**不发网络请求**
+    final callsBefore = _replyMainCalls;
+    await tester.ensureVisible(find.text('展开其余 1 条回复'));
+    await tester.tap(find.text('展开其余 1 条回复'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('预览正文三'), findsOneWidget);
+    expect(find.text('收起回复'), findsOneWidget);
+    expect(_replyMainCalls, callsBefore, reason: '展开预览不应触发网络请求');
+
+    // 再点收起：回到 2 条
+    await tester.tap(find.text('收起回复'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('预览正文三'), findsNothing);
+    expect(find.text('展开其余 1 条回复'), findsOneWidget);
   });
 
   testWidgets('交错入场（关动效）：条目无 FadeTransition 包裹层', (tester) async {

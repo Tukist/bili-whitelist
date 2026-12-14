@@ -23,6 +23,7 @@ import 'package:bili_whitelist_app/models/danmaku.dart';
 import 'package:bili_whitelist_app/models/whitelist_video.dart';
 import 'package:bili_whitelist_app/pages/player_page.dart';
 import 'package:bili_whitelist_app/services/heat_curve.dart';
+import 'package:bili_whitelist_app/widgets/danmaku_overlay.dart';
 import 'package:bili_whitelist_app/widgets/heat_curve_bar.dart';
 
 const String _kBvid = 'BV1HEAT00001';
@@ -563,6 +564,47 @@ void main() {
     // 不再是 10s 桶时代的第 18 桶
     expect(p2.values[32], greaterThan(0.5), reason: '第 2 集片尾才是高峰');
     expect(p2.values[1], closeTo(0, 1e-9));
+  });
+
+  testWidgets('同文合并开启：渲染层用合并列表，热度曲线仍按原始数据',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({
+      'danmaku:settings': jsonEncode({
+        'enabled': true,
+        'heatCurve': true,
+        'dedup': true,
+      }),
+    });
+    final rec = _Rec();
+    final api = _FakeDanmakuApi();
+    // 20 条同文弹幕（5~33.5s，相邻 1.5s ≤ 5s → 链式合成 1 条「同文 x20」）
+    api.byCid[1001] = [
+      for (var i = 0; i < 20; i++)
+        Danmaku(
+          timeSec: 5 + i * 1.5,
+          mode: 1,
+          fontSize: 25,
+          color: 0xFFFFFFFF,
+          text: '同文',
+        ),
+    ];
+    _installMocks(tester, rec);
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(411, 914);
+    addTearDown(tester.view.reset);
+
+    await _pumpPlayer(tester, rec, api, _video());
+
+    final overlay = tester.widget<DanmakuOverlay>(find.byType(DanmakuOverlay));
+    expect(overlay.danmaku, hasLength(1));
+    expect(overlay.danmaku.first.text, '同文 x20');
+    expect(overlay.playbackSpeed, 1.0, reason: '默认 1.0 倍速');
+
+    // 合并后的列表只有 t=5 一条：若曲线误用合并数据 → 25~30s 桶（index 5）
+    // 必为 0；用原始 20 条（5~33.5s）则 index 5 必有密度
+    final curve = _curveOf(tester);
+    expect(curve, isNotNull);
+    expect(curve!.values[5], greaterThan(0), reason: '热度曲线必须用原始弹幕');
   });
 
   testWidgets('运行时在弹幕设置里关掉 → 曲线立刻消失（开关文案 ≤42 字）',

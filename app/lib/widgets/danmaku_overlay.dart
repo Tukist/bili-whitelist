@@ -109,6 +109,23 @@ double danmakuSmoothDt(double dt) {
 double danmakuCreditAfter(double credit, double dt) => math.min(
     credit + dt * kDanmakuSpawnRatePerSec, kDanmakuSpawnCreditMax);
 
+/// 倍速联动系数上下限（防极端倍速把弹幕甩飞/钉死）。
+const double kDanmakuSpeedScaleMin = 0.25;
+const double kDanmakuSpeedScaleMax = 4.0;
+
+/// 把播放倍速换算为弹幕速度系数（纯逻辑，可单测）：非法值（≤0 / NaN /
+/// 无穷）回 1.0；其余 clamp 到 0.25~4.0。1.0 → 1.0（既有行为逐值不变）。
+double danmakuPlaybackScale(double playbackSpeed) {
+  if (playbackSpeed.isNaN ||
+      playbackSpeed.isInfinite ||
+      playbackSpeed <= 0) {
+    return 1.0;
+  }
+  return playbackSpeed
+      .clamp(kDanmakuSpeedScaleMin, kDanmakuSpeedScaleMax)
+      .toDouble();
+}
+
 /// 发射游标对齐纯函数：在**按 [Danmaku.timeSec] 升序**的 [list] 中找首个
 /// `timeSec >= posSec`（当前播放秒）的下标——发射游标应指向它。播放位置
 /// **严格已过**的弹幕（timeSec < posSec）不再发射；恰在当前时刻的保留
@@ -210,6 +227,10 @@ class _ActiveDanmaku {
   /// 顶部/底部弹幕剩余停留秒数（滚动弹幕恒 0）。
   double lifeLeft;
 
+  /// 本条顶部/底部弹幕的总停留时长（秒，随倍速缩放；淡入淡出按它算
+  /// 已停留时间）。滚动弹幕不用。
+  final double staySec;
+
   _ActiveDanmaku({
     required this.danmaku,
     required this.painter,
@@ -218,6 +239,7 @@ class _ActiveDanmaku {
     this.vx = 0,
     this.speed = 0,
     this.lifeLeft = 0,
+    this.staySec = kDanmakuStaySec,
   });
 
   /// 是否已移出屏幕左缘（文本尾部出屏）。
@@ -230,7 +252,7 @@ class _ActiveDanmaku {
   /// 滚动弹幕恒 1（由屏幕边缘裁剪自然进出，无需淡变）。
   double get stayFadeAlpha {
     if (danmaku.isScroll) return 1;
-    final stayed = kDanmakuStaySec - lifeLeft;
+    final stayed = staySec - lifeLeft;
     final fadeIn = (stayed / kDanmakuFadeInSec).clamp(0.0, 1.0);
     final fadeOut = lifeLeft < kDanmakuFadeOutSec
         ? (lifeLeft / kDanmakuFadeOutSec).clamp(0.0, 1.0)
@@ -256,12 +278,18 @@ class DanmakuOverlay extends StatefulWidget {
   /// **新实例**（copyWith），本层感知后清活跃按当前位置重载（即时生效）。
   final DanmakuSettings settings;
 
+  /// 播放倍速（默认 1.0）：滚动速度与顶/底停留时间按它同比例缩放（系数
+  /// clamp 到 0.25~4.0）。1.0 时行为与未加此参数前逐值一致；运行中改值
+  /// 无需清屏（在飞的弹幕保持各自速率，新发射的按新倍速）。
+  final double playbackSpeed;
+
   const DanmakuOverlay({
     super.key,
     required this.danmaku,
     required this.playing,
     required this.positionMs,
     this.settings = const DanmakuSettings(),
+    this.playbackSpeed = 1.0,
   });
 
   @override
@@ -308,6 +336,15 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
   /// 轨道布局待重算标记：首次/切集/旋转全屏后置 true，_onTick 发射前检查。
   bool _needRelayout = true;
 
+  /// 弹幕速度系数（由 [DanmakuOverlay.playbackSpeed] 换算并 clamp）。
+  double get _speedScale => danmakuPlaybackScale(widget.playbackSpeed);
+
+  /// 发射判定用的视频时间（秒）：统一口径 = 播放位置 − 时间偏移。
+  /// 正偏移 = 弹幕延后出现；[_reset] 的游标二分与 `_onTick` 的发射都走
+  /// 这一个入口，避免两处口径不一致。
+  double get _emitPosSec =>
+      widget.positionMs / 1000.0 - widget.settings.timeOffsetSec;
+
   // 布局参数（首次 layout 时按屏尺寸计算一次，旋转/全屏切换会带尺寸
   // 变化 → 用 _needRelayout 检测是否需要重算）。
   double _laneH = 27; // 单轨道行高（px）
@@ -329,6 +366,11 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
   @override
   void didUpdateWidget(DanmakuOverlay oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // 倍速变化：不清屏，只更新顶/底行停留时长口径（新发射的弹幕按新倍速；
+    // 轨道分配器复用同一实例，已占用行的剩余时间自然按旧口径走完）。
+    if (oldWidget.playbackSpeed != widget.playbackSpeed) {
+      _lanes?.staySec = kDanmakuStaySec / _speedScale;
+    }
     // 切集/换数据：父层换新 List 实例 → 清屏并按当前播放位置重排游标
     // （位置为 0 时等价于旧行为「从头发射」；中段恢复进度则跳过已播段）。
     if (!identical(oldWidget.danmaku, widget.danmaku)) {
@@ -374,7 +416,7 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
       a.dispose();
     }
     _active.clear();
-    _cursor = danmakuCursorAt(widget.danmaku, widget.positionMs / 1000.0);
+    _cursor = danmakuCursorAt(widget.danmaku, _emitPosSec);
     if (_cursor > 0) {
       debugPrint('[danmaku] 游标对齐 pos=${widget.positionMs}ms → '
           'cursor=$_cursor/${widget.danmaku.length}（跳过已播弹幕，不补发）');
@@ -411,7 +453,7 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
       scrollLanes: scrollLanes,
       topLanes: _topLaneCount,
       bottomLanes: _bottomLaneCount,
-      staySec: kDanmakuStaySec,
+      staySec: kDanmakuStaySec / _speedScale,
     );
     // 布局日志：区域 + 轨道数 + 纵向范围（供模拟器实测断言「区域 N% →
     // 所有弹幕 y 落在 0 ~ 屏高×N/100 内；滚动轨道占满可用带」）。
@@ -495,7 +537,7 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
     final size = _currentSize;
     if (size != null && size != Size.zero && _cursor < widget.danmaku.length) {
       _ensureLayout(size);
-      final posSec = widget.positionMs / 1000.0;
+      final posSec = _emitPosSec;
       var budget = _maxSpawnPerFrame;
       final list = widget.danmaku;
       while (_cursor < list.length && budget > 0) {
@@ -636,6 +678,8 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
       textDirection: TextDirection.ltr,
     )..layout();
     final textW = painter.width;
+    final scale = _speedScale;
+    final staySec = kDanmakuStaySec / scale;
 
     _ActiveDanmaku? placed;
     if (d.isBottom) {
@@ -650,7 +694,8 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
         painter: painter,
         x: (size.width - textW) / 2,
         y: _bottomLaneY(lane, painter.height),
-        lifeLeft: kDanmakuStaySec,
+        lifeLeft: staySec,
+        staySec: staySec,
       );
     } else if (d.isTop) {
       if (lanes == null) return _drop(painter);
@@ -662,13 +707,16 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
         painter: painter,
         x: (size.width - textW) / 2,
         y: _topLaneY(lane),
-        lifeLeft: kDanmakuStaySec,
+        lifeLeft: staySec,
+        staySec: staySec,
       );
     } else {
       // 滚动：真碰撞选轨道（空轨/追不上的轨），全部打满 → 丢弃
       if (lanes == null) return _drop(painter);
       final distance = size.width + textW;
-      final speed = distance / kDanmakuTravelSec; // 速率 px/s（正值）
+      // 倍速联动：穿越时长运行时除以系数，kDanmakuTravelSec 常量本身不动
+      final travelSec = kDanmakuTravelSec / scale;
+      final speed = distance / travelSec; // 速率 px/s（正值）
       final lane = lanes.pickScrollLane(textWidth: textW, speed: speed);
       if (lane == null) return _drop(painter);
       lanes.markScrollLane(lane, textWidth: textW, speed: speed);

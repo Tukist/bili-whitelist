@@ -25,6 +25,43 @@ const int kDanmakuDisplayAreaMax = 100;
 /// 显示区域步进（10%）。
 const int kDanmakuDisplayAreaStep = 10;
 
+/// 弹幕时间偏移上下限（±180 秒）：正数 = 弹幕延后出现，负数 = 提前。
+const double kDanmakuTimeOffsetMax = 180.0;
+
+/// 时间偏移滑杆步进（10 秒）。
+const double kDanmakuTimeOffsetStep = 10.0;
+
+/// 正则屏蔽词的模式长度上限（`/.../` 内层超过该长度按字面量匹配）。
+const int kDanmakuBlockRegexMaxLen = 64;
+
+/// 正则屏蔽词编译缓存（模式文本 → RegExp；非法正则缓存为 null 走字面量）。
+/// 上限 128 条，超限整体清空（条目很少，简单粗暴即可）。
+final Map<String, RegExp?> _danmakuRegexCache = <String, RegExp?>{};
+
+/// 把一个屏蔽词解析为正则（`/.../` 形态且内层长度 ≤ 上限、语法合法）；
+/// 不是正则形态 / 超长 / 非法正则 → 返回 null（调用方降级为字面量匹配）。
+RegExp? danmakuBlockWordRegex(String word) {
+  if (word.length < 3 || !word.startsWith('/') || !word.endsWith('/')) {
+    return null;
+  }
+  final pattern = word.substring(1, word.length - 1);
+  if (pattern.isEmpty || pattern.length > kDanmakuBlockRegexMaxLen) {
+    return null;
+  }
+  if (_danmakuRegexCache.containsKey(pattern)) {
+    return _danmakuRegexCache[pattern];
+  }
+  RegExp? re;
+  try {
+    re = RegExp(pattern);
+  } catch (_) {
+    re = null; // 非法正则：不抛，降级字面量
+  }
+  if (_danmakuRegexCache.length >= 128) _danmakuRegexCache.clear();
+  _danmakuRegexCache[pattern] = re;
+  return re;
+}
+
 /// 单条弹幕的屏蔽命中结果（供日志/测试区分原因）。
 enum DanmakuBlockReason {
   /// 未被屏蔽。
@@ -71,6 +108,18 @@ class DanmakuSettings {
   /// 它与弹幕是否显示无关（弹幕层关着也能只显示曲线），数据同一份。
   final bool heatCurve;
 
+  /// 同文弹幕合并（默认关，保持老观感）：短时间窗口内文本归一化后相同的
+  /// 多条合并成一条 `原文 xN`。发射列表按此开关决定是否走
+  /// [mergeDuplicateDanmaku]，热度曲线始终用原始数据。
+  final bool dedup;
+
+  /// 弹幕速度是否跟随播放倍速（默认开）。关掉则恒按 1.0 倍渲染。
+  final bool followSpeed;
+
+  /// 弹幕时间偏移（秒，-180~+180，默认 0）：正数 = 弹幕延后出现
+  /// （按 `播放位置 − 偏移` 判定发射），负数 = 提前。
+  final double timeOffsetSec;
+
   const DanmakuSettings({
     this.blockWords = const [],
     this.blockScroll = false,
@@ -80,7 +129,16 @@ class DanmakuSettings {
     this.displayAreaPercent = kDanmakuDisplayAreaMax,
     this.opacity = kDanmakuOpacityMax,
     this.heatCurve = true,
+    this.dedup = false,
+    this.followSpeed = true,
+    this.timeOffsetSec = 0,
   });
+
+  /// 时间偏移归一化：非有限值 → 0，越界 clamp 到 ±[kDanmakuTimeOffsetMax]。
+  static double normalizeTimeOffset(double raw) {
+    if (raw.isNaN || raw.isInfinite) return 0;
+    return raw.clamp(-kDanmakuTimeOffsetMax, kDanmakuTimeOffsetMax).toDouble();
+  }
 
   /// 构造时的入参约束依赖调用方传入已清洗的词；本方法提供标准清洗入口
   /// （trim + 去空 + 去重保序），UI 添加词/解析旧数据时统一走这里。
@@ -103,11 +161,21 @@ class DanmakuSettings {
     return blockScroll;
   }
 
-  /// 弹幕文本是否命中任一屏蔽词（substring 匹配，大小写不敏感）。
+  /// 弹幕文本是否命中任一屏蔽词。
+  ///
+  /// - 形如 `/.../` 的屏蔽词按正则匹配（内层长度 ≤ [kDanmakuBlockRegexMaxLen]）；
+  ///   非法正则不抛，降级成字面量 substring 匹配；
+  /// - 其余按 substring 匹配，大小写不敏感（既有行为不变）。
   bool isTextBlocked(String text) {
     if (blockWords.isEmpty) return false;
     final lower = text.toLowerCase();
     for (final w in blockWords) {
+      final re = danmakuBlockWordRegex(w);
+      if (re != null) {
+        if (re.hasMatch(text)) return true;
+        continue;
+      }
+      // 字面量匹配（含非法正则的 `/.../` 原文）；大小写不敏感
       if (lower.contains(w.toLowerCase())) return true;
     }
     return false;
@@ -134,6 +202,9 @@ class DanmakuSettings {
     int? displayAreaPercent,
     double? opacity,
     bool? heatCurve,
+    bool? dedup,
+    bool? followSpeed,
+    double? timeOffsetSec,
   }) {
     return DanmakuSettings(
       blockWords: blockWords ?? this.blockWords,
@@ -147,6 +218,10 @@ class DanmakuSettings {
           .clamp(kDanmakuOpacityMin, kDanmakuOpacityMax)
           .toDouble(),
       heatCurve: heatCurve ?? this.heatCurve,
+      dedup: dedup ?? this.dedup,
+      followSpeed: followSpeed ?? this.followSpeed,
+      timeOffsetSec:
+          normalizeTimeOffset(timeOffsetSec ?? this.timeOffsetSec),
     );
   }
 
@@ -171,6 +246,10 @@ class DanmakuSettings {
         'opacity': (opacity * 10000).round() / 10000.0,
         // v2.61.0+：热度曲线开关（旧版本读不到 → fromJson 兜默认 true）
         'heatCurve': heatCurve,
+        // P 批：同文合并 / 跟随倍速 / 时间偏移
+        'dedup': dedup,
+        'followSpeed': followSpeed,
+        'timeOffsetSec': timeOffsetSec,
       };
 
   /// 反序列化：字段缺失/类型非法回退默认；blockWords 走 [normalizeWords]
@@ -199,8 +278,54 @@ class DanmakuSettings {
       // 热度曲线：默认**开**（v2.61.0 之前没有这个字段，不能沿用 flag() 的
       // false 兜底，否则老用户升级后功能默认静默关闭）；脏值同样回默认开
       heatCurve: json['heatCurve'] is bool ? json['heatCurve'] as bool : true,
+      // 同文合并：新功能默认关（老观感）；缺失/脏值 → false
+      dedup: flag('dedup'),
+      // 跟随倍速：默认开（同 heatCurve，缺失/脏值兜默认 true）
+      followSpeed:
+          json['followSpeed'] is bool ? json['followSpeed'] as bool : true,
+      // 时间偏移：默认 0；脏值（非数字/缺失）→ 0，越界 clamp ±180
+      timeOffsetSec: normalizeTimeOffset(
+        json['timeOffsetSec'] is num
+            ? (json['timeOffsetSec'] as num).toDouble()
+            : 0,
+      ),
     );
   }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    if (other is! DanmakuSettings) return false;
+    if (blockWords.length != other.blockWords.length) return false;
+    for (var i = 0; i < blockWords.length; i++) {
+      if (blockWords[i] != other.blockWords[i]) return false;
+    }
+    return blockScroll == other.blockScroll &&
+        blockTop == other.blockTop &&
+        blockBottom == other.blockBottom &&
+        enabled == other.enabled &&
+        displayAreaPercent == other.displayAreaPercent &&
+        opacity == other.opacity &&
+        heatCurve == other.heatCurve &&
+        dedup == other.dedup &&
+        followSpeed == other.followSpeed &&
+        timeOffsetSec == other.timeOffsetSec;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+        Object.hashAll(blockWords),
+        blockScroll,
+        blockTop,
+        blockBottom,
+        enabled,
+        displayAreaPercent,
+        opacity,
+        heatCurve,
+        dedup,
+        followSpeed,
+        timeOffsetSec,
+      );
 
   @override
   String toString() =>
@@ -209,5 +334,8 @@ class DanmakuSettings {
       'words=$blockWords scroll=${blockScroll ? 'X' : '·'}'
       ' top=${blockTop ? 'X' : '·'} bottom=${blockBottom ? 'X' : '·'}'
       ' opacity=${(opacity * 100).round()}%'
-      ' heat=${heatCurve ? '开' : '关'})';
+      ' heat=${heatCurve ? '开' : '关'}'
+      ' dedup=${dedup ? '开' : '关'}'
+      ' followSpeed=${followSpeed ? '开' : '关'}'
+      ' offset=${timeOffsetSec.toStringAsFixed(1)}s)';
 }

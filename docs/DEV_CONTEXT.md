@@ -4,7 +4,7 @@
 > 不是设计愿景。改完代码如果动了模块职责、红线、存储 key，**顺手改这里**
 > （这份文档随开发维护；`CHANGELOG.md` 归发布脚本，别手改）。
 >
-> 最近一次对齐：未发布（2026-12-14，**规则仓库自动同步 + 跨源自动切换（O2）**：
+> 最近一次对齐：v2.86.0（2026-12-14，**规则仓库自动同步 + 跨源自动切换（O2）**：
 > 启动 8 秒后静默检查一次规则索引（**24 小时节流、没填地址不联网、失败不弹窗**），
 > **首次启动自动填入内置默认仓库** —— 就是 Kazumi 那个仓库
 > （`https://raw.githubusercontent.com/Predidit/KazumiRules/main/index.json`，
@@ -14,8 +14,11 @@
 > 播放页外部流报错时按
 > **① 重嗅当前集一次 → ② 跨源匹配（最多 2 个源）→ ③ 终局错误** 恢复，
 > 总预算 20 秒、跨源起播**保留当前位置**，源面板新增「换源…」。
+> **同一版 P 批**：弹幕同文合并（默认关）/ 倍速联动 / 时间偏移 ±180 / 屏蔽词 `/正则/`、
+> 楼中楼预览默认 2 条 + 展开其余 N 条；**Q 批**：全屏（横屏）评论 / 选集改右侧滑入抽屉、
+> 评论区刷新失败保留旧数据并挂顶部可重试 banner。
 > 见第 3.2 / 3.3 / 3.4 / 3.4.2 节、第 5 节的 `video_rules:index_last_sync` /
-> `video_rules:index_seeded`、坑 26 / 坑 27）。
+> `video_rules:index_seeded`、坑 26 / 坑 27 / 坑 28 / 坑 29）。
 >
 > 上一版：未发布（2026-12-14，**内置规则包 + 远程索引（O1）**：规则清单
 > 可以由 `app/tools/build_video_rules.dart` 生成一个 Dart 常量
@@ -136,7 +139,7 @@ bash app/tools/release_all.sh 2.71.0 --notes C:/Users/HP/.kimi-tmp/v2710.md
 | `models/search_result.dart` | B 站搜索单条结果（只用于展示与「加入白名单」，不参与同步） |
 | `models/schedule.dart` | 日程（`ScheduleData`，本机 `schedule:data_v1`） |
 | `models/playlist_context.dart` | 播放页的「当前播放上下文」（来自哪个合集 / 分 P 序号等） |
-| `models/danmaku.dart`、`danmaku_lanes.dart`、`danmaku_settings.dart` | 弹幕数据、轨道排版、显示设置 |
+| `models/danmaku.dart`、`danmaku_lanes.dart`、`danmaku_settings.dart` | 弹幕数据、轨道排版、显示设置。**P 批**：`normalizeDanmakuText` / `mergeDuplicateDanmaku`（同文合并，窗口 5s，保留原文 `xN` 与首条 mode/color/fontSize）；设置新增 `dedup`（默认关）/ `followSpeed`（默认开）/ `timeOffsetSec`（±180）；`isTextBlocked` 支持 `/正则/`（≤64 字符、编译缓存、非法降级字面量）。渲染层 `DanmakuOverlay` 支持 `playbackSpeed` 倍速联动与时间偏移（游标与发射统一 `pos − offset` 口径）；热度曲线仍用缓存原始列表 |
 | `models/comment.dart`、`dynamic_item.dart`、`article.dart`、`subtitle.dart`、`upowner.dart`、`live_*.dart`、`video_shot.dart`、`update_info.dart`、`float_window_prefs.dart` | 各自模块的数据结构 |
 
 ### 3.3 `pages/` —— 页面
@@ -147,7 +150,7 @@ bash app/tools/release_all.sh 2.71.0 --notes C:/Users/HP/.kimi-tmp/v2710.md
 | 功能组 | 文件 |
 |--------|------|
 | 首页壳 / 合集 | `playlist_page.dart`（**5 页签顺序的唯一定义处**：`kTabCollections`=0 / `kTabRecommend`=1 / `kTabReading`=2 / `kTabHistory`=3 / `kTabPersonal`=4；个人页 = `WatchStatsPage` 的统计 + 设置区；合集页「本地缓存」通栏卡下方**N2 起还有一张同规格「视频源」卡**，同宽同高、不塞进同一个 Row）、`collection_page.dart`（多层合集导航） |
-| 播放 / 播放器 | `player_page.dart`（核心，约 1.2 万行：手势、倍速、弹幕、评论、取流、小窗、上报；**v2.80.0 起支持外部本地媒体** `LocalMedia`：只给 `content://` 音视频 URI + 本地弹幕，整段跳过取流；**v2.85.0（N2）加 `ExternalStream`**：外部规则源直链，跳过 B 站取流 / 分 P / 弹幕 / 字幕 / 评论 / 清晰度 / 下载，播完自动连播，`onUrlExpired` / `onError` 重嗅同一集，底栏只剩「倍速 / 源 · 线路」；**O2 加跨源恢复**：报错时 ① 重嗅当前集一次 → ② 其它已启用源里找同一集（最多 2 个）→ ③ 终局错误，总预算 20 秒，跨源起播带 `positionMs`，源面板「换源…」可手动选源）、`live_player_page.dart`、`lib/player/bili_dash_player.dart`（原生 DASH 播放器的 Dart 封装） |
+| 播放 / 播放器 | `player_page.dart`（核心，约 1.2 万行：手势、倍速、弹幕、评论、取流、小窗、上报；**v2.80.0 起支持外部本地媒体** `LocalMedia`：只给 `content://` 音视频 URI + 本地弹幕，整段跳过取流；**v2.85.0（N2）加 `ExternalStream`**：外部规则源直链，跳过 B 站取流 / 分 P / 弹幕 / 字幕 / 评论 / 清晰度 / 下载，播完自动连播，`onUrlExpired` / `onError` 重嗅同一集，底栏只剩「倍速 / 源 · 线路」；**O2 加跨源恢复**：报错时 ① 重嗅当前集一次 → ② 其它已启用源里找同一集（最多 2 个）→ ③ 终局错误，总预算 20 秒，跨源起播带 `positionMs`，源面板「换源…」可手动选源；**Q 批：全屏（横屏）下「评论 / 选集」改为右侧滑入抽屉**（`_drawerOpen` / `_drawerTab`，宽 `min(0.9w, clamp(w/3,320,420))`、左侧圆角 `kRadiusLg`、点左侧遮罩关闭、系统返回键先关抽屉、视频继续播放；选集入口走「更多」→「选集」→ 抽屉选集页签））、`live_player_page.dart`、`lib/player/bili_dash_player.dart`（原生 DASH 播放器的 Dart 封装） |
 | 搜索 | `search_page.dart`（视频 / 番剧 / 专栏等 Tab）、`watch_later_page.dart`、`favorites_page.dart` + `favorite_videos_page.dart`（收藏夹三级浏览）、`followings_import_page.dart` |
 | UP 主 | `upowner_page.dart`（详情 / 合集 / 动态 / 专栏）、`followings_import_page.dart` |
 | 信箱 | `inbox_page.dart`（白名单 UP 的新视频，卡片堆 + 热度榜） |
@@ -279,8 +282,8 @@ dart run app/tools/build_video_rules.dart --index <url> --limit 50 --out <路径
 | `staggered_entrance.dart`、`dot_halftone.dart`、`dot_illustration.dart`、`smoke_silhouette.dart` | 装饰动效（测试环境由 `MotionControl` 自动关掉） |
 | `collection_dialogs.dart`、`manage_panel.dart`、`collection_*` | 合集选择 / 管理面板 / 移动与排序 |
 | `inbox_card_stack.dart`、`inbox_swipe_card.dart`、`inbox_card_styles.dart` | 信箱卡片堆与滑动手势 |
-| `player` 相关 | `danmaku_overlay.dart`、`danmaku_settings_sheet.dart`、`floating_player_window.dart`、`stream_status_view.dart`、`heat_curve_bar.dart`、`swipe_action_box.dart` |
-| 其他 | `history_tile.dart`、`upowner_tile.dart`、`upowner_badge.dart`、`season_tile.dart`、`stale_sync_banner.dart`、`traffic_panel.dart`、`charging_badge.dart`、`comment_list.dart`、`cover_hero.dart` |
+| `player` 相关 | `danmaku_overlay.dart`（**P 批**：`playbackSpeed` 倍速联动 + `timeOffsetSec` 时间偏移，游标与发射统一 `pos − offset` 口径；同文合并开启时用合并后的列表，热度曲线仍用原始缓存）、`danmaku_settings_sheet.dart`（**P 批**：同文合并开关（默认关）/ 跟随倍速开关（默认开）/ 时间校准滑杆 ±180s / 屏蔽词 `/正则/` 提示）、`floating_player_window.dart`、`stream_status_view.dart`、`heat_curve_bar.dart`、`swipe_action_box.dart` |
+| 其他 | `history_tile.dart`、`upowner_tile.dart`、`upowner_badge.dart`、`season_tile.dart`、`stale_sync_banner.dart`、`traffic_panel.dart`、`charging_badge.dart`、`comment_list.dart`（评论区列表：**P 批**楼中楼预览默认显示 2 条，多于 2 条给「展开其余 N 条回复 / 收起回复」；**Q 批**已有数据时刷新失败保留旧列表 + 顶部可重试 banner「刷新失败，已保留当前内容」）、`cover_hero.dart` |
 
 ### 3.7 `theme/` —— 设计 token 与配色
 
@@ -411,7 +414,7 @@ dart run app/tools/build_video_rules.dart --index <url> --limit 50 --out <路径
 | `ui_copy:overrides` | 用户改过的空态/错误态文案 | 只存被改过的条目 |
 | `stream:last_source` / `last_quality` / `last_cookie` / `last_at` | 最近一次取流的实测事实 | — |
 | `player:float_window` | 应用内小窗状态 | — |
-| `danmaku:settings` | 弹幕显示设置 | — |
+| `danmaku:settings` | 弹幕显示设置（含 P 批 `dedup` / `followSpeed` / `timeOffsetSec`；老数据缺字段回默认） | — |
 | `traffic:carrier_snapshots` | 运营商流量快照（算差值） | `maxSnapshots = 8`，只留最近几条 |
 | `pc_watch_stats:state` | PC 端观看时长估算 | — |
 | `collection_covers` | 合集路径 → 本机封面文件名映射 | — |
@@ -1377,24 +1380,41 @@ v2.74.0 加 MOBI）**：
       `starts-with(@attr,'v')`，其余仍静态判「不支持」——这正是 13 条里 6 条
       「不支持」、1 条详情「规则可能已失效」的真实原因。
 
+28. **全屏底栏 8 格被既有测试钉死，选集入口只能走「更多」**（Q 批）：
+    - `player_bottom_bar_items_test.dart` 钉着全屏底栏 **8 格**：倍速 / 清晰度 /
+      听视频 / 字幕 / 弹幕 / 评论 / 下载 / 更多。Q 批的「选集」不能塞第 9 格，
+      只能从「更多」菜单 →「选集」（`player-more-episodes`）打开全屏右侧抽屉并切到
+      选集页签；「评论」键（`player-comments-button`）打开同一个抽屉的评论页签。
+    - 抽屉只在全屏（横屏）态出现，非全屏（竖屏 / 横屏置顶）的布局与弹层一个像素都
+      不能变；返回键先关抽屉（仍留在全屏），再按一次才退全屏。
+29. **评论区刷新失败保留旧数据只认「`reset=true` 且已有数据」**（Q 批）：
+    - 触发条件 `hadData = _pinned.isNotEmpty || _roots.isNotEmpty` 且本次是
+      `reset=true` 的第一页加载：失败时旧列表原样保留、不落整块 `AppErrorView`，
+      只在列表顶部挂 banner「刷新失败，已保留当前内容」+「重试」（重试即再走一次
+      `_loadMain(reset: true)`，再失败 banner 仍在，成功清空并整体替换列表）。
+    - **首次加载失败（没有数据）行为不变**：仍走 `_error` 整块错误态 + 重试；
+      翻页失败仍走脚部「加载失败，点击重试」+ SnackBar。别把三者混成一条路径。
+
 ---
 
 ## 7. 测试与门禁
 
-- 测试目录：`app/test/`，共 **290** 个 `*_test.dart`（O1 加
+- 测试目录：`app/test/`，共 **293** 个 `*_test.dart`（O1 加
   `video_rule_bundle_loader_test` / `video_rule_index_service_test`；v2.80.0 加 `bili_cache_parse_test` /
   `bili_cache_service_test` / `bili_cache_page_test` / `player_local_media_test`；
   N1 加 `video_rule_test` / `video_rule_store_test` / `rule_stream_resolver_test` /
   `bili_dash_player_test`；N2 加 `video_rule_service_test` / `rule_search_page_test` /
-  `rule_detail_page_test` / `video_rule_page_test` / `player_external_stream_test`）；
+  `rule_detail_page_test` / `video_rule_page_test` / `player_external_stream_test`；
+  P 批加 `danmaku_p_batch_test`；Q 批加 `player_fullscreen_drawer_test` /
+  `comment_refresh_banner_test`）；
   `test/live_danmaku_fakes.dart` 与 `test/mobi_test_builder.dart` 是辅助文件（没有
   `main()`；后者文件名不匹配 `*_test.dart`，门禁根本不会把它当测试文件）。
-- 当前基线：**290 个文件、7 批、通过用例数见下**（O1 实跑，2026-12-14）：
+- 当前基线：**293 个文件、7 批、通过用例数见下**（v2.86.0 实跑，2026-12-14）：
 
 | 项 | 结果 |
 |----|------|
 | `flutter analyze` | 0 issue（10–95s，冷启动更久；O1 本次 35s / 95s） |
-| `flutter test` 分批 | 7 批全部通过，合计 **4632** 个用例（**O1 内置规则包 / 远程索引 +37**；v2.76.0 是 4153，I2 批 +32，I3a 批 +53，I3b 批 +31，I4 批 +50，v2.79.0 分卷修复 +6，2026-11-24 复核修复 +11，v2.80.0 本地缓存视频 +58，v2.81.0 缓存删除 +25，v2.83.0 多选删除 / 白名单播种 +20，v2.84.0 备份 / 索引镜像 +65，N1 视频规则地基 +40，**N2 规则源搜索 / 选集 / 播放 +51**（含合集页入口 2 条），**O2 自动同步 / 跨源切换 +20**（三份文件直跑通过；全量门禁未复核，基线数字待更新）） |
+| `flutter test` 分批 | 7 批全部通过，合计 **4694** 个用例（**O1 内置规则包 / 远程索引 +37**；v2.76.0 是 4153，I2 批 +32，I3a 批 +53，I3b 批 +31，I4 批 +50，v2.79.0 分卷修复 +6，2026-11-24 复核修复 +11，v2.80.0 本地缓存视频 +58，v2.81.0 缓存删除 +25，v2.83.0 多选删除 / 白名单播种 +20，v2.84.0 备份 / 索引镜像 +65，N1 视频规则地基 +40，**N2 规则源搜索 / 选集 / 播放 +51**（含合集页入口 2 条），**O2 自动同步 / 跨源切换 +20**，**P 批弹幕同文合并 / 倍速联动 / 时间偏移 / 正则屏蔽 / 楼中楼折叠**，**Q 批全屏右侧抽屉 / 评论刷新失败 banner**；基线按 2026-12-14 全量结果更新为 4694） |
 | `flutter build apk --debug` | 通过（O1 本次 130s） |
 
 - 原生 Kotlin 单测（`app/android/app/src/test/kotlin/...`，纯 JVM）：
@@ -1416,7 +1436,7 @@ v2.74.0 加 MOBI）**：
 
 | 版本 | 主题 | 关键文件 |
 |------|------|----------|
-| v2.86.0（待发） | **规则仓库自动同步 + 跨源自动切换（O2）**。① **自动同步**：`VideoRuleIndexService.autoUpdateIfDue` —— 没填过 `video_rules:index_url` **完全不联网**；`index_last_sync` 距今不足 24 小时直接返回（`isVideoRuleIndexSyncDue`，未来时间算过期）；过期才 `fetchIndex`，沿用 O1 合并语义（**保留本地 enabled**），成功写同步时间、失败只 `debugPrint`、永不抛。挂在 `playlist_page` 启动的 **8 秒延迟块**（与内置包灌入同一个 `Timer`，dispose 取消）。规则页索引对话框显示「上次同步 / 未同步」，顶部补「填一次地址后，启动时会自动检查更新」。② **跨源切换**：`video_rule_service.dart` 新增纯函数 `normalizeEpisodeName`（全角 / 中文数字 / 装饰归一）、`episodeNumberOf`、`matchEpisode`（**归一相等 → 集号 → 包含**，匹配不到返回 null）与 `findAlternativeSources`（作品名逐源搜索 → 详情 → 找集；并发 2、总预算 8 秒、最多 2 条、永不抛）。播放页外部流恢复改为 **① 重嗅当前集 1 次 → ② 跨源（最多 2 个）→ ③ 终局错误**，总预算 20 秒；用 `_extRecoverStage` 记步数（重嗅成功但播放再报错仍继续跨源）；跨源起播**带当前 `positionMs`**，SnackBar「已自动切换到 X」，源面板显示新源名并新增「换源…」（名字 + 集数）。③ **测试**：三份测试文件追加 **20 条**（normalize / 三级匹配 / null / 搜索失败继续 / 预算用尽 / 最多 2 条；autoUpdate 无 URL、24h、过期、失败不写时间、保留 enabled；播放页跨源成功保留位置 / 跨源失败终局 / 换源面板）。`gate.sh --quick video_rule player_external` 通过 118 例。④ **内置默认仓库（同一批补齐）**：`kDefaultVideoRuleIndexUrl` = KazumiRules 的 `index.json`（依据 Kazumi `api_endpoints.dart` 的 `pluginShop` + `rules_repository_config.dart` 的 `catalogUri` / `ruleUri`，分支 `main`）；`seedDefaultIndexUrlIfNeeded` 首次启动写入并置 `video_rules:index_seeded`，**清空后不回填**；启动序列改成「内置包 → 播种 → 自动同步」串行；规则页对话框预填「已存值 → 默认仓库」并标「默认仓库」小字，页面顶部显示「内置 N 条 / 仓库 M 条 · 上次同步：…」。⑤ **认 Kazumi 的索引与字段**：`video_rule_index_core.dart` 新增**目录形态**（`[{name,version,…}]` → `<name>.json`）与 `normalizeVideoRuleSourceEntry`（`baseURL`/`searchURL`/`searchList`/`searchName`/`searchResult`/`chapterRoads`/`chapterResult`/`userAgent`/`usePost` → 本项目字段，`searchResult` 补 `@href`、末尾 `/text()` 去掉，幂等）；XPath 补 `contains(@attr,'v')` / `starts-with(@attr,'v')`；`resolveRuleUrl` 同主机同端口时按 baseUrl 的协议（Kazumi `normalizeEpisodeUrl` 同义）。⑥ **实测（真实数据）**：宿主机走 `VideoRuleIndexService.fetchIndex(kDefaultVideoRuleIndexUrl)` → `新增 13 / 更新 0 / 跳过 0 / 失败 0`，13 条真实规则入库；真机（`bili_test`，`adb install -r`，`adb reverse` + 本地 HTTP 镜像同一份索引）→ 同样 13 条，`naruto` 一次搜索的真实结果：正常 3（AGE 6 条 / DM84 3 条 / Fantuan 14 条）、无结果 3（7sefun / LMM / xzh 原本 403 记失败）、不支持 6（api 模式没有 `search.url`）、失败 2（mutefun / xzh 403）；**AGE 与 Fantuan 走完搜索 → 详情 → 选集 → 播放**（AGE《博人传》1461 集、Fantuan《火影忍者》3599 集，播放时截图有画面）。校园网 TLS 中间人对 `raw.githubusercontent.com` 的拦截、以及 Dart 不认平台 CA 的结论见坑 27 | `services/video_rule_index_service.dart`、`services/video_rule_index_core.dart`、`services/video_rule_service.dart`、`services/video_rule_html.dart`、`pages/video_rule_page.dart`、`pages/playlist_page.dart`、`test/video_rule_index_service_test.dart`、`test/video_rule_page_test.dart`、`test/video_rule_service_test.dart`、`docs/DEV_CONTEXT.md` |
+| v2.86.0 | **规则仓库自动同步 + 跨源自动切换（O2）+ P 批弹幕能力 + Q 批全屏抽屉 / 评论刷新 banner**。① **自动同步**：`VideoRuleIndexService.autoUpdateIfDue` —— 没填过 `video_rules:index_url` **完全不联网**；`index_last_sync` 距今不足 24 小时直接返回（`isVideoRuleIndexSyncDue`，未来时间算过期）；过期才 `fetchIndex`，沿用 O1 合并语义（**保留本地 enabled**），成功写同步时间、失败只 `debugPrint`、永不抛。挂在 `playlist_page` 启动的 **8 秒延迟块**（与内置包灌入同一个 `Timer`，dispose 取消）。规则页索引对话框显示「上次同步 / 未同步」，顶部补「填一次地址后，启动时会自动检查更新」。② **跨源切换**：`video_rule_service.dart` 新增纯函数 `normalizeEpisodeName`（全角 / 中文数字 / 装饰归一）、`episodeNumberOf`、`matchEpisode`（**归一相等 → 集号 → 包含**，匹配不到返回 null）与 `findAlternativeSources`（作品名逐源搜索 → 详情 → 找集；并发 2、总预算 8 秒、最多 2 条、永不抛）。播放页外部流恢复改为 **① 重嗅当前集 1 次 → ② 跨源（最多 2 个）→ ③ 终局错误**，总预算 20 秒；用 `_extRecoverStage` 记步数（重嗅成功但播放再报错仍继续跨源）；跨源起播**带当前 `positionMs`**，SnackBar「已自动切换到 X」，源面板显示新源名并新增「换源…」（名字 + 集数）。③ **测试**：三份测试文件追加 **20 条**（normalize / 三级匹配 / null / 搜索失败继续 / 预算用尽 / 最多 2 条；autoUpdate 无 URL、24h、过期、失败不写时间、保留 enabled；播放页跨源成功保留位置 / 跨源失败终局 / 换源面板）。`gate.sh --quick video_rule player_external` 通过 118 例。④ **内置默认仓库（同一批补齐）**：`kDefaultVideoRuleIndexUrl` = KazumiRules 的 `index.json`（依据 Kazumi `api_endpoints.dart` 的 `pluginShop` + `rules_repository_config.dart` 的 `catalogUri` / `ruleUri`，分支 `main`）；`seedDefaultIndexUrlIfNeeded` 首次启动写入并置 `video_rules:index_seeded`，**清空后不回填**；启动序列改成「内置包 → 播种 → 自动同步」串行；规则页对话框预填「已存值 → 默认仓库」并标「默认仓库」小字，页面顶部显示「内置 N 条 / 仓库 M 条 · 上次同步：…」。⑤ **认 Kazumi 的索引与字段**：`video_rule_index_core.dart` 新增**目录形态**（`[{name,version,…}]` → `<name>.json`）与 `normalizeVideoRuleSourceEntry`（`baseURL`/`searchURL`/`searchList`/`searchName`/`searchResult`/`chapterRoads`/`chapterResult`/`userAgent`/`usePost` → 本项目字段，`searchResult` 补 `@href`、末尾 `/text()` 去掉，幂等）；XPath 补 `contains(@attr,'v')` / `starts-with(@attr,'v')`；`resolveRuleUrl` 同主机同端口时按 baseUrl 的协议（Kazumi `normalizeEpisodeUrl` 同义）。⑥ **实测（真实数据）**：宿主机走 `VideoRuleIndexService.fetchIndex(kDefaultVideoRuleIndexUrl)` → `新增 13 / 更新 0 / 跳过 0 / 失败 0`，13 条真实规则入库；真机（`bili_test`，`adb install -r`，`adb reverse` + 本地 HTTP 镜像同一份索引）→ 同样 13 条，`naruto` 一次搜索的真实结果：正常 3（AGE 6 条 / DM84 3 条 / Fantuan 14 条）、无结果 3（7sefun / LMM / xzh 原本 403 记失败）、不支持 6（api 模式没有 `search.url`）、失败 2（mutefun / xzh 403）；**AGE 与 Fantuan 走完搜索 → 详情 → 选集 → 播放**（AGE《博人传》1461 集、Fantuan《火影忍者》3599 集，播放时截图有画面）。校园网 TLS 中间人对 `raw.githubusercontent.com` 的拦截、以及 Dart 不认平台 CA 的结论见坑 27。⑦ **同版 P / Q 批**：**P 批弹幕** —— `mergeDuplicateDanmaku` 同文合并（默认关，窗口 5s，保留原文 `xN` 与首条 mode/color/fontSize）、`playbackSpeed` 倍速联动（`followSpeed` 默认开）、`timeOffsetSec` 时间偏移（±180）、屏蔽词支持 `/正则/`（≤64 字符、非法降级字面量）、楼中楼预览默认 2 条 + 「展开其余 N 条回复 / 收起回复」；**Q 批全屏抽屉 + 评论刷新 banner** —— 全屏（横屏）下「评论 / 选集」改为右侧滑入抽屉（`_drawerOpen` / `_drawerTab`，宽 `min(0.9w, clamp(w/3,320,420))`、左侧圆角 `kRadiusLg`、遮罩点击关闭、返回键先关抽屉、视频继续播放；选集入口走「更多」→「选集」），`CommentListView` 已有数据时 `reset=true` 刷新失败保留旧列表 + 顶部可重试 banner（`_refreshError`），首次加载失败仍走整块错误态。新增测试 `danmaku_p_batch_test` / `player_fullscreen_drawer_test` / `comment_refresh_banner_test`，并在 `comment_block_flow_test` / `player_heat_curve_test` 各补一条 | `services/video_rule_index_service.dart`、`services/video_rule_index_core.dart`、`services/video_rule_service.dart`、`services/video_rule_html.dart`、`pages/video_rule_page.dart`、`pages/playlist_page.dart`、`pages/player_page.dart`、`widgets/comment_list.dart`、`widgets/danmaku_overlay.dart`、`widgets/danmaku_settings_sheet.dart`、`models/danmaku.dart`、`models/danmaku_settings.dart`、`models/danmaku_lanes.dart`、`test/video_rule_index_service_test.dart`、`test/video_rule_page_test.dart`、`test/video_rule_service_test.dart`、`test/danmaku_p_batch_test.dart`、`test/player_fullscreen_drawer_test.dart`、`test/comment_refresh_banner_test.dart`、`docs/DEV_CONTEXT.md` |
 | v2.85.0 | **视频规则源接通（N2）：搜索 → 选线路 / 集 → 播放 → 手动换源 / 换线路**。① **原生 HTML 解析**（`services/video_rule_html.dart`，纯 Dart、**不引 html 包**）：手写 tokenizer + 标签栈（实体解码 / void 与自闭合 / `p` `li` `tr` `td` `option` 等隐式闭合 / `script` `style` raw text 整段跳过 / 畸形输入就近闭合、永不抛），CSS 子集（tag / `*` / `#id` / `.class` / `[attr]` 与 `= ~= ^= $= *= \|=` / 后代与 `>` / 逗号分组）+ XPath 子集（`/` `//` `*` `[N]` `[last()]` `[@a]` `[@a='v']`）；求值层复用 `parseSelector` 的结果，支持 `@text/@html/@href/@src/@ownText/@textNodes/@all`、`.N` / `!N`、`||`、`&&`、`%%`、`@` 链式、`##正则##替换`。**伪类 / `contains()` / JSONPath / JS 一律静态判不支持**（`videoRuleSelectorProblem`），绝不「静默取空」。② **`services/video_rule_service.dart`**：`searchAll`（Dio **按字节抓**再走 `decodeTextBytes`，并发默认 4 / 单源 20s / 单源独立 try-catch / **永不抛**；`@keyword` URL 编码替换，没有占位符则追加 `keyword=`）、`loadDetail`（`chapters.roads` 出线路、每条线路内 `chapters.episodes` 出集；按 URL **去重保序**、空线路丢弃、名字重排「线路 N」；抓取失败与「解析不出线路」分开：后者 `ruleLikelyBroken`）、`resolveStream`（转调 N1 嗅探器）。纯函数 `applyRuleKeyword` / `resolveRuleUrl` / `dedupeRuleEpisodes` / `dedupeRuleRoads` 单独可测。③ **三个页面**：`rule_search_page.dart`（按源分组「源名 · N 条 · 状态」、可取消、离开即丢结果、复用 `search_history:keywords`；空态写「规则由你自己导入；本 App 不内置任何视频源」）、`rule_detail_page.dart`（线路 chips + 集列表；**点集才嗅探**，失败按 `timeout/cancelled/notFound/network` 给不同话）、`video_rule_page.dart`（列表 / 启停 / 删除二次确认 / 长按看 JSON / 剪贴板与文件导入；支持单个对象、数组与 `{"rules":[…]}`；同名 id 覆盖时**保留原 enabled**；跳过条目给原因）。④ **播放页 `ExternalStream` 分支**：跳过 B 站取流 / 分 P / 进度 / 历史 / 弹幕 / 雪碧图 / UP 主元数据，`setDataSource(url, format, headers, positionMs)` 直接播；`onCompleted` **自动连播下一集**（失败落错误态）；`onUrlExpired` / `onError` 用同一条规则**重嗅同一集一次**（成功 READY 后预算复位）；底栏只剩「倍速 / 源 · 线路」，面板列出本线路集 + 「重新解析本集」；非全屏下方用「源 + 集列表」替代评论区。**既有三条路径（网络 / 离线缓存 / 本地媒体）零行为变化**（5 格底栏断言与本地媒体用例照旧）。⑤ **合集页**：「本地缓存」卡下方加一张**同规格**「视频源 / 规则驱动的在线视频」通栏卡（同宽同高、不进同一个 Row —— 360dp 三列必然挤爆）。代价是列表头部高 ~113dp：`collection_page_test` / `collection_card_stats_test` / `collection_meta_render_test` 三个文件把测试视口从默认 800×600 改成手机比例 800×1400（**断言一条没改**，只是让「未分类」卡在懒建列表里仍被构建、可拖拽）；`watch_later_entry_test` 新增两条：视频源卡在本地缓存卡下方、同宽同高、点进去是规则搜索页。⑥ **实测（模拟器 `bili_test`，API 35，`adb install -r`，`adb reverse tcp:8080 tcp:8080`）**：宿主机 mock 站点（`/search` → `/detail` 两条线路共 4 集 → `/play/N` 的**媒体地址只写在 JS 的 `fetch()` 里** → `/media/epN.mp4` 真彩条视频）。规则从 SharedPreferences 直灌（`video_rules:list`）→ 搜索得到「N2 Mock 源 · 1 条 · 正常」→ 详情「共 2 条线路 · 4 集」→ 选线路 1 第 2 集：嗅探命中 `/media/ep2.mp4`（页面里没有 `<video>`，证明靠请求拦截）、起播可见画面→ 播完自动切第 2 集（日志 `外部流嗅探 … /play/2`）→ 回详情播第 1 集（8 秒彩条）并在 0:02 截图、拖动进度条 `seekTo 602ms` → 播完自动连播 → 切「线路 2」播第 3 集（`/play/3`、`ep3.mp4`、rgbtestsrc 画面）→ 底栏「源 · 线路」面板（「N2 Mock 源 · 线路 1 / 共 2 集 · 当前第 2 集 / 重新解析本集」）点集切回第 1 集成功。⑦ **实测踩到的两个外部问题（已写进坑 25）**：http 播放页会被 Android 明文策略拦（`ERR_CLEARTEXT_NOT_PERMITTED`，正式包不开 cleartext，规则源必须是 https）；mock 服务单线程时被嗅探掐断的半开连接挡住，起播要等 60 秒（改 `ThreadingTCPServer` 后正常）。测完已清掉 mock 规则 / `adb reverse` / 临时 debug manifest 的 cleartext 开关。 | `services/video_rule_html.dart`（新）、`services/video_rule_service.dart`（新）、`models/external_stream.dart`（新）、`pages/rule_search_page.dart`（新）、`pages/rule_detail_page.dart`（新）、`pages/video_rule_page.dart`（新）、`pages/player_page.dart`、`pages/playlist_page.dart`、`RuleStreamSnifferPlugin.kt`（主文档失败留痕）、`test/video_rule_service_test`（新）、`test/rule_search_page_test`（新）、`test/rule_detail_page_test`（新）、`test/video_rule_page_test`（新）、`test/player_external_stream_test`（新）、`test/watch_later_entry_test`、`docs/DEV_CONTEXT.md` |
 | v2.83.0 | **本地缓存视频：多选删除 + 删除提速（含未发布的 v2.82.0 旧数据修复）**。① **冷启动首次删除不再重扫整棵树**（用户报「每次删一个视频要加载很久」）：原生白名单是内存的，App 重启后为空，v2.81.0 的第一次删除会先 `scanTree` 全盘扫描（几百条缓存 = 上千次 query，实测 26 条就要 ~2.6 s）。现在 **页面进页面与每次删除前**把 `last_scan` 里每条的 `entryDirUri` / `groupDirUri` 经新通道方法 `seedAllowedDeleteUris` **一次性播种**（纯内存、去重、只收 `content://` 树内 URI、只服务同一棵树、上限 2000）；原生 `deleteEntries` 的「不在白名单就补扫」**保留兜底**并留 `触发补扫` 日志。实测冷启动后首次删除 **728 ms**（原生 435 ms），logcat 只有 `白名单播种 51 条`、无补扫。② **删除本身**：`deleteDirectories` 先 `pruneNestedTargets`（去重 + 去掉被上层目标覆盖的子目录，避免同文件删两次产生假失败），整组删成功后把子孙 URI 一并从白名单摘掉；`deleteTree` 每层**只 query 一次**（DOCUMENT_ID + MIME_TYPE + SIZE），`SIZE` 只累加文件、目录的 -1 不参与；失败逐条打码（`NO_WRITE_PERMISSION` / `NOT_SUPPORTED` / `PARTIAL` …）便于现场定位。③ **多选删除**：长按任一行进选择模式并选中该行（原长按底部菜单取消，单条删除仍走行尾 ⋮）；顶部「已选 N 项」+「全选/取消全选」，底部「取消 / 删除整组（M 个视频）/ 删除选中的 N 集」；组头复选框 = 选中该组全部分 P（删除仍按集列 `c_*`），「删除整组」传 avid 目录；确认弹窗写清「N 集 / M 个整组」与「释放空间 —（删完才知道）」「不可恢复」；**一次通道调用**传全部目录，部分失败按目录列出且不计入成功数，成功的立刻从列表摘掉并刷新 `last_scan`；选择模式下点行 = 切换勾选、**不播放**；删除期间只把目标行置灰 + 转圈（其它行照常可点，不整页锁死）。④ **v2.82.0（同批未发布）**：`bili_cache:last_scan` 加 `schema`（=2），旧数据（无版本号 / 条目缺删除入口）进页面**自动重扫一次**补齐，失败保留旧列表 + 顶部提示；⋮ **始终渲染**（没有可删目录时菜单里是「重新扫描以启用删除」），避免用户面对一个「没有删除按钮」的列表自己猜。⑤ **实机（模拟器 `bili_test`，API 35，`adb install -r`）**：夹具 = 真实 `96093419`（2 集）+ 24 个改过 bvid/avid/cid 的合成副本（共 26 条 / 174 MB）。冷启动播种 51 条 → 单集删除 728 ms 且释放 6309248 B；多选 3 集一次调用 `目标 3 个，成功 3，释放 18927744 字节`（1.3 s），三个 `c_*` 目录消失、其余 21 个 avid 目录不动；勾满整组后「删除整组」一次 `目标 21 个，成功 21，释放 156117773 字节`（6.6 s），`96093419` 与全部合成目录消失。**顺带实测出只读授权**：这台机器上 v2.80.0 留下的 SAF 授权确实只读，删除逐条回 `NO_WRITE_PERMISSION`（`Permission Denial ... requires MANAGE_DOCUMENTS`），重新选一次目录（授写）后立刻能删 —— 坑 24 的旧备注据此更正 | `BiliCachePlugin.kt`、`services/bili_cache_service.dart`、`pages/bili_cache_page.dart`、`test/bili_cache_service_test`、`test/bili_cache_page_test`、`docs/DEV_CONTEXT.md` |
 | v2.81.0 | **本地缓存视频的删除（单集 / 整组，递归删干净）**。① **原生 `BiliCachePlugin`**：`pickDir` 同时要 `FLAG_GRANT_WRITE_URI_PERMISSION` 并持久化 `READ\|WRITE`（SAF 的写权限只能在选目录那一刻一起拿）；`scan` 每条多回 `entryDirUri`（`c_<cid>`）与 `groupDirUri`（avid，条目就长在授权根上时不给），并把这两个目录记进**扫描白名单** `allowedDeleteUris`；新增 `deleteEntries(dirUris)`：**先递归删子项、再删目录**（深度 ≤4、单目录 ≤3000 个文档，超限回 `PARTIAL`）、`COLUMN_SIZE` **先取后删**算释放量（拿不到按 0）、白名单为空时（App 重启后页面用的是 `last_scan`）**先重扫补建**再核一遍才删；错误码 `NO_WRITE_PERMISSION` / `NOT_ALLOWED` / `NOT_SUPPORTED` / `PARTIAL` / `DELETE_FAILED`。② **`services/bili_cache_service.dart`**：模型加 `entryDirUri` / `groupDirUri`（可空 → 老 `last_scan` 隐藏删除入口，条目照常能播），`deleteEntry` / `deleteGroup` / `deleteDirs`，纯函数 `remainingAfterDelete`（整组按 `groupDirUri` + 目录前缀兜底，祖先删了但自己没 `groupDirUri` 的条目也要摘），`applyDelete` 统一做「算剩余列表 + 刷新 `last_scan`」（删完不写缓存，切页回来又冒出来）；`NO_WRITE_PERMISSION` 映射成「这个目录当初只授了只读权限，请重新选择目录（会请求写入权限）」。③ **页面**：分 P 行 ⋮「删除这一集」、组头 ⋮「删除整个视频」（单 P 的组头两个都有），二次确认把范围写死 —— 单集列 `video.m4s / audio.m4s / entry.json / danmaku.xml`，整组写「全部分 P（共 N 集）… 不可恢复」；删除中该行右侧转圈 + 顶部细进度条 + 选目录/重扫置灰；成功 SnackBar「已删除 N 集，释放 X MB」（删空追加「目录已清空」），失败**逐条列原因且不计入成功数**，`NO_WRITE_PERMISSION` 不当成已删除。**故意不做「清空全部」**（一次误触就是几百集，代价太大）。④ **实机（模拟器 `bili_test`，API 35，`adb install -r`）**：真实夹具 `96093419`（`c_164041745` / `c_299371290` 两个 `c_` 目录）→ 单集删除后 `adb shell ls` 只剩 `c_164041745`（`c_299371290` 整个目录连同 `80/`、两个 m4s、`entry.json`、`danmaku.xml` 全没了），`last_scan` 同步成 1 条、`am force-stop` 重开不再出现；整组删除后 `ls /sdcard/Download/amoTV` 为空（`96093419/` 整个消失）；SnackBar 实测「已删除 1 集，释放 22.5 MB」。**旧只读授权的失败路径未能复现** —— 这台机器上 v2.80.0 留下的「只授读」的持久化授权实际带写，删除直接成功了；该分支由 service/page 单测覆盖，代码按最坏情况处理（抛 `SecurityException` 就回 `NO_WRITE_PERMISSION`），见坑 24 的实测备注 | `BiliCachePlugin.kt`、`services/bili_cache_service.dart`、`pages/bili_cache_page.dart`、`test/bili_cache_parse_test`、`test/bili_cache_service_test`、`test/bili_cache_page_test`、`docs/DEV_CONTEXT.md` |

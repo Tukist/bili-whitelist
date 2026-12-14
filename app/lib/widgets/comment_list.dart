@@ -129,6 +129,10 @@ const Key kCommentSortNewestKey = Key('comment-sort-newest');
 /// 切换后浮层提示的锚点（测试用；仅短暂存在）。
 const Key kCommentSortHintKey = Key('comment-sort-hint');
 
+/// 刷新失败但保留旧数据时，列表顶部的可重试 banner 与它的「重试」按钮。
+const Key kCommentRefreshBannerKey = ValueKey('comment-refresh-banner');
+const Key kCommentRefreshRetryKey = ValueKey('comment-refresh-retry');
+
 // ---------------------------------------------------------------------------
 // 发表评论 / 回复（v2.42.0+）：入口行 + 底部弹层
 // ---------------------------------------------------------------------------
@@ -417,6 +421,11 @@ class _CommentListViewState extends State<CommentListView> {
   String? _error;
   bool _errorRetry = true;
 
+  /// 已有数据时「刷新第一页」失败的提示（Q 批：保留旧数据 + 顶部可重试 banner）。
+  /// null = 无刷新失败；只有列表里确实有内容时失败才写这里（首次加载失败仍走
+  /// [_error] 整块错误态）。刷新成功后清空。
+  String? _refreshError;
+
   // 主评论列表
   final List<CommentReply> _pinned = []; // 置顶
   final List<CommentReply> _roots = []; // 普通根评论
@@ -517,6 +526,7 @@ class _CommentListViewState extends State<CommentListView> {
     setState(() {
       _loading = true;
       _error = null;
+      _refreshError = null;
       _errorRetry = true;
       _pinned.clear();
       _roots.clear();
@@ -572,9 +582,16 @@ class _CommentListViewState extends State<CommentListView> {
     if (!reset) {
       if (_loading || _loadingMore || _isEnd || _roots.isEmpty) return;
     }
+    // 已有数据时 refresh（reset=true）失败：不清旧列表，只挂顶部可重试 banner
+    // （Q 批）。首次加载（列表为空）失败仍走整块错误态 [_error]，行为不变。
+    final hadData = _pinned.isNotEmpty || _roots.isNotEmpty;
     if (reset) {
       setState(() {
-        _loading = true;
+        // 已有数据：加载期间保留旧列表（不切整块转圈），成功后再整体替换。
+        if (!hadData) {
+          _loading = true;
+          _refreshError = null;
+        }
         _error = null;
       });
     } else {
@@ -597,6 +614,8 @@ class _CommentListViewState extends State<CommentListView> {
         if (reset) {
           _batchStart = 0;
           _entranceLedger.clear();
+          _refreshError = null;
+          _error = null;
         } else {
           _batchStart = _roots.length;
         }
@@ -646,13 +665,15 @@ class _CommentListViewState extends State<CommentListView> {
         debugPrint('[comment_list] 首屏样本: ${samples.join(' || ')}');
       }
     } on BiliApiException catch (e) {
-      _onLoadMainError(e.message, reset: reset, code: e.code);
+      _onLoadMainError(e.message, reset: reset, code: e.code, hadData: hadData);
     } on DioException {
-      _onLoadMainError('网络请求失败，请检查网络后重试', reset: reset);
+      _onLoadMainError('网络请求失败，请检查网络后重试',
+          reset: reset, hadData: hadData);
     }
   }
 
-  void _onLoadMainError(String message, {required bool reset, int? code}) {
+  void _onLoadMainError(String message,
+      {required bool reset, int? code, bool hadData = false}) {
     if (!mounted) return;
     // 12002：主评论**读得到**（错误是另有原因），但它说明这个评论区关了 →
     // 把发表入口置灰（见 _canCompose）。放在这里而不是只放在 addComment 的
@@ -660,9 +681,22 @@ class _CommentListViewState extends State<CommentListView> {
     // "已关闭"比让他们自己撞一次墙好。
     final closed = code == BiliApi.kCommentClosedCode;
     if (reset) {
+      // 已有数据时刷新失败：旧列表原样保留，顶部挂一条可重试 banner。
+      if (hadData) {
+        setState(() {
+          _loading = false;
+          _loadingMore = false;
+          _error = null;
+          _refreshError = message;
+          if (closed) _commentClosed = true;
+        });
+        return;
+      }
+      // 首次加载失败（没有数据可保留）：维持整块错误态 + 重试。
       setState(() {
         _loading = false;
         _error = message;
+        _refreshError = null;
         if (closed) _commentClosed = true;
       });
       return;
@@ -1424,6 +1458,8 @@ class _CommentListViewState extends State<CommentListView> {
     final rootCount = _roots.length;
     final headerCount = widget.showCountHeader ? 1 : 0;
     final headerSlot = hasHeader ? 1 : 0;
+    // 刷新失败 banner（Q 批）：null/无失败时不占槽位 → 渲染树逐节点不变
+    final refreshBannerCount = _refreshError != null ? 1 : 0;
     // 发表入口行（v2.42.0+）：默认关时恒为 0 → 下标与渲染树逐节点不变
     final composeCount = widget.enableCompose ? 1 : 0;
     // 「常驻可见」的固定槽位：区头 + 发表入口（都排在置顶/根评论之前）
@@ -1453,7 +1489,12 @@ class _CommentListViewState extends State<CommentListView> {
           padding: const EdgeInsets.fromLTRB(kPagePadH, 0, kPagePadH, kSpace12),
           itemCount: onlyHeaderAndState
               ? headerSlot + composeCount + 1 // 头 + 入口行 + 一块状态
-              : headerSlot + fixedSlots + pinnedCount + rootCount + 1, // +1 脚部
+              : headerSlot +
+                  refreshBannerCount +
+                  fixedSlots +
+                  pinnedCount +
+                  rootCount +
+                  1, // +1 脚部
           itemBuilder: (context, index) {
             if (hasHeader) {
               if (index == 0) return pageHeader;
@@ -1467,7 +1508,12 @@ class _CommentListViewState extends State<CommentListView> {
               }
             }
             // 去掉自定义头占用的下标（没有头时 headerSlot == 0，下标不变）
-            final at = index - headerSlot;
+            var at = index - headerSlot;
+            // 刷新失败 banner 挂在评论区最上方（自定义头之后、区头之前）
+            if (refreshBannerCount > 0 && at == 0) {
+              return _buildRefreshErrorBanner();
+            }
+            at -= refreshBannerCount;
             if (headerCount > 0 && at == 0) {
               return _buildCountHeader();
             }
@@ -1683,6 +1729,50 @@ class _CommentListViewState extends State<CommentListView> {
                   : kInkGray50,
             ),
           ),
+        ),
+      ),
+    );
+  }
+
+  /// 刷新失败但旧评论仍保留时，列表顶部的可重试提示条（Q 批）。
+  ///
+  /// 底色用错误色的浅稀释（仍走 [kError] token，不写颜色字面量），点「重试」
+  /// 重新拉第一页：成功 → [_refreshError] 清空、banner 消失；再失败 → banner
+  /// 仍在。首次加载失败（列表没有内容）仍然走整块 [AppErrorView]。
+  Widget _buildRefreshErrorBanner() {
+    return Padding(
+      key: kCommentRefreshBannerKey,
+      padding: const EdgeInsets.only(top: kSpace8, bottom: kListGap),
+      child: Container(
+        padding: const EdgeInsets.symmetric(
+            horizontal: kSpace12, vertical: kSpace4),
+        decoration: BoxDecoration(
+          color: kError.withValues(alpha: 0.10),
+          borderRadius: BorderRadius.circular(kRadiusMd),
+          border: Border.all(color: kError.withValues(alpha: 0.35)),
+        ),
+        child: Row(
+          children: [
+            Icon(Icons.error_outline, size: 16, color: kError),
+            const SizedBox(width: kSpace8),
+            Expanded(
+              child: Text(
+                '刷新失败，已保留当前内容',
+                style: kTypeBodyS.copyWith(color: kError),
+              ),
+            ),
+            TextButton(
+              key: kCommentRefreshRetryKey,
+              onPressed: () => _loadMain(reset: true),
+              style: TextButton.styleFrom(
+                foregroundColor: kError,
+                minimumSize: const Size(44, 32),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                padding: const EdgeInsets.symmetric(horizontal: kSpace8),
+              ),
+              child: const Text('重试'),
+            ),
+          ],
         ),
       ),
     );
@@ -2203,12 +2293,18 @@ class _ReplyAffordance extends StatelessWidget {
   }
 }
 
-/// 楼中楼预览块（缩进小字，至多 3 条；仅收起状态显示）。
+/// 楼中楼预览块（缩进小字；仅收起状态显示）。
+///
+/// 折叠（P 批）：默认只显示前 [kCommentPreviewCollapsedCount]（2）条，多于
+/// 2 条时在下面加一行「展开其余 N 条回复」胶囊按钮（[AnimatedSize] + 箭头
+/// 旋转）；点开后显示全部预览，再点「收起回复」回到 2 条。**只折叠本地
+/// 预览数据**，不触发任何网络请求（完整楼中楼展开是另一条路，见
+/// [_CommentRootTile.onToggle]）。
 ///
 /// 块化（P0 批次 B）：预览也是「楼中楼」，走 [AppBlockVariant.reply]
 /// （冷底 + 左竖条，一眼看出是挂靠关系）；**缩进比真回复浅一档**
 /// （[kSpace8] vs [kSpace12]）——预览还没展开，不该和正式楼层齐平。
-class _PreviewBlock extends StatelessWidget {
+class _PreviewBlock extends StatefulWidget {
   final List<CommentReply> previews;
 
   /// 头像点击（进作者个人主页；mid 无效时头像不挂手势）。
@@ -2220,48 +2316,124 @@ class _PreviewBlock extends StatelessWidget {
   });
 
   @override
+  State<_PreviewBlock> createState() => _PreviewBlockState();
+}
+
+/// 预览折叠时默认显示的条数（多于该数才出现展开/收起按钮）。
+const int kCommentPreviewCollapsedCount = 2;
+
+class _PreviewBlockState extends State<_PreviewBlock> {
+  bool _expanded = false;
+
+  @override
   Widget build(BuildContext context) {
+    final previews = widget.previews;
+    final collapsible = previews.length > kCommentPreviewCollapsedCount;
+    final shown = (_expanded || !collapsible)
+        ? previews
+        : previews.take(kCommentPreviewCollapsedCount).toList();
+    final primary = Theme.of(context).colorScheme.primary;
     return AppBlock(
       variant: AppBlockVariant.reply,
       margin: const EdgeInsets.only(left: kSpace8),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
-        spacing: 6,
         children: [
-          for (final p in previews.take(3))
-            Row(
+          AnimatedSize(
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topCenter,
+            child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: 6,
               children: [
-                _Avatar(
-                  url: p.avatar,
-                  size: 18,
-                  tapAlign: Alignment.topLeft,
-                  onTap: p.canOpenProfile ? () => onAvatarTap(p) : null,
-                ),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        p.uname.isEmpty ? '匿名用户' : p.uname,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: kInkGray70,
-                        ),
-                      ),
-                      Text(
-                        p.message,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 13, height: 1.35),
-                      ),
-                    ],
-                  ),
-                ),
+                for (final p in shown) _buildPreviewRow(p),
               ],
             ),
+          ),
+          if (collapsible)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: _buildToggleCapsule(
+                primary: primary,
+                remaining: previews.length - kCommentPreviewCollapsedCount,
+              ),
+            ),
         ],
+      ),
+    );
+  }
+
+  /// 单条预览行（头像 + 用户名 + 正文至多 2 行）。
+  Widget _buildPreviewRow(CommentReply p) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _Avatar(
+          url: p.avatar,
+          size: 18,
+          tapAlign: Alignment.topLeft,
+          onTap: p.canOpenProfile ? () => widget.onAvatarTap(p) : null,
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                p.uname.isEmpty ? '匿名用户' : p.uname,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: kInkGray70,
+                ),
+              ),
+              Text(
+                p.message,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 13, height: 1.35),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 展开/收起胶囊按钮（箭头随展开状态旋转 180°）。
+  Widget _buildToggleCapsule({
+    required Color primary,
+    required int remaining,
+  }) {
+    return InkWell(
+      onTap: () => setState(() => _expanded = !_expanded),
+      borderRadius: BorderRadius.circular(999),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        decoration: BoxDecoration(
+          color: kPaperCool,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: kRule, width: 1),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              _expanded ? '收起回复' : '展开其余 $remaining 条回复',
+              style: TextStyle(
+                fontSize: 12,
+                color: primary,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+            AnimatedRotation(
+              turns: _expanded ? 0.5 : 0,
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              child: Icon(Icons.keyboard_arrow_down, size: 16, color: primary),
+            ),
+          ],
+        ),
       ),
     );
   }

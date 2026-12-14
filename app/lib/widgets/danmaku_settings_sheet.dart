@@ -16,6 +16,15 @@ import '../theme/app_tokens.dart';
 const TextStyle _kSectionTitleStyle =
     TextStyle(color: kPlayerOnDim, fontSize: 12);
 
+/// 时间偏移展示文案：0 → 已同步；正数 → 延后 MM:SS；负数 → 提前 MM:SS。
+String _offsetLabel(double sec) {
+  if (sec == 0) return '已同步';
+  final abs = sec.abs().round();
+  final mm = (abs ~/ 60).toString().padLeft(2, '0');
+  final ss = (abs % 60).toString().padLeft(2, '0');
+  return sec > 0 ? '延后 $mm:$ss' : '提前 $mm:$ss';
+}
+
 class DanmakuSettingsSheet extends StatefulWidget {
   /// 当前设置（父层持有的值，作为编辑起点）。
   final DanmakuSettings initial;
@@ -129,11 +138,34 @@ class _DanmakuSettingsSheetState extends State<DanmakuSettingsSheet> {
               value: _s.heatCurve,
               onChanged: (v) => _set(_s.copyWith(heatCurve: v)),
             ),
+            SwitchListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              activeTrackColor: kPlayerOn,
+              title: const Text('合并相同弹幕',
+                  style: TextStyle(color: kPlayerOn, fontSize: 15)),
+              subtitle: const Text('短时间内相同内容合并为「原文 xN」（默认关闭）',
+                  style: TextStyle(color: kPlayerOff, fontSize: 12)),
+              value: _s.dedup,
+              onChanged: (v) => _set(_s.copyWith(dedup: v)),
+            ),
+            SwitchListTile(
+              dense: true,
+              contentPadding: EdgeInsets.zero,
+              activeTrackColor: kPlayerOn,
+              title: const Text('跟随倍速',
+                  style: TextStyle(color: kPlayerOn, fontSize: 15)),
+              subtitle: const Text('弹幕滚动速度随播放倍速变化（默认开启）',
+                  style: TextStyle(color: kPlayerOff, fontSize: 12)),
+              value: _s.followSpeed,
+              onChanged: (v) => _set(_s.copyWith(followSpeed: v)),
+            ),
             const Divider(height: 12),
             // ---- 屏蔽关键词 ----
             const Text('屏蔽关键词', style: _kSectionTitleStyle),
             const SizedBox(height: 2),
-            const Text('弹幕文本包含任一关键词即不显示（空词自动忽略）',
+            const Text('弹幕文本包含任一关键词即不显示（空词自动忽略）；'
+                r'用 / / 包裹正则表达式（如 /^[0-9]+$/）',
                 style: TextStyle(color: kPlayerOff, fontSize: 11)),
             const SizedBox(height: 8),
             if (_s.blockWords.isEmpty)
@@ -210,6 +242,48 @@ class _DanmakuSettingsSheetState extends State<DanmakuSettingsSheet> {
             const SizedBox(height: 2),
             const Text('弹幕只在屏幕上方 N% 高度内滚动，防飘到画面中下部妨碍观感'
                 '（100% = 默认全屏带），设置自动保存',
+                style: TextStyle(color: kPlayerRule, fontSize: 11)),
+            const Divider(height: 20),
+            // ---- 时间校准（P 批）----
+            Row(
+              children: [
+                const Text('时间校准', style: _kSectionTitleStyle),
+                const Spacer(),
+                Text(_offsetLabel(_s.timeOffsetSec),
+                    style: const TextStyle(
+                        color: kPlayerOnDim,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600)),
+                const SizedBox(width: 4),
+                TextButton(
+                  onPressed: _s.timeOffsetSec == 0
+                      ? null
+                      : () => _set(_s.copyWith(timeOffsetSec: 0)),
+                  style: TextButton.styleFrom(
+                    foregroundColor: kPlayerOn,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: const Size(0, 30),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: const Text('恢复同步', style: TextStyle(fontSize: 12)),
+                ),
+              ],
+            ),
+            Slider(
+              value: _s.timeOffsetSec,
+              min: -kDanmakuTimeOffsetMax,
+              max: kDanmakuTimeOffsetMax,
+              divisions: (kDanmakuTimeOffsetMax * 2 / kDanmakuTimeOffsetStep).round(),
+              activeColor: kPlayerOn,
+              inactiveColor: kPlayerRule,
+              label: _offsetLabel(_s.timeOffsetSec),
+              onChanged: (v) => _set(_s.copyWith(
+                timeOffsetSec:
+                    (v / kDanmakuTimeOffsetStep).round() * kDanmakuTimeOffsetStep,
+              )),
+            ),
+            const SizedBox(height: 2),
+            const Text('正数 = 弹幕延后出现，负数 = 提前（±180 秒，步进 10 秒），设置自动保存',
                 style: TextStyle(color: kPlayerRule, fontSize: 11)),
             const Divider(height: 20),
             // ---- 透明度 ----

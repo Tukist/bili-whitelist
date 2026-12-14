@@ -61,7 +61,6 @@ import '../widgets/expandable_text.dart';
 import '../widgets/floating_player_window.dart';
 import '../widgets/heat_curve_bar.dart';
 import '../widgets/upowner_badge.dart';
-import 'comment_page.dart';
 import 'login_page.dart';
 import 'upowner_page.dart';
 
@@ -1111,8 +1110,9 @@ void debugResetToViewCacheForTest() {
 ///   间自由切换，见 [_toggleFullscreen]/[_PlayerPageState.build]）；离开播放
 ///   页恢复系统方向。
 ///   控制层「评论」按钮：非全屏（竖屏/横屏置顶）= 滚动定位到评论区，
-///   横屏全屏 = 打开独立评论页（原行为）。全屏（横屏）保持整屏播放布局
-///   （无下方内容区）。
+///   横屏全屏 = 打开右侧抽屉的「评论」页签（Q 批；抽屉复用
+///   [CommentListView]，与「选集」页签共用同一个抽屉）。全屏（横屏）保持
+///   整屏播放布局（无下方内容区）。
 /// - 播放错误自动续播（v2.17.14+，onUrlExpired）：原生把**可自动恢复**的数据源错误
 ///   （流 URL 过期 403/404/410/429/5xx + 瞬时网络错误：连不上/超时/断连/解析失败，
 ///   即 media3 的 2001 `ERROR_CODE_IO_NETWORK_CONNECTION_FAILED` 与 2002
@@ -1460,6 +1460,16 @@ enum _MoreAction {
   pip,
 }
 
+/// 全屏右侧抽屉的两个页签（Q 批）。
+///
+/// 全屏（横屏）下「评论 / 选集」不再 push 独立页 / 弹 BottomSheet，而是共用
+/// 同一个从右侧滑入的抽屉：评论按钮打开 [comments]，更多 → 选集打开
+/// [episodes]。两个页签在抽屉顶栏可随时切换。
+enum _FullscreenDrawerTab {
+  episodes,
+  comments,
+}
+
 /// 外部本地媒体（v2.80.0）：本地缓存视频（B 站客户端下载的 `video.m4s` /
 /// `audio.m4s`）直接播放。
 ///
@@ -1602,7 +1612,7 @@ class PlayerPage extends StatefulWidget {
 }
 
 class _PlayerPageState extends State<PlayerPage>
-    with RouteAware, SingleTickerProviderStateMixin, WidgetsBindingObserver {
+    with RouteAware, TickerProviderStateMixin, WidgetsBindingObserver {
   /// 当前播放的视频（initState 初始化为 _video；内部换源（[playVideo]）后
   /// 更新为被换视频）。标题/取流/弹幕/下载/历史/评论等一律以 [_video] 为准
   /// ——换源后仍引用 _video 会把旧视频记进历史/进度、下载与评论串到旧视频
@@ -1822,6 +1832,29 @@ class _PlayerPageState extends State<PlayerPage>
   bool _controlsVisible = true;
   bool _fullscreen = false;
   bool _dragging = false;
+
+  // 全屏右侧抽屉（Q 批：选集 / 评论共用）
+  // ---------------------------------------------------------------------
+  // 只有全屏（横屏）态使用；非全屏（竖屏 / 横屏置顶）仍走原来的内嵌评论区与
+  // 更多 → 选集弹层，布局一个像素都不变。
+  // _drawerOpen 管「是否打开」（决定是否构建/是否吃返回键）；动画由
+  // _drawerCtl 驱动（250ms 滑入滑出，关闭动画播完才移出树）。
+  bool _drawerOpen = false;
+  _FullscreenDrawerTab _drawerTab = _FullscreenDrawerTab.comments;
+
+  /// 评论页签是否已经访问过：懒建 CommentListView（开选集页签时不白白发评论
+  /// 请求），访问过之后用 IndexedStack 保留列表状态，来回切页签不重拉。
+  bool _drawerCommentsVisited = false;
+
+  late final AnimationController _drawerCtl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 250),
+  );
+
+  late final Animation<Offset> _drawerSlide = Tween<Offset>(
+    begin: const Offset(1, 0),
+    end: Offset.zero,
+  ).animate(CurvedAnimation(parent: _drawerCtl, curve: kCurveOut));
 
   // 进度条拖动预览（缩略图 + 时间浮层）
   // ---------------------------------------------------------------------
@@ -2500,7 +2533,15 @@ class _PlayerPageState extends State<PlayerPage>
   List<Danmaku> _danmaku = const [];
 
   /// 弹幕缓存（cid → 全量列表）：切集后同 cid 再开秒显示，不重复请求。
+  /// **始终存原始列表**（同文合并只在渲染侧做，热度曲线也读这里）。
   final Map<int, List<Danmaku>> _danmakuCache = {};
+
+  /// 按给定设置生成渲染层弹幕列表：开启「合并相同弹幕」走
+  /// [mergeDuplicateDanmaku]，否则原样返回（保持老观感且不额外拷贝）。
+  List<Danmaku> _displayDanmakuFor(List<Danmaku> raw, DanmakuSettings s) {
+    if (!s.dedup || raw.isEmpty) return raw;
+    return mergeDuplicateDanmaku(raw);
+  }
 
   /// 正在拉取的 cid 集合（v2.61.0+）：弹幕层与热度曲线共用同一份数据，
   /// 两边同时触发时只发一次请求（否则一个页面会打两次 list.so）。
@@ -2952,6 +2993,7 @@ class _PlayerPageState extends State<PlayerPage>
     // 中途开启动效会从半个动画开始。
     _infoBlockCtl.forward();
     _infoBlockCtl.addStatusListener(_onInfoBlockCtlStatus);
+    _drawerCtl.addStatusListener(_onDrawerCtlStatus);
     // 封面占位层兜底：cover 为空时整层不构建，也就不必排计时器。
     if (_video.cover.isNotEmpty) {
       _coverFallbackTimer = Timer(
@@ -2963,6 +3005,14 @@ class _PlayerPageState extends State<PlayerPage>
     // （不订阅很重要：不支持时那条 EventChannel 在生产/测试里都可能没人应答）。
     unawaited(_refreshPipSupport());
     _init();
+  }
+
+  /// 抽屉关闭动画播完 → 触发一次重建，把抽屉从树里移走（status 回调本身
+  /// 不重建 AnimatedBuilder 之外的树）。
+  void _onDrawerCtlStatus(AnimationStatus status) {
+    if (status == AnimationStatus.dismissed && mounted) {
+      setState(() {});
+    }
   }
 
   /// 补场动画播完 → 卸掉包裹层（只置一次标志，幂等）。
@@ -3020,6 +3070,8 @@ class _PlayerPageState extends State<PlayerPage>
     // 在状态销毁时断言「ticker 不能还在跑」，正是靠这里 stop。
     _infoBlockCtl.removeStatusListener(_onInfoBlockCtlStatus);
     _infoBlockCtl.dispose();
+    _drawerCtl.removeStatusListener(_onDrawerCtlStatus);
+    _drawerCtl.dispose();
     // 拖动预览：释放 LRU 里的雪碧图（原生像素内存）+ 让在途请求作废
     _videoShot?.dispose();
     _player?.dispose();
@@ -6929,7 +6981,13 @@ class _PlayerPageState extends State<PlayerPage>
     if (!mounted || action == null) return;
     switch (action) {
       case _MoreAction.episodes:
-        await _showEpisodeSheet();
+        // Q 批：全屏下选集进右侧抽屉的「选集」页签；非全屏保持原来的
+        // 选集 BottomSheet（竖屏 / 横屏置顶布局不变）。
+        if (_fullscreen) {
+          _openFullscreenDrawer(_FullscreenDrawerTab.episodes);
+        } else {
+          await _showEpisodeSheet();
+        }
       case _MoreAction.listen:
         await _toggleListenMode();
       case _MoreAction.subtitles:
@@ -7595,10 +7653,11 @@ class _PlayerPageState extends State<PlayerPage>
   /// 评论按钮行为（v2.17.0+ 竖屏布局重构 / v2.17.17 横屏置顶共用 /
   /// v2.17.1+ 链接跳转语义）：
   ///
-  /// - **横屏全屏（_fullscreen=true）**：push 独立 [CommentPage]（全屏下无
-  ///   内嵌评论区；本页在 C 下面照常出声 = 边看边评）。C 内点视频链接 →
-  ///   C 先 pop 自己回本页，再由本页 [openVideoInNewPlayer] push 新播放页
-  ///   （push 前显式暂停本页防双音轨）；返回本页 → [didPopNext] 恢复续播。
+  /// - **横屏全屏（_fullscreen=true）**：打开右侧抽屉的「评论」页签（Q 批，
+  ///   借鉴 Kazumi 的侧边抽屉；不再 push 独立 [CommentPage]）。抽屉复用
+  ///   [CommentListView]，视频继续播放不暂停；返回键先关抽屉再退全屏。
+  ///   独立 [CommentPage] 本身保留（其它入口 / 既有测试仍可用），只是全屏
+  ///   下不从这里走。
   /// - **非全屏（竖屏置顶 / 横屏置顶）**：评论区已内嵌在视频下方内容区，
   ///   点按即「滚动定位到评论区」——用 [Scrollable.ensureVisible] 平滑滚动
   ///   使列表顶「评论 N」区头贴到内容区顶（锚点 [_commentCountHeaderKey]）；
@@ -7609,17 +7668,7 @@ class _PlayerPageState extends State<PlayerPage>
     debugPrint('[player_page] 评论按钮 _fullscreen=$_fullscreen '
         'bvid=${_video.bvid} epId=${_video.epId}');
     if (_fullscreen) {
-      Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => CommentPage(
-            video: _video,
-            // 独立评论页 C 内点视频链接 → C pop 自己后本方法 push 新播放页
-            // （不开新页时 C 已关，保持现状即可）。路由不带 'player' 名 →
-            // C 未命名 'player' 且不触发暂停 → 本页边看边评照常播放。
-            onNavigateToVideo: openVideoInNewPlayer,
-          ),
-        ),
-      );
+      _openFullscreenDrawer(_FullscreenDrawerTab.comments);
       return;
     }
     final headerCtx = _commentCountHeaderKey.currentContext;
@@ -7848,7 +7897,16 @@ class _PlayerPageState extends State<PlayerPage>
         initial: _danmakuSettings,
         onChanged: (s) {
           final heatWas = _danmakuSettings.heatCurve;
-          setState(() => _danmakuSettings = s);
+          final dedupWas = _danmakuSettings.dedup;
+          setState(() {
+            _danmakuSettings = s;
+            // 同文合并开关变化：按缓存原始数据重算渲染列表（其它字段变化
+            // 不动列表身份，由 overlay 的 settings 分支自行清屏重载）
+            if (s.dedup != dedupWas && _danmakuEnabled) {
+              final raw = _danmakuCache[_currentCid];
+              if (raw != null) _danmaku = _displayDanmakuFor(raw, s);
+            }
+          });
           // 持久化（fire-and-forget：失败静默，下次进页读不到用默认）
           DanmakuSettingsStore.instance.save(s);
           // 热度曲线开关变化（v2.61.0+）：关 → 立刻不画；开 → 数据已缓存就
@@ -7880,7 +7938,10 @@ class _PlayerPageState extends State<PlayerPage>
     final cached = _danmakuCache[cid];
     if (cached != null) {
       debugPrint('[player_page] 弹幕缓存命中 cid=$cid ${cached.length} 条');
-      if (mounted) setState(() => _danmaku = cached);
+      if (mounted) {
+        setState(() =>
+            _danmaku = _displayDanmakuFor(cached, _danmakuSettings));
+      }
       _rebuildHeatCurve();
       return;
     }
@@ -7902,8 +7963,10 @@ class _PlayerPageState extends State<PlayerPage>
     debugPrint('[player_page] 弹幕拉取完成 cid=$cid ${list.length} 条'
         ' enabled=$_danmakuEnabled heat=$_heatCurveEnabled');
     setState(() {
-      // 仅开关仍开启时挂载渲染数据（用户期间已关闭则保持空）
-      _danmaku = _danmakuEnabled ? list : const [];
+      // 仅开关仍开启时挂载渲染数据（用户期间已关闭则保持空）；
+      // 缓存里是原始列表，渲染列表按当前设置决定是否同文合并
+      _danmaku =
+          _danmakuEnabled ? _displayDanmakuFor(list, _danmakuSettings) : const [];
     });
     if (list.isEmpty && _danmakuEnabled) {
       _showSnack('该视频暂无弹幕');
@@ -9513,8 +9576,16 @@ class _PlayerPageState extends State<PlayerPage>
   Future<void> _toggleFullscreen() async {
     debugPrint('[player_page] _toggleFullscreen called, full=$_fullscreen');
     final full = !_fullscreen;
+    // 切全屏态时抽屉一律收起（Q 批）：全屏抽屉只在全屏里存在，退出全屏
+    // 立刻清掉（不做关闭动画，别让旧抽屉盖住竖屏内容）。
+    if (_drawerOpen || !_drawerCtl.isDismissed) {
+      _drawerCtl.stop();
+      _drawerCtl.value = 0;
+    }
     setState(() {
       _fullscreen = full;
+      _drawerOpen = false;
+      _drawerCommentsVisited = false;
       // 全屏没有下方内容区（评论区不在树里），收起态在两个方向上来回切都
       // 没有意义——退出全屏时评论区是从头重建的，信息块也一并复位成展开，
       // 免得出现「列表停在顶部、标题却是收起」的错位。
@@ -9553,12 +9624,17 @@ class _PlayerPageState extends State<PlayerPage>
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   }
 
-  /// 返回（顶栏箭头 / 系统返回键共用语义，v2.17.17）：
+  /// 返回（顶栏箭头 / 系统返回键共用语义，v2.17.17；Q 批加全屏抽屉）：
+  /// - 全屏且右侧抽屉开着：**先关抽屉**（回到全屏控制层），不退出全屏；
   /// - 全屏中：**先退出全屏**回到当前方向的「置顶 + 评论」布局（设备横放 →
   ///   横屏置顶+评论）——与全屏退出按钮一致，不再直接整页离开；
   /// - 非全屏：离开播放页（dispose 恢复系统方向）。
   void _handleBack() {
     if (_fullscreen) {
+      if (_drawerOpen) {
+        _closeFullscreenDrawer();
+        return;
+      }
       _toggleFullscreen();
       return;
     }
@@ -9684,12 +9760,17 @@ class _PlayerPageState extends State<PlayerPage>
     // （_textureId 暂时为 null）仍按常规视频区走，避免出现一个全黑的窗口。
     final floating = _floatWindow && _textureId != null;
     return PopScope(
-      // 系统返回键：全屏中拦截为「先退出全屏」（canPop=false 拦截后由
-      // onPopInvokedWithResult 兜底退全屏，回到当前方向的置顶+评论）；
-      // 非全屏放行直接离开页面（dispose 恢复系统方向）。
+      // 系统返回键：全屏中拦截（canPop=false）——抽屉开着先关抽屉，否则退出
+      // 全屏回到当前方向的置顶+评论；非全屏放行直接离开页面（dispose 恢复
+      // 系统方向）。
       canPop: !_fullscreen,
       onPopInvokedWithResult: (didPop, _) {
-        if (!didPop && _fullscreen) _toggleFullscreen();
+        if (didPop || !_fullscreen) return;
+        if (_drawerOpen) {
+          _closeFullscreenDrawer();
+        } else {
+          _toggleFullscreen();
+        }
       },
       child: Scaffold(
         backgroundColor: _fullscreen
@@ -9759,6 +9840,12 @@ class _PlayerPageState extends State<PlayerPage>
                 ),
                 // 浮动小窗层：只占自己那块矩形，其余区域的触摸照常落到页面上
                 if (floating) _buildFloatOverlay(pageSize, safe),
+                // 全屏右侧抽屉（Q 批）：整屏最上层（遮罩 + 右侧面板）。只在
+                // 全屏态存在；关闭动画播完（dismissed）才从树里移除。
+                if (_fullscreen && (_drawerOpen || !_drawerCtl.isDismissed))
+                  Positioned.fill(
+                    child: _buildFullscreenDrawerOverlay(context),
+                  ),
               ],
             );
           },
@@ -9919,6 +10006,8 @@ class _PlayerPageState extends State<PlayerPage>
                   playing: _playing,
                   positionMs: _positionMs,
                   settings: _danmakuSettings,
+                  // 倍速联动：设置关掉则恒按 1.0 渲染（overlay 内再 clamp）
+                  playbackSpeed: _danmakuSettings.followSpeed ? _speed : 1.0,
                 ),
               ),
             ),
@@ -11153,6 +11242,270 @@ class _PlayerPageState extends State<PlayerPage>
     );
   }
 
+  // ---------------------------------------------------------------------
+  // 全屏右侧抽屉（Q 批：选集 / 评论）
+  // ---------------------------------------------------------------------
+
+  /// 打开全屏右侧抽屉并选中 [tab]（已打开时相当于切页签）。
+  ///
+  /// 借鉴 Kazumi 的做法：全屏时「选集 / 评论」不 push 独立页也不弹底部弹层，
+  /// 而是从右侧滑入同一个抽屉。视频**继续播放不暂停**。
+  void _openFullscreenDrawer(_FullscreenDrawerTab tab) {
+    if (!mounted || !_fullscreen) return;
+    debugPrint('[player_page] 打开全屏右侧抽屉 tab=${tab.name}');
+    setState(() {
+      _drawerTab = tab;
+      _drawerCommentsVisited = tab == _FullscreenDrawerTab.comments;
+      _drawerOpen = true;
+    });
+    _drawerCtl.forward();
+  }
+
+  /// 关闭全屏右侧抽屉（250ms 滑出，播完才移出树；控制层回到原样）。
+  void _closeFullscreenDrawer() {
+    if (!_drawerOpen) return;
+    debugPrint('[player_page] 关闭全屏右侧抽屉');
+    setState(() => _drawerOpen = false);
+    _drawerCtl.reverse();
+  }
+
+  /// 切换抽屉页签（「选集 / 评论」）。第一次切到评论才构建 CommentListView。
+  void _selectDrawerTab(_FullscreenDrawerTab tab) {
+    if (_drawerTab == tab &&
+        (tab != _FullscreenDrawerTab.comments || _drawerCommentsVisited)) {
+      return;
+    }
+    setState(() {
+      _drawerTab = tab;
+      if (tab == _FullscreenDrawerTab.comments) _drawerCommentsVisited = true;
+    });
+  }
+
+  /// 全屏右侧抽屉整体（遮罩 + 右侧面板）。
+  ///
+  /// 尺寸照 Kazumi：宽 = `min(0.9w, clamp(w/3, 320, 420))`；左侧圆角
+  /// [kRadiusLg]；左边一整层半透明遮罩（点遮罩/视频区即关闭）；250ms 滑入
+  /// 滑出。面板在最上层并自己消费命中，抽屉里拖列表不会触发下层播放手势。
+  Widget _buildFullscreenDrawerOverlay(BuildContext context) {
+    final screen = MediaQuery.sizeOf(context);
+    final width = math
+        .min(
+          screen.width * 0.9,
+          (screen.width / 3).clamp(320.0, 420.0).toDouble(),
+        )
+        .toDouble();
+    return Stack(
+      children: [
+        // 左侧渐隐遮罩：整屏铺（面板盖在它上面），点视频区/遮罩关闭抽屉。
+        Positioned.fill(
+          child: FadeTransition(
+            opacity: _drawerCtl,
+            child: GestureDetector(
+              key: const ValueKey('player-fullscreen-drawer-scrim'),
+              behavior: HitTestBehavior.opaque,
+              onTap: _closeFullscreenDrawer,
+              child: ColoredBox(color: kMediaScrim.withValues(alpha: 0.5)),
+            ),
+          ),
+        ),
+        Positioned(
+          right: 0,
+          top: 0,
+          bottom: 0,
+          width: width,
+          child: SlideTransition(
+            position: _drawerSlide,
+            // Listener(opaque) 只负责命中测试：面板空白区域也吃掉指针，确保
+            // 不会穿透到下面视频区触发挥手/点按。
+            child: Listener(
+              behavior: HitTestBehavior.opaque,
+              child: Material(
+                key: const ValueKey('player-fullscreen-drawer'),
+                color: kPaper,
+                elevation: 8,
+                clipBehavior: Clip.antiAlias,
+                borderRadius: const BorderRadius.horizontal(
+                  left: Radius.circular(kRadiusLg),
+                ),
+                // 背景铺满到系统栏后面；内容按安全区内缩（edge-to-edge 规范）。
+                child: SafeArea(
+                  left: false,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _buildDrawerHeader(context),
+                      Expanded(
+                        child: IndexedStack(
+                          index: _drawerTab.index,
+                          children: [
+                            _buildDrawerEpisodes(context),
+                            _drawerCommentsVisited
+                                ? _buildDrawerComments()
+                                : const SizedBox.shrink(),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 抽屉顶栏：选集 / 评论两个页签 + 关闭按钮。
+  Widget _buildDrawerHeader(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(
+          kSpace12, kSpace8, kSpace4, kSpace8),
+      decoration: BoxDecoration(
+        border: Border(bottom: BorderSide(color: kRule)),
+      ),
+      child: Row(
+        children: [
+          _buildDrawerTabButton(
+            context,
+            key: const ValueKey('player-drawer-tab-episodes'),
+            label: '选集',
+            tab: _FullscreenDrawerTab.episodes,
+          ),
+          const SizedBox(width: kSpace8),
+          _buildDrawerTabButton(
+            context,
+            key: const ValueKey('player-drawer-tab-comments'),
+            label: '评论',
+            tab: _FullscreenDrawerTab.comments,
+          ),
+          const Spacer(),
+          IconButton(
+            key: const ValueKey('player-fullscreen-drawer-close'),
+            tooltip: '关闭',
+            icon: const Icon(Icons.close),
+            color: kInkGray70,
+            constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
+            onPressed: _closeFullscreenDrawer,
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 单个抽屉页签（当前页签用主墨浅底 + 主墨文字，未选中用三级墨）。
+  Widget _buildDrawerTabButton(
+    BuildContext context, {
+    required Key key,
+    required String label,
+    required _FullscreenDrawerTab tab,
+  }) {
+    final active = _drawerTab == tab;
+    final palette = context.palette;
+    return Semantics(
+      button: true,
+      selected: active,
+      child: InkWell(
+        key: key,
+        borderRadius: BorderRadius.circular(kRadiusMd),
+        onTap: () => _selectDrawerTab(tab),
+        child: Container(
+          padding: const EdgeInsets.symmetric(
+              horizontal: kSpace12, vertical: kSpace8),
+          decoration: BoxDecoration(
+            color: active ? palette.inkWash : null,
+            borderRadius: BorderRadius.circular(kRadiusMd),
+          ),
+          child: Text(
+            label,
+            style: kTypeTitleS.copyWith(
+              color: active ? palette.inkText : kInkGray50,
+              fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 抽屉「选集」页签：每行「序号 + part 标题 + 时长」，当前集高亮；
+  /// 点选 → 关抽屉 → 切集重播（与原来选集 BottomSheet 行为一致）。
+  Widget _buildDrawerEpisodes(BuildContext context) {
+    final pages = _pages;
+    if (pages == null || pages.length < 2) {
+      return Center(
+        child: Text(
+          '这个视频没有分 P 选集',
+          style: kTypeBody.copyWith(color: kInkGray70),
+        ),
+      );
+    }
+    final palette = context.palette;
+    return ListView.builder(
+      key: const ValueKey('player-drawer-episodes'),
+      padding: const EdgeInsets.symmetric(vertical: kSpace8),
+      itemCount: pages.length,
+      itemBuilder: (context, i) {
+        final p = pages[i];
+        final isCurrent = i == _currentPageIndex;
+        final titleStyle = TextStyle(
+          color: isCurrent ? palette.inkText : kInkBlack,
+          fontSize: 15,
+          fontWeight: isCurrent ? FontWeight.w600 : FontWeight.w400,
+        );
+        return ListTile(
+          key: ValueKey('player-drawer-episode-$i'),
+          dense: true,
+          selected: isCurrent,
+          selectedColor: palette.inkText,
+          leading: Text('${i + 1}', style: titleStyle),
+          title: Text(
+            p.part.isEmpty ? '第 ${i + 1} 集' : p.part,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: titleStyle,
+          ),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(_fmtPageDuration(p.duration),
+                  style: kTypeNum.copyWith(color: kInkGray50)),
+              const SizedBox(width: kSpace8),
+              if (isCurrent)
+                Icon(Icons.check, color: palette.inkText, size: 18)
+              else
+                const SizedBox(width: 18),
+            ],
+          ),
+          onTap: () => _onDrawerEpisodeTap(i),
+        );
+      },
+    );
+  }
+
+  void _onDrawerEpisodeTap(int index) {
+    _closeFullscreenDrawer();
+    if (index != _currentPageIndex) {
+      unawaited(_switchToPage(index));
+    }
+  }
+
+  /// 抽屉「评论」页签：复用 [CommentListView]（不复制评论实现）。
+  /// 与内嵌评论区同一套能力（区头计数 / 横滑切排序 / 写操作总开关）。
+  Widget _buildDrawerComments() {
+    return ListenableBuilder(
+      listenable: UiPrefsStore.instance,
+      builder: (context, _) => CommentListView(
+        key: ValueKey('drawer-comments-${_video.bvid}-$_currentPageIndex'),
+        video: _video,
+        showCountHeader: true,
+        onOpenVideo: openVideoInNewPlayer,
+        enableSortSwipe: true,
+        enableCompose: UiPrefsStore.instance.writeActionsEnabled,
+      ),
+    );
+  }
+
   /// 非全屏（竖屏置顶 / v2.17.17 横屏置顶）内嵌评论区：数据/列表/楼中楼/
   /// 图片/链接全部复用 [CommentListView]（与独立 [CommentPage] 同一份实现，
   /// 避免双份）。
@@ -12066,7 +12419,8 @@ class _PlayerPageState extends State<PlayerPage>
                     ),
                     // 评论按钮（v2.17.0+；v2.17.17 横屏置顶共用）：非全屏
                     // （竖屏/横屏置顶）= 滚动定位到下方内嵌评论区；
-                    // 横屏全屏 = 打开原独立评论页（见 _onCommentsButtonTap）。
+                    // 横屏全屏 = 打开右侧抽屉的「评论」页签（Q 批，见
+                    // _onCommentsButtonTap / _openFullscreenDrawer）。
                     // 非开关 → 恒定纸白，无短线。
                     _barCell(
                       key: const ValueKey('player-comments-button'),

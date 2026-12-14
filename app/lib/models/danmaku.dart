@@ -101,6 +101,103 @@ Danmaku _parseDanmakuD(String pAttr, String rawText) {
   );
 }
 
+/// 全角 → 半角：全角空格（U+3000）→ 半角空格，全角 ASCII 可见区
+/// （U+FF01~FF5E）→ 对应 ASCII；其余字符原样保留。
+String _toHalfWidth(String s) {
+  final buf = StringBuffer();
+  for (final r in s.runes) {
+    if (r == 0x3000) {
+      buf.writeCharCode(0x20);
+    } else if (r >= 0xFF01 && r <= 0xFF5E) {
+      buf.writeCharCode(r - 0xFEE0);
+    } else {
+      buf.writeCharCode(r);
+    }
+  }
+  return buf.toString();
+}
+
+/// 归一化后保留的字符：ASCII 单词字符（a-z/0-9/下划线）+ 中日文汉字与假名。
+final RegExp _danmakuKeepRegExp =
+    RegExp(r'[a-z0-9_\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff]');
+
+/// 连续 ≥3 个相同字符（用于压成 3 个）。
+final RegExp _danmakuRepeatRegExp = RegExp(r'(.)\1{2,}');
+
+/// 弹幕文本归一化（同文合并用）：trim + 小写、全角→半角、去空白、
+/// 只保留单词字符与中日文假名，连续 ≥3 个相同字符压成 3 个。
+///
+/// 例：`「 ＨＡＨＡ哈哈！！！ 」` → `haha哈哈`；`666666` → `666`。
+String normalizeDanmakuText(String raw) {
+  final lower = _toHalfWidth(raw).trim().toLowerCase();
+  final kept = StringBuffer();
+  for (final r in lower.runes) {
+    final c = String.fromCharCode(r);
+    if (_danmakuKeepRegExp.hasMatch(c)) kept.write(c);
+  }
+  return kept.toString().replaceAllMapped(_danmakuRepeatRegExp, (m) {
+    final ch = m.group(1)!;
+    return '$ch$ch$ch';
+  });
+}
+
+/// 同文弹幕合并：按归一化文本分桶 → 组内按 [Danmaku.timeSec] 排序 →
+/// 相邻时间差 ≤ [windowSec] 秒归为一组 → 组内多于 1 条合并成一条
+/// （文本 = `原文 xN`，时间为组首；mode/color/fontSize 取组内第一条）。
+///
+/// - 单条组原样保留（不改文本、不改字段）；
+/// - 归一化为空（纯表情/符号）的弹幕各自成桶、不参与合并；
+/// - 返回结果按 timeSec 升序（与渲染层游标假设一致）。
+List<Danmaku> mergeDuplicateDanmaku(
+  List<Danmaku> list, {
+  int windowSec = 5,
+}) {
+  if (list.length <= 1) return List<Danmaku>.of(list);
+  // 分桶：用原始下标做空归一化桶的 key，保证互不合并
+  final buckets = <String, List<MapEntry<int, Danmaku>>>{};
+  for (var i = 0; i < list.length; i++) {
+    final key = normalizeDanmakuText(list[i].text);
+    if (key.isEmpty) {
+      buckets['\u0000$i'] = [MapEntry(i, list[i])];
+    } else {
+      buckets.putIfAbsent(key, () => []).add(MapEntry(i, list[i]));
+    }
+  }
+  final out = <Danmaku>[];
+  for (final entries in buckets.values) {
+    if (entries.length == 1) {
+      out.add(entries.single.value);
+      continue;
+    }
+    entries.sort((a, b) {
+      final c = a.value.timeSec.compareTo(b.value.timeSec);
+      return c != 0 ? c : a.key.compareTo(b.key);
+    });
+    var groupStart = 0;
+    for (var i = 1; i <= entries.length; i++) {
+      final split = i == entries.length ||
+          entries[i].value.timeSec - entries[i - 1].value.timeSec > windowSec;
+      if (!split) continue;
+      final group = entries.sublist(groupStart, i);
+      final first = group.first.value;
+      if (group.length == 1) {
+        out.add(first);
+      } else {
+        out.add(Danmaku(
+          timeSec: first.timeSec,
+          mode: first.mode,
+          fontSize: first.fontSize,
+          color: first.color,
+          text: '${first.text} x${group.length}',
+        ));
+      }
+      groupStart = i;
+    }
+  }
+  out.sort((a, b) => a.timeSec.compareTo(b.timeSec));
+  return out;
+}
+
 /// 解析 B 站弹幕 XML 文本 → 弹幕列表（按出现时间升序）。
 ///
 /// 容错：
