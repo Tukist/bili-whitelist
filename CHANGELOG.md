@@ -8,6 +8,42 @@
 
 ---
 
+## v2.90.0 (2026-12-15)
+
+6 条「搜不到」的规则源其实是 JSON 接口模式，这版补上了。实测 13 条规则里能出结果的数量从 3 条提到 **8 条**。
+
+### JSON API 模式
+
+之前只认 HTML 页面（XPath/CSS）。现在规则里的 `searchMode: api` / `chapterMode: api` 会走 JSON 接口：
+
+- **搜索**：支持 GET / POST、form 与 JSON body、headers、query 参数，字段映射 `listPath` / `namePath` / `sourcePath` / `sourceTemplate`（值为 `@keyword` 模板占位）。
+- **章节**：支持 Kazumi 的两种格式——`nested`（线路/剧集嵌套 JSONPath）和 `delimited`（`$$$` 分线路、`#` 分剧集、`$` 分名称与地址）；`episodePage` 模板也能拼出播放页地址。
+- **JSONPath 只做子集**：`$.a.b`、`[0]`、`[*]`、`$['k']`。递归 `..`、过滤 `[?(...)]`、切片、负下标一律**判不支持并给原因**，不静默返回空。
+- 相对地址按 `baseUrl` 归一；既有 xpath 路径一行没改。
+
+规则管理页里 API 模式的源会标「搜索 API / 章节 API」。
+
+### 实测（模拟器，关键词「进击的巨人」）
+
+| 源 | 结果 |
+|---|---|
+| cyfz | ✅ 21 条，详情 1 线路 25 集（delimited + episodePage 生效） |
+| dalvdm | ✅ 18 条 |
+| mgnacg | ✅ 12 条 |
+| moonci | ✅ 12 条（详情是 xpath 页，站方页面没解析出剧集，但 API 搜索正常） |
+| zakoway | ✅ 20 条（POST JSON + nested） |
+| giriGiriLove | ❌ 连不上（模拟器网络到该域名连接失败；宿主机 curl 能拿到 10 条，是环境问题不是解析错误） |
+
+### 已知限制
+
+- `giriGiriLove` 在这台模拟器网络上连不上，要换网络复测。
+- `zakoway` 的 nested 详情与 POST JSON 只在单测里跑通，没在模拟器点进详情。
+- cyfz 的站点自己偶尔超时，重试后正常。
+- 线路名统一显示「线路 N」（与 xpath 模式一致），JSON 里的 `roadNames` 没拿来显示。
+- JSONPath 不支持递归 `..`、过滤、切片、负下标。
+
+---
+
 ## v2.89.0 (2026-12-15)
 
 规则源的视频现在能下载到本机离线播放。

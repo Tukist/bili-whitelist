@@ -238,4 +238,91 @@ void main() {
     expect(find.textContaining('规则已同步：新增 1'), findsOneWidget);
     expect(find.text('搜一部番剧'), findsOneWidget, reason: '同步后重读规则，空态消失');
   });
+
+  // ==================== U 批：API 模式源 ====================
+
+  testWidgets('API 模式源能正常出结果：标题状态是「正常」不是「不支持」', (tester) async {
+    _seed([parseVideoRule(_apiRuleJson(name: 'API源'))]);
+    final service = VideoRuleService(
+      apiFetcher: (request) async => RulePage(
+        url: request.url.toString(),
+        body: jsonEncode({
+          'list': [
+            {'name': '测试番剧', 'id': 12},
+            {'name': '第二部', 'id': 13},
+          ],
+        }),
+      ),
+    );
+    await _pump(tester, service: service);
+    await _search(tester, '测试');
+
+    expect(find.textContaining('API源 · 2 条 · 正常'), findsOneWidget);
+    expect(find.text('测试番剧'), findsOneWidget);
+    expect(find.text('第二部'), findsOneWidget);
+    expect(find.textContaining('不支持'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('API 源用了不支持的 JSONPath：提示「规则用了本版不支持的写法：<原因>」',
+      (tester) async {
+    _seed([
+      parseVideoRule(_apiRuleJson(
+        name: 'API坏源',
+        searchConfig: {
+          'request': {
+            'method': 'GET',
+            'url': 'http://127.0.0.1:8080/api/search',
+          },
+          'listPath': r'$..list',
+        },
+      )),
+      // 配一个好源，让结果页走列表分支（分组标题 + 原因行都能渲染）
+      _rule(name: '好源'),
+    ]);
+    var calls = 0;
+    final service = VideoRuleService(
+      fetcher: _fetcher(),
+      apiFetcher: (request) async {
+        calls++;
+        return RulePage(url: request.url.toString(), body: '{"list":[]}');
+      },
+    );
+    await _pump(tester, service: service);
+    await _search(tester, '测试');
+
+    expect(calls, 0, reason: '静态不支持的规则不该发请求');
+    expect(find.textContaining('API坏源 · 0 条 · 不支持'), findsOneWidget);
+    expect(find.textContaining('规则用了本版不支持的写法'), findsOneWidget);
+    expect(find.textContaining('..'), findsWidgets);
+    expect(find.textContaining('好源 · 2 条 · 正常'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }
+
+Map<String, dynamic> _apiRuleJson({
+  String name = 'API源',
+  String baseUrl = 'http://127.0.0.1:8080/',
+  Map<String, dynamic>? searchConfig,
+  Map<String, dynamic>? chapterConfig,
+}) =>
+    {
+      'name': name,
+      'baseUrl': baseUrl,
+      'enabled': true,
+      'searchMode': 'api',
+      'chapterMode': 'api',
+      'searchApiConfig': searchConfig ??
+          {
+            'request': {
+              'method': 'GET',
+              'url': 'http://127.0.0.1:8080/api/search',
+              'query': {'wd': '@keyword'},
+            },
+            'listPath': r'$.list[*]',
+            'namePath': r'$.name',
+            'sourcePath': r'$.id',
+            'sourceTemplate': 'http://127.0.0.1:8080/anime/@source.html',
+          },
+      if (chapterConfig != null) 'chapterApiConfig': chapterConfig,
+    };

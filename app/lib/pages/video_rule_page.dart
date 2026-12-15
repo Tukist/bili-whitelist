@@ -200,6 +200,17 @@ String videoRuleLastSyncText(String? atIso) {
       '${two(at.hour)}:${two(at.minute)}';
 }
 
+/// 规则行副标题：xpath 源仍是 baseUrl（既有页面文案不变）；API 模式源在
+/// 后面标出用到的模式（U 批：这类源现在能真跑，不再被当成「不支持」）。
+String videoRuleTileSubtitle(VideoRule rule) {
+  final tags = <String>[
+    if (rule.searchMode == 'api') '搜索 API',
+    if (rule.chapterMode == 'api') '章节 API',
+  ];
+  if (tags.isEmpty) return rule.baseUrl;
+  return '${rule.baseUrl} · ${tags.join(' / ')}';
+}
+
 /// 视频源管理页。
 class VideoRulePage extends StatefulWidget {
   /// 测试注入：规则存储（默认 [VideoRuleStore.instance]）。
@@ -911,7 +922,7 @@ class _VideoRulePageState extends State<VideoRulePage> {
         style: kTypeTitleS.copyWith(color: kInkBlack),
       ),
       subtitle: Text(
-        rule.baseUrl,
+        videoRuleTileSubtitle(rule),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: kTypeBodyS.copyWith(color: kInkGray50),

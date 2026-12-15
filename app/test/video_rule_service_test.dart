@@ -5,6 +5,8 @@
 // 1. 地址模板替换与相对链接归一（规则里最常见、也最容易静默错的）；
 // 2. 「列表出节点、字段相对节点」的解析语义（含去重保序）；
 // 3. 单源失败隔离与「永不抛」。
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:bili_whitelist_app/models/video_rule.dart';
@@ -692,7 +694,499 @@ void main() {
       expect(selectXPath(doc, '//a/following::b'), isEmpty);
     });
   });
+
+  // ==================== U 批：API 模式搜索 / 章节 ====================
+
+  group('API 模式搜索', () {
+    test('GET：query 关键词替换 / headers / 结果拼接 / 去重 / 相对地址归一', () async {
+      RuleApiRequest? seen;
+      var calls = 0;
+      final service = VideoRuleService(apiFetcher: (request) async {
+        calls++;
+        seen = request;
+        return RulePage(
+          url: request.url.toString(),
+          body: jsonEncode({
+            'list': [
+              {'name': '斗破苍穹', 'id': 12},
+              {'name': '斗破苍穹', 'id': 12},
+              {'name': '第二部', 'id': 13},
+              {'name': '没有 id'},
+            ],
+          }),
+        );
+      });
+      final rule = _apiRule(
+        searchConfig: _apiSearchConfig(
+          query: {'mid': '1', 'wd': '@keyword'},
+          headers: {'Accept': 'application/json'},
+          sourceTemplate: '/anime/@source.html',
+        ),
+      );
+
+      final groups = await service.searchAll('斗破 苍穹', rules: [rule]);
+      expect(calls, 1);
+      expect(seen!.method, 'GET');
+      expect(seen!.query, {'mid': '1', 'wd': '斗破 苍穹'});
+      expect(seen!.url.queryParameters['wd'], '斗破 苍穹');
+      expect(seen!.url.path, '/api/search');
+      expect(seen!.headers['Accept'], 'application/json');
+      expect(seen!.body, isNull);
+
+      final group = groups.single;
+      expect(group.status, RuleSearchStatus.ok);
+      expect(group.items.map((e) => e.name).toList(), ['斗破苍穹', '第二部']);
+      expect(group.items.first.url, 'http://127.0.0.1:8080/anime/12.html');
+      expect(group.items.first.source, '12');
+      expect(group.items.last.url, 'http://127.0.0.1:8080/anime/13.html');
+    });
+
+    test('POST JSON：嵌套模板变量替换，Content-Type 自动补；空列表 noResult', () async {
+      RuleApiRequest? seen;
+      final service = VideoRuleService(apiFetcher: (request) async {
+        seen = request;
+        return RulePage(
+          url: request.url.toString(),
+          body: jsonEncode({'data': <Object?>[]}),
+        );
+      });
+      final rule = _apiRule(
+        searchConfig: _apiSearchConfig(
+          method: 'POST',
+          query: {'limit': 30},
+          bodyType: 'json',
+          body: {
+            'keyword': '@keyword',
+            'sort': 'match',
+            'filter': {
+              'type': [2],
+            },
+          },
+          listPath: r'$.data[*]',
+          namePath: r'$.name_cn',
+        ),
+      );
+
+      final groups = await service.searchAll('测试', rules: [rule]);
+      expect(seen!.method, 'POST');
+      expect(seen!.query, {'limit': '30'});
+      expect(seen!.bodyType, 'json');
+      expect(jsonDecode(seen!.body as String), {
+        'keyword': '测试',
+        'sort': 'match',
+        'filter': {
+          'type': [2],
+        },
+      });
+      expect(seen!.headers['Content-Type'], 'application/json');
+      expect(groups.single.status, RuleSearchStatus.noResult);
+    });
+
+    test('POST 表单：key/value 编码成 form 串', () async {
+      RuleApiRequest? seen;
+      final service = VideoRuleService(apiFetcher: (request) async {
+        seen = request;
+        return RulePage(url: request.url.toString(), body: '{"list":[]}');
+      });
+      final rule = _apiRule(
+        searchConfig: _apiSearchConfig(
+          method: 'POST',
+          bodyType: 'form',
+          body: {'wd': '@keyword', 'p': 1},
+        ),
+      );
+      await service.searchAll('测试', rules: [rule]);
+      expect(seen!.method, 'POST');
+      expect(seen!.bodyType, 'form');
+      expect(seen!.body, 'wd=%E6%B5%8B%E8%AF%95&p=1');
+      expect(seen!.headers['Content-Type'], 'application/x-www-form-urlencoded');
+    });
+
+    test('搜索结果缺 sourceTemplate 时用原始 source 按 baseUrl 归一', () async {
+      final service = VideoRuleService(apiFetcher: (request) async {
+        return RulePage(
+          url: request.url.toString(),
+          body: jsonEncode({
+            'list': [
+              {'name': '甲', 'id': '123'},
+            ],
+          }),
+        );
+      });
+      final rule = _apiRule(
+        searchConfig: _apiSearchConfig(sourceTemplate: ''),
+      );
+      final groups = await service.searchAll('x', rules: [rule]);
+      expect(groups.single.items.single.url, 'http://127.0.0.1:8080/123');
+      expect(groups.single.items.single.source, '123');
+    });
+  });
+
+  group('API 模式章节', () {
+    test('nested：两条线路，相对地址按 baseUrl 归一，空线路丢弃', () async {
+      RuleApiRequest? seen;
+      final service = VideoRuleService(apiFetcher: (request) async {
+        seen = request;
+        return RulePage(
+          url: request.url.toString(),
+          body: jsonEncode({
+            'data': {
+              'roads': [
+                {
+                  'name': '线路甲',
+                  'episodes': [
+                    {'name': '第1集', 'url': '/play/1'},
+                    {'name': '第2集', 'url': 'https://cdn.example/2.m3u8'},
+                  ],
+                },
+                {
+                  'name': '线路乙',
+                  'episodes': [
+                    {'name': '', 'url': '/play/b1'},
+                  ],
+                },
+                {'name': '空线路', 'episodes': <Object?>[]},
+              ],
+            },
+          }),
+        );
+      });
+      final rule = _apiRule(
+        chapterConfig: {
+          'request': {
+            'method': 'GET',
+            'url': 'http://127.0.0.1:8080/api/chapters',
+            'query': {'id': '@source'},
+          },
+          'format': 'nested',
+          'roadsPath': r'$.data.roads[*]',
+          'episodesPath': r'$.episodes[*]',
+          'episodeNamePath': r'$.name',
+          'episodeUrlPath': r'$.url',
+        },
+      );
+
+      final result = await service.loadDetail(
+        rule,
+        'http://127.0.0.1:8080/anime/12.html',
+        source: '12',
+      );
+      expect(result.ok, isTrue);
+      expect(seen!.query['id'], '12',
+          reason: '章节接口的 @source 用原始 source，不是归一后的 URL');
+      expect(result.roads, hasLength(2));
+      expect(result.roads.first.episodes.map((e) => e.name).toList(),
+          ['第1集', '第2集']);
+      expect(result.roads.first.episodes.first.url,
+          'http://127.0.0.1:8080/play/1');
+      expect(result.roads.first.episodes.last.url,
+          'https://cdn.example/2.m3u8');
+      expect(result.roads.last.episodes.single.name, '第1集');
+      expect(result.roads.last.episodes.single.url,
+          'http://127.0.0.1:8080/play/b1');
+    });
+
+    test('nested + episodePage：模板变量 source / roadNumber / episodeNumber / query',
+        () async {
+      final service = VideoRuleService(apiFetcher: (request) async {
+        return RulePage(
+          url: request.url.toString(),
+          body: jsonEncode({
+            'data': [
+              {'sort': 1},
+              {'sort': 2},
+            ],
+          }),
+        );
+      });
+      final rule = _apiRule(
+        chapterConfig: {
+          'request': {
+            'method': 'GET',
+            'url': 'http://127.0.0.1:8080/api/episodes',
+            'query': {'subject_id': '@source', 'type': 0},
+          },
+          'format': 'nested',
+          'roadsPath': '',
+          'episodesPath': r'$.data[*]',
+          'episodeNamePath': r'$.sort',
+          'episodeUrlPath': r'$.sort',
+          'episodePage': {
+            'url': 'http://127.0.0.1:8080/subject/@source',
+            'query': {'ep': '@episodeUrl', 'road': '@roadNumber'},
+          },
+        },
+      );
+      final result = await service.loadDetail(rule, 'u', source: '42');
+      expect(result.ok, isTrue);
+      expect(result.roads, hasLength(1));
+      expect(result.roads.single.episodes.map((e) => e.name).toList(),
+          ['1', '2']);
+      expect(
+        result.roads.single.episodes.first.url,
+        'http://127.0.0.1:8080/subject/42?ep=1&road=1',
+      );
+      expect(
+        result.roads.single.episodes.last.url,
+        'http://127.0.0.1:8080/subject/42?ep=2&road=1',
+      );
+    });
+
+    test('delimited：\$\$\$ 分线路、# 分集、\$ 分字段，episodePage 拼详情页',
+        () async {
+      RuleApiRequest? seen;
+      final service = VideoRuleService(apiFetcher: (request) async {
+        seen = request;
+        return RulePage(
+          url: request.url.toString(),
+          body: jsonEncode({
+            'data': {
+              'vod_play_from': '线路甲\$\$\$线路乙',
+              'vod_play_url':
+                  '第1集\$https://cdn.example/1.m3u8#第2集\$https://cdn.example/2.m3u8'
+                      '\$\$\$第1集\$https://b.example/b1.m3u8',
+            },
+          }),
+        );
+      });
+      final rule = _apiRule(
+        chapterConfig: {
+          'request': {
+            'method': 'GET',
+            'url': 'http://127.0.0.1:8080/api/video_detail',
+            'query': {'id': '@source'},
+          },
+          'format': 'delimited',
+          'roadNamesPath': r'$.data.vod_play_from',
+          'roadEpisodesPath': r'$.data.vod_play_url',
+          'roadSeparator': r'$$$',
+          'episodeSeparator': '#',
+          'fieldSeparator': r'$',
+          'episodePage': {
+            'url':
+                'http://127.0.0.1:8080/vodplay/@source-@episodeNumber-@roadNumber.html',
+            'query': <String, dynamic>{},
+          },
+        },
+      );
+
+      final result = await service.loadDetail(rule, 'x', source: '77');
+      expect(result.ok, isTrue);
+      expect(seen!.query['id'], '77');
+      expect(result.roads, hasLength(2));
+      expect(result.roads.first.episodes.map((e) => e.name).toList(),
+          ['第1集', '第2集']);
+      expect(
+        result.roads.first.episodes.first.url,
+        'http://127.0.0.1:8080/vodplay/77-1-1.html',
+      );
+      expect(
+        result.roads.first.episodes.last.url,
+        'http://127.0.0.1:8080/vodplay/77-2-1.html',
+      );
+      expect(
+        result.roads.last.episodes.single.url,
+        'http://127.0.0.1:8080/vodplay/77-1-2.html',
+      );
+    });
+  });
+
+  group('API 模式失败归类', () {
+    test('不支持的 JSONPath / 缺配置 → unsupported 且不发请求', () async {
+      var calls = 0;
+      final service = VideoRuleService(apiFetcher: (request) async {
+        calls++;
+        return RulePage(url: request.url.toString(), body: '{}');
+      });
+      final groups = await service.searchAll('x', rules: [
+        _apiRule(
+          name: '递归源',
+          searchConfig: _apiSearchConfig(listPath: r'$..list'),
+        ),
+        _apiRule(
+          name: '过滤源',
+          searchConfig: _apiSearchConfig(listPath: r'$.list[?(@.x)]'),
+        ),
+        _apiRule(name: '缺配置源', searchConfig: null),
+      ]);
+      expect(calls, 0, reason: '跑不了的规则不该发请求');
+      expect(groups.map((g) => g.status).toList(), [
+        RuleSearchStatus.unsupported,
+        RuleSearchStatus.unsupported,
+        RuleSearchStatus.unsupported,
+      ]);
+      for (final group in groups) {
+        expect(group.message, contains('规则用了本版不支持的写法'));
+      }
+      expect(groups.first.message, contains('..'));
+      expect(groups[1].message, contains('过滤'));
+      expect(groups.last.message, contains('searchApiConfig'));
+    });
+
+    test('缺模板变量 → unsupported 并点名变量', () async {
+      final service = VideoRuleService(apiFetcher: (request) async {
+        return RulePage(url: request.url.toString(), body: '{"list":[]}');
+      });
+      final groups = await service.searchAll('x', rules: [
+        _apiRule(
+          searchConfig: _apiSearchConfig(query: {'wd': '@missing'}),
+        ),
+      ]);
+      expect(groups.single.status, RuleSearchStatus.unsupported);
+      expect(groups.single.message, contains('缺少模板变量 @missing'));
+    });
+
+    test('坏 JSON → error（不是 unsupported）', () async {
+      final service = VideoRuleService(apiFetcher: (request) async {
+        return RulePage(url: request.url.toString(), body: '<html>oops</html>');
+      });
+      final groups = await service.searchAll('x', rules: [
+        _apiRule(searchConfig: _apiSearchConfig()),
+      ]);
+      expect(groups.single.status, RuleSearchStatus.error);
+      expect(groups.single.message, contains('JSON'));
+    });
+
+    test('列表有节点但 name / source 全缺 → error 并指名字段', () async {
+      final service = VideoRuleService(apiFetcher: (request) async {
+        return RulePage(
+          url: request.url.toString(),
+          body: jsonEncode({
+            'list': [
+              {'name': '', 'id': 1},
+              {'name': '有名字没 id'},
+            ],
+          }),
+        );
+      });
+      final groups = await service.searchAll('x', rules: [
+        _apiRule(searchConfig: _apiSearchConfig()),
+      ]);
+      expect(groups.single.status, RuleSearchStatus.error);
+      expect(groups.single.message, contains('namePath'));
+    });
+
+    test('章节坏 JSON → failure 且不算规则坏；不支持的 JSONPath → ruleLikelyBroken',
+        () async {
+      var calls = 0;
+      final service = VideoRuleService(apiFetcher: (request) async {
+        calls++;
+        return RulePage(url: request.url.toString(), body: 'not-json');
+      });
+      final badJson = await service.loadDetail(
+        _apiRule(
+          chapterConfig: {
+            'request': {
+              'method': 'GET',
+              'url': 'http://127.0.0.1:8080/api/chapters',
+            },
+            'format': 'nested',
+            'roadsPath': '',
+            'episodesPath': r'$.data[*]',
+          },
+        ),
+        'x',
+        source: '1',
+      );
+      expect(badJson.ok, isFalse);
+      expect(badJson.error, contains('JSON'));
+      expect(badJson.ruleLikelyBroken, isFalse);
+      expect(calls, 1);
+
+      final unsupported = await service.loadDetail(
+        _apiRule(
+          chapterConfig: {
+            'request': {
+              'method': 'GET',
+              'url': 'http://127.0.0.1:8080/api/chapters',
+            },
+            'format': 'nested',
+            'roadsPath': r'$..roads',
+            'episodesPath': r'$.episodes[*]',
+          },
+        ),
+        'x',
+        source: '1',
+      );
+      expect(unsupported.ok, isFalse);
+      expect(unsupported.error, contains('规则用了本版不支持的写法'));
+      expect(unsupported.error, contains('..'));
+      expect(unsupported.ruleLikelyBroken, isTrue);
+      expect(calls, 1, reason: '静态不支持不该发请求');
+
+      final emptyService = VideoRuleService(
+        apiFetcher: (request) async => RulePage(
+          url: request.url.toString(),
+          body: jsonEncode({
+            'data': <Object?>[],
+          }),
+        ),
+      );
+      final empty = await emptyService.loadDetail(
+        _apiRule(
+          chapterConfig: {
+            'request': {
+              'method': 'GET',
+              'url': 'http://127.0.0.1:8080/api/chapters',
+            },
+            'format': 'nested',
+            'roadsPath': '',
+            'episodesPath': r'$.data[*]',
+          },
+        ),
+        'x',
+        source: '1',
+      );
+      expect(empty.ok, isFalse);
+      expect(empty.error, contains('没有解析出剧集'));
+      expect(empty.ruleLikelyBroken, isTrue);
+    });
+  });
 }
+
+/// API 模式测试用规则（默认 searchMode / chapterMode = api）。
+VideoRule _apiRule({
+  String name = 'API源',
+  Map<String, dynamic>? searchConfig,
+  Map<String, dynamic>? chapterConfig,
+  String searchMode = 'api',
+  String chapterMode = 'api',
+}) =>
+    parseVideoRule({
+      'name': name,
+      'baseUrl': 'http://127.0.0.1:8080/',
+      'searchMode': searchMode,
+      'chapterMode': chapterMode,
+      if (searchConfig != null) 'searchApiConfig': searchConfig,
+      if (chapterConfig != null) 'chapterApiConfig': chapterConfig,
+    });
+
+Map<String, dynamic> _apiSearchConfig({
+  String url = 'http://127.0.0.1:8080/api/search',
+  String method = 'GET',
+  Map<String, dynamic>? query,
+  Map<String, dynamic>? headers,
+  String? bodyType,
+  Object? body,
+  String listPath = r'$.list[*]',
+  String namePath = r'$.name',
+  String sourcePath = r'$.id',
+  String sourceTemplate = 'http://127.0.0.1:8080/anime/@source.html',
+}) =>
+    {
+      'request': {
+        'method': method,
+        'url': url,
+        if (query != null) 'query': query,
+        if (headers != null) 'headers': headers,
+        if (bodyType != null) 'bodyType': bodyType,
+        if (body != null) 'body': body,
+      },
+      'listPath': listPath,
+      'namePath': namePath,
+      'sourcePath': sourcePath,
+      if (sourceTemplate.isNotEmpty) 'sourceTemplate': sourceTemplate,
+    };
 
 /// 跨源测试用：一页只有一条结果的搜索页。
 String _searchHtmlFor(String href) =>

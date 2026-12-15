@@ -233,6 +233,7 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
         builder: (_) => RuleDetailPage(
           rule: rule,
           url: item.url,
+          source: item.source,
           seedTitle: item.name,
           service: widget.service,
         ),

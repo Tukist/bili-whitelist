@@ -32,6 +32,9 @@ class RuleDetailPage extends StatefulWidget {
   /// 详情页地址（搜索结果里已归一成绝对地址）。
   final String url;
 
+  /// API 模式搜索出来的原始 source 值（章节接口 `@source` 要用；U 批）。
+  final String? source;
+
   /// 搜索结果里的标题（详情页取不到标题时兜底）。
   final String seedTitle;
 
@@ -42,6 +45,7 @@ class RuleDetailPage extends StatefulWidget {
     super.key,
     required this.rule,
     required this.url,
+    this.source,
     this.seedTitle = '',
     this.service,
   });
@@ -82,7 +86,11 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
         _error = null;
       });
     }
-    final result = await _service.loadDetail(widget.rule, widget.url);
+    final result = await _service.loadDetail(
+      widget.rule,
+      widget.url,
+      source: widget.source,
+    );
     if (!mounted) return;
     setState(() {
       _result = result;

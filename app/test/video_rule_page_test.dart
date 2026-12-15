@@ -16,6 +16,7 @@ import 'package:bili_whitelist_app/models/video_rule.dart';
 import 'package:bili_whitelist_app/pages/video_rule_page.dart';
 import 'package:bili_whitelist_app/services/file_import_service.dart';
 import 'package:bili_whitelist_app/services/rule_download_service.dart';
+import 'package:bili_whitelist_app/services/video_rule_index_core.dart';
 import 'package:bili_whitelist_app/services/video_rule_index_service.dart';
 import 'package:bili_whitelist_app/services/video_rule_store.dart';
 
@@ -790,5 +791,90 @@ void main() {
       expect(sniffCalls, 0, reason: '本地已下载文件不该再嗅探');
       expect(tester.takeException(), isNull);
     });
+  });
+
+  // ==================== U 批：API 模式源 ====================
+
+  test('videoRuleTileSubtitle：xpath 源保持 baseUrl，API 源标出模式', () {
+    expect(
+      videoRuleTileSubtitle(parseVideoRule(_ruleJson())),
+      'http://127.0.0.1:8080/',
+    );
+    final api = parseVideoRule({
+      'name': 'API源',
+      'baseUrl': 'https://api.example/',
+      'searchMode': 'api',
+      'chapterMode': 'api',
+    });
+    expect(
+      videoRuleTileSubtitle(api),
+      'https://api.example/ · 搜索 API / 章节 API',
+    );
+    final apiSearchOnly = parseVideoRule({
+      'name': 'API搜索源',
+      'baseUrl': 'https://api.example/',
+      'searchMode': 'api',
+    });
+    expect(videoRuleTileSubtitle(apiSearchOnly), 'https://api.example/ · 搜索 API');
+  });
+
+  testWidgets('索引同步 API 模式源：字段不丢，列表标出模式且不出现「不支持」',
+      (tester) async {
+    final apiJson = <String, dynamic>{
+      'name': 'cyfz',
+      'baseURL': 'https://www.cyfz.org',
+      'version': '1.1',
+      'searchMode': 'api',
+      'chapterMode': 'api',
+      'searchApiConfig': {
+        'request': {
+          'method': 'GET',
+          'url': 'https://www.cyfz.org/index.php/ajax/suggest',
+          'query': {'wd': '@keyword'},
+        },
+        'listPath': r'$.list[*]',
+        'namePath': r'$.name',
+        'sourcePath': r'$.id',
+      },
+      'chapterApiConfig': {
+        'request': {
+          'method': 'GET',
+          'url': 'https://www.cyfz.org/api.php/app/video_detail',
+          'query': {'id': '@source'},
+        },
+        'format': 'delimited',
+        'roadNamesPath': r'$.data.vod_play_from',
+        'roadEpisodesPath': r'$.data.vod_play_url',
+      },
+    };
+    final fake = _FakeIndexService(
+      savedUrl: 'https://index.example/index.json',
+      result: const VideoRuleIndexResult(added: 1, total: 1),
+      onFetch: (url) async {
+        // 与真实索引服务同一条链路：Kazumi 字段映射 → parseVideoRule → 落库
+        final normalized = normalizeVideoRuleSourceEntry(apiJson);
+        await VideoRuleStore().upsertAll([parseVideoRule(normalized)]);
+      },
+    );
+    await _pump(tester, indexService: fake, narrow: true);
+    await tester.tap(find.byKey(const ValueKey('video-rule-sync')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    final stored = await VideoRuleStore().getAll();
+    expect(stored, hasLength(1));
+    expect(stored.single.searchMode, 'api');
+    expect(stored.single.chapterMode, 'api');
+    expect(stored.single.searchApiConfig?['listPath'], r'$.list[*]');
+    expect(
+      (stored.single.chapterApiConfig?['request'] as Map)['url'],
+      'https://www.cyfz.org/api.php/app/video_detail',
+    );
+    expect(
+      find.text('https://www.cyfz.org · 搜索 API / 章节 API'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('不支持'), findsNothing);
+    expect(tester.takeException(), isNull, reason: '360dp 不溢出');
   });
 }

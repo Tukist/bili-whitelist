@@ -1,12 +1,15 @@
 /// 视频规则源的搜索 / 详情服务（N2）。
 ///
 /// ## 它做什么
-/// - [searchAll]：对每个启用的规则**发一次 GET**（`search.url` 里的
-///   `@keyword` 换成 URL 编码后的关键词）→ 用原生 HTML 解析器
-///   （`video_rule_html.dart`）按 `search.list` 出节点、`search.name` /
-///   `search.href` 取字段 → 按源分组返回带状态的结果；
-/// - [loadDetail]：抓详情页，按 `chapters.roads` 出线路、每条线路内按
-///   `chapters.episodes` 出集；
+/// - [searchAll]：对每个启用的规则发请求 —— xpath 模式发一次 GET
+///   （`search.url` 里的 `@keyword` 换成 URL 编码后的关键词）→ 用原生 HTML
+///   解析器（`video_rule_html.dart`）按 `search.list` 出节点、`search.name` /
+///   `search.href` 取字段；**U 批 API 模式**（`searchMode == 'api'`）按 Kazumi
+///   `searchApiConfig` 发 GET/POST → 解 JSON → `video_rule_json.dart` 取字段；
+///   两者都按源分组返回带状态的结果；
+/// - [loadDetail]：xpath 模式抓详情页，按 `chapters.roads` 出线路、每条线路内
+///   按 `chapters.episodes` 出集；**U 批 API 模式**（`chapterMode == 'api'`）按
+///   `chapterApiConfig` 走 `nested` / `delimited` 两种 JSON 章节格式；
 /// - [resolveStream]：转调 N1 的 [RuleStreamResolver]（原生无头 WebView 嗅探）。
 ///
 /// ## 硬约定
@@ -25,6 +28,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
@@ -34,6 +38,7 @@ import '../utils/text_decoding.dart';
 import 'book_rule/selector.dart';
 import 'rule_stream_resolver.dart';
 import 'video_rule_html.dart';
+import 'video_rule_json.dart';
 
 /// 单个源的默认超时（与 `book_search_service.dart` 同口径：20 秒）。
 const int kDefaultRuleSourceTimeoutSeconds = 20;
@@ -64,6 +69,10 @@ class RuleSearchItem {
   /// 详情 / 剧集页地址（已按 baseUrl 归一成绝对地址）。
   final String url;
 
+  /// API 模式搜索出来的原始 source 值（Kazumi `sourcePath` 的值；章节接口的
+  /// `@source` 要用它，不能用归一后的 URL）。xpath 模式为空串。
+  final String source;
+
   /// 来自哪条规则（id / name 都带着，页面切规则时不用再查一次）。
   final String ruleId;
   final String sourceName;
@@ -73,6 +82,7 @@ class RuleSearchItem {
     required this.url,
     required this.ruleId,
     required this.sourceName,
+    this.source = '',
   });
 
   @override
@@ -220,6 +230,34 @@ typedef RulePageFetcher = Future<RulePage> Function(
   Map<String, String> headers,
 );
 
+/// API 模式（U 批）的一次请求：方法 / 已带 query 的地址 / 头 / 渲染后的
+/// query 表 / bodyType（`none` / `json` / `form`）/ 已编码的 body 文本。
+///
+/// [query] 是模板渲染后的键值（已合并进 [url]，单独留着方便单测断言请求参数）。
+class RuleApiRequest {
+  final String method;
+  final Uri url;
+  final Map<String, String> headers;
+  final Map<String, String> query;
+  final String bodyType;
+  final Object? body;
+
+  const RuleApiRequest({
+    required this.method,
+    required this.url,
+    this.headers = const {},
+    this.query = const {},
+    this.bodyType = 'none',
+    this.body,
+  });
+
+  @override
+  String toString() => 'RuleApiRequest($method $url)';
+}
+
+/// API 模式抓取函数（默认 [dioApiFetcher]；单测注入假实现，不碰网络）。
+typedef RuleApiFetcher = Future<RulePage> Function(RuleApiRequest request);
+
 /// 抓页失败（内部用；对外一律折成状态文案）。
 class RuleFetchException implements Exception {
   final String message;
@@ -231,10 +269,31 @@ class RuleFetchException implements Exception {
   String toString() => message;
 }
 
+/// API 模式内部错误（U 批）。
+///
+/// [unsupported] = true 表示「规则本身本版跑不了」（配置缺失 / 不支持的
+/// JSONPath / 缺模板变量），对外显示「规则用了本版不支持的写法：…」；
+/// false 表示响应 / 解析失败（坏 JSON、变量未命中），按普通失败显示。
+class _RuleApiException implements Exception {
+  final String message;
+  final bool unsupported;
+
+  const _RuleApiException(this.message, {this.unsupported = false});
+
+  @override
+  String toString() => message;
+}
+
+/// 不支持的 API 规则写法 → 统一前缀文案（页面按这句识别「不是网络错误」）。
+String _unsupportedApiMessage(String reason) => '规则用了本版不支持的写法：$reason';
+
 /// 视频规则源服务。
 class VideoRuleService {
   /// 抓页实现（默认 [dioFetcher]）。
   final RulePageFetcher fetcher;
+
+  /// API 模式抓取实现（默认 [dioApiFetcher]；U 批）。
+  final RuleApiFetcher apiFetcher;
 
   /// 取流嗅探器（默认真通道；单测注入假通道）。
   final RuleStreamResolver resolver;
@@ -244,10 +303,12 @@ class VideoRuleService {
 
   VideoRuleService({
     RulePageFetcher? fetcher,
+    RuleApiFetcher? apiFetcher,
     RuleStreamResolver? resolver,
     this.perSourceTimeout =
         const Duration(seconds: kDefaultRuleSourceTimeoutSeconds),
   })  : fetcher = fetcher ?? dioFetcher,
+        apiFetcher = apiFetcher ?? dioApiFetcher,
         resolver = resolver ?? RuleStreamResolver();
 
   // ==================== 搜索 ====================
@@ -287,6 +348,9 @@ class VideoRuleService {
 
   Future<RuleSearchGroup> _searchOne(VideoRule rule, String keyword) async {
     try {
+      if (rule.searchMode == 'api') {
+        return await _searchApiOne(rule, keyword);
+      }
       final problem = _searchRuleProblem(rule);
       if (problem != null) {
         return RuleSearchGroup(
@@ -364,6 +428,14 @@ class VideoRuleService {
         status: RuleSearchStatus.error,
         message: e.message,
       );
+    } on _RuleApiException catch (e) {
+      return RuleSearchGroup(
+        rule: rule,
+        status: e.unsupported
+            ? RuleSearchStatus.unsupported
+            : RuleSearchStatus.error,
+        message: e.unsupported ? _unsupportedApiMessage(e.message) : e.message,
+      );
     } on TimeoutException {
       return RuleSearchGroup(
         rule: rule,
@@ -405,11 +477,391 @@ class VideoRuleService {
     return null;
   }
 
+  // ==================== API 模式搜索（U 批） ====================
+
+  /// 走 Kazumi `searchApiConfig`：发请求 → 解 JSON → listPath 取列表 →
+  /// namePath / sourcePath 取字段 → 相对地址按 baseUrl 归一。
+  Future<RuleSearchGroup> _searchApiOne(VideoRule rule, String keyword) async {
+    final problem = _apiSearchProblem(rule);
+    if (problem != null) {
+      return RuleSearchGroup(
+        rule: rule,
+        status: RuleSearchStatus.unsupported,
+        message: _unsupportedApiMessage(problem),
+      );
+    }
+    final config = rule.searchApiConfig!;
+    final request = _buildApiRequest(
+      rule,
+      _apiMap(config['request']),
+      <String, Object?>{'keyword': keyword},
+    );
+    final page = await _fetchApi(request);
+    final document = _decodeApiJson(page.body);
+    final listPath = _apiConfigString(config, 'listPath', r'$.data[*]');
+    final namePath = _apiConfigString(config, 'namePath', r'$.name');
+    final sourcePath = _apiConfigString(config, 'sourcePath', r'$.url');
+    final template = _apiConfigString(config, 'sourceTemplate', '').trim();
+
+    final nodes = evalJsonPathAll(document, listPath);
+    if (nodes.isEmpty) {
+      return RuleSearchGroup(
+        rule: rule,
+        status: RuleSearchStatus.noResult,
+        message: '规则没匹配到结果（接口没返回列表或关键词不合适）',
+      );
+    }
+    final items = <RuleSearchItem>[];
+    final seen = <String>{};
+    for (final node in nodes) {
+      final name = _apiString(evalJsonPath(node, namePath));
+      final source = _apiString(evalJsonPath(node, sourcePath));
+      if (name.isEmpty || source.isEmpty) continue;
+      // 照 Kazumi：模板是普通字符串替换（@source 可紧跟字母），source 要编码
+      final raw = template.isEmpty
+          ? source
+          : template.replaceAll('@source', Uri.encodeComponent(source));
+      final href = resolveRuleUrl(raw, rule.baseUrl);
+      if (href.isEmpty) continue;
+      if (!seen.add(href)) continue;
+      items.add(RuleSearchItem(
+        name: name,
+        url: href,
+        ruleId: rule.id,
+        sourceName: rule.name,
+        source: source,
+      ));
+    }
+    if (items.isEmpty) {
+      return RuleSearchGroup(
+        rule: rule,
+        status: RuleSearchStatus.error,
+        message: '匹配到了列表，但取不到可用的链接'
+            '（检查 searchApiConfig 的 namePath / sourcePath）',
+      );
+    }
+    return RuleSearchGroup(
+      rule: rule,
+      status: RuleSearchStatus.ok,
+      items: items,
+    );
+  }
+
+  /// API 搜索的静态问题：非空 = 本版跑不了（文案直接给用户）。
+  String? _apiSearchProblem(VideoRule rule) {
+    final config = rule.searchApiConfig;
+    if (config == null) return '规则没有配置 API 搜索（searchApiConfig）';
+    final requestProblem =
+        _apiRequestProblem(_apiMap(config['request']), 'API 搜索');
+    if (requestProblem != null) return requestProblem;
+    const defaults = <String, String>{
+      'listPath': r'$.data[*]',
+      'namePath': r'$.name',
+      'sourcePath': r'$.url',
+    };
+    for (final entry in defaults.entries) {
+      final path = _apiConfigString(config, entry.key, entry.value);
+      final problem = jsonPathProblem(path);
+      if (problem != null) return '${entry.key}：$problem';
+    }
+    final template = _apiConfigString(config, 'sourceTemplate', '').trim();
+    if (template.isNotEmpty && !template.contains('@source')) {
+      return '详情页地址模板 sourceTemplate 必须引用 @source';
+    }
+    return null;
+  }
+
+  /// API 章节的静态问题（nested / delimited 各自校验，照 Kazumi）。
+  String? _apiChapterProblem(VideoRule rule) {
+    final config = rule.chapterApiConfig;
+    if (config == null) return '规则没有配置 API 章节（chapterApiConfig）';
+    final requestProblem =
+        _apiRequestProblem(_apiMap(config['request']), 'API 章节');
+    if (requestProblem != null) return requestProblem;
+
+    final variables = _apiMap(config['variables']);
+    for (final entry in variables.entries) {
+      final problem = jsonPathProblem((entry.value ?? '').toString());
+      if (problem != null) return 'variables.${entry.key}：$problem';
+    }
+
+    final format = _apiChapterFormat(config);
+    if (format == 'delimited') {
+      final namesPath = _apiConfigString(config, 'roadNamesPath', '');
+      final episodesPath = _apiConfigString(config, 'roadEpisodesPath', '');
+      final namesProblem = jsonPathProblem(namesPath);
+      if (namesProblem != null) return 'roadNamesPath：$namesProblem';
+      final episodesProblem = jsonPathProblem(episodesPath);
+      if (episodesProblem != null) return 'roadEpisodesPath：$episodesProblem';
+      if (_apiConfigString(config, 'roadSeparator', r'$$$').isEmpty) {
+        return 'roadSeparator 不能为空';
+      }
+      if (_apiConfigString(config, 'episodeSeparator', '#').isEmpty) {
+        return 'episodeSeparator 不能为空';
+      }
+      if (_apiConfigString(config, 'fieldSeparator', r'$').isEmpty) {
+        return 'fieldSeparator 不能为空';
+      }
+      return null;
+    }
+
+    final roadsPath = _apiConfigString(config, 'roadsPath', r'$.data.roads[*]');
+    final roadNamePath = _apiConfigString(config, 'roadNamePath', r'$.name');
+    final episodesPath =
+        _apiConfigString(config, 'episodesPath', r'$.episodes[*]');
+    final episodeNamePath =
+        _apiConfigString(config, 'episodeNamePath', r'$.name');
+    final episodeUrlPath =
+        _apiConfigString(config, 'episodeUrlPath', r'$.url');
+
+    if (roadsPath.trim().isNotEmpty) {
+      final problem = jsonPathProblem(roadsPath);
+      if (problem != null) return 'roadsPath：$problem';
+    }
+    if (roadNamePath.trim().isNotEmpty) {
+      final problem = jsonPathProblem(roadNamePath);
+      if (problem != null) return 'roadNamePath：$problem';
+    }
+    final episodesProblem = jsonPathProblem(episodesPath);
+    if (episodesProblem != null) return 'episodesPath：$episodesProblem';
+    final nameProblem = jsonPathProblem(episodeNamePath);
+    if (nameProblem != null) return 'episodeNamePath：$nameProblem';
+
+    final episodePage = config['episodePage'];
+    if (episodeUrlPath.trim().isNotEmpty) {
+      final urlProblem = jsonPathProblem(episodeUrlPath);
+      if (urlProblem != null) return 'episodeUrlPath：$urlProblem';
+    } else if (episodePage is! Map) {
+      return '必须配置 episodeUrlPath 或 episodePage';
+    }
+    if (episodePage is Map) {
+      final url = (episodePage['url'] ?? '').toString().trim();
+      if (url.isEmpty) return '播放页地址模板不能为空（episodePage.url）';
+    }
+    return null;
+  }
+
+  String? _apiRequestProblem(Map<String, dynamic> request, String label) {
+    final url = (request['url'] ?? '').toString().trim();
+    if (url.isEmpty) return '$label缺少请求地址（request.url）';
+    final method = (request['method'] ?? 'GET').toString().trim().toUpperCase();
+    if (method != 'GET' && method != 'POST') {
+      return '$label只支持 GET/POST，当前为 $method';
+    }
+    return null;
+  }
+
+  String _apiConfigString(
+    Map<String, dynamic> config,
+    String key,
+    String fallback,
+  ) {
+    final value = config[key];
+    return value == null ? fallback : value.toString();
+  }
+
+  String _apiChapterFormat(Map<String, dynamic> config) =>
+      (config['format'] ?? '').toString().trim().toLowerCase() == 'delimited'
+          ? 'delimited'
+          : 'nested';
+
+  String _apiBodyType(Object? raw) {
+    final value = (raw ?? '').toString().trim().toLowerCase();
+    if (value == 'json' || value == 'form') return value;
+    return 'none';
+  }
+
+  Map<String, dynamic> _apiMap(Object? value) {
+    if (value is Map<String, dynamic>) return value;
+    if (value is Map) {
+      return {
+        for (final entry in value.entries) entry.key.toString(): entry.value,
+      };
+    }
+    return const {};
+  }
+
+  String _apiString(Object? value) {
+    if (value == null) return '';
+    if (value is String) return value.trim();
+    return value.toString().trim();
+  }
+
+  Object? _decodeApiJson(String raw) {
+    final text = raw.trim();
+    if (text.isEmpty) {
+      throw const _RuleApiException('接口返回了空内容');
+    }
+    try {
+      return jsonDecode(text);
+    } on FormatException catch (e) {
+      throw _RuleApiException('接口响应不是有效 JSON：${e.message}');
+    }
+  }
+
+  /// 按 Kazumi `ApiRequestConfig` 渲染并组装一次 API 请求。
+  ///
+  /// - URL 模板：`@变量` 用 `Uri.encodeComponent` 编码（照 Kazumi）；
+  /// - query / headers / body：模板变量替换**不**预先编码（交给 Uri / JSON）；
+  /// - 整值恰好是 `@name` 时保留变量原值（保留数字类型，照 Kazumi `_renderValue`）。
+  RuleApiRequest _buildApiRequest(
+    VideoRule rule,
+    Map<String, dynamic> request,
+    Map<String, Object?> variables,
+  ) {
+    final method = (request['method'] ?? 'GET').toString().trim().toUpperCase();
+    if (method != 'GET' && method != 'POST') {
+      throw _RuleApiException('仅支持 GET/POST，当前为 $method', unsupported: true);
+    }
+    final urlTemplate = (request['url'] ?? '').toString().trim();
+    if (urlTemplate.isEmpty) {
+      throw const _RuleApiException('API 请求地址不能为空', unsupported: true);
+    }
+    final renderedUrl =
+        _renderApiTemplate(urlTemplate, variables, encode: true);
+    final resolved = resolveRuleUrl(renderedUrl, rule.baseUrl);
+    if (resolved.isEmpty) {
+      throw _RuleApiException('API 请求 URL 无效：$renderedUrl', unsupported: true);
+    }
+
+    final headers = <String, String>{};
+    final rawHeaders = _apiMap(request['headers']);
+    for (final entry in rawHeaders.entries) {
+      final value = _renderApiValue(entry.value, variables);
+      headers[entry.key.toString()] = value == null ? '' : value.toString();
+    }
+    final ua = rule.headers.userAgent.trim();
+    if (ua.isNotEmpty) headers.putIfAbsent('User-Agent', () => ua);
+    final referer = rule.headers.referer.trim();
+    if (referer.isNotEmpty) headers.putIfAbsent('Referer', () => referer);
+
+    final query = <String, String>{};
+    final rawQuery = _apiMap(request['query']);
+    for (final entry in rawQuery.entries) {
+      final value = _renderApiValue(entry.value, variables);
+      query[entry.key.toString()] = value == null ? '' : value.toString();
+    }
+
+    Uri uri;
+    try {
+      uri = Uri.parse(resolved);
+    } catch (_) {
+      throw _RuleApiException('API 请求 URL 无效：$resolved', unsupported: true);
+    }
+    final mergedQuery = <String, String>{
+      ...uri.queryParameters,
+      ...query,
+    };
+    final fullUri =
+        mergedQuery.isEmpty ? uri : uri.replace(queryParameters: mergedQuery);
+
+    final bodyType = _apiBodyType(request['bodyType']);
+    Object? body;
+    if (method == 'POST' && bodyType != 'none' && request['body'] != null) {
+      final rendered = _renderApiValue(request['body'], variables);
+      if (bodyType == 'json') {
+        body = jsonEncode(rendered);
+        headers.putIfAbsent('Content-Type', () => 'application/json');
+      } else {
+        headers.putIfAbsent(
+          'Content-Type',
+          () => 'application/x-www-form-urlencoded',
+        );
+        if (rendered is Map) {
+          body = rendered.entries.map((entry) {
+            final value = entry.value == null ? '' : entry.value.toString();
+            return '${Uri.encodeQueryComponent(entry.key.toString())}='
+                '${Uri.encodeQueryComponent(value)}';
+          }).join('&');
+        } else if (rendered is String) {
+          body = rendered;
+        } else {
+          body = rendered?.toString() ?? '';
+        }
+      }
+    }
+
+    return RuleApiRequest(
+      method: method,
+      url: fullUri,
+      headers: headers,
+      query: query,
+      bodyType: bodyType,
+      body: body,
+    );
+  }
+
+  String _renderApiTemplate(
+    String template,
+    Map<String, Object?> variables, {
+    bool encode = false,
+  }) {
+    return template.replaceAllMapped(
+      RegExp(r'(?<![A-Za-z0-9_])@([A-Za-z_][A-Za-z0-9_]*)'),
+      (match) {
+        final name = match.group(1)!;
+        if (!variables.containsKey(name)) {
+          throw _RuleApiException('缺少模板变量 @$name', unsupported: true);
+        }
+        final value = variables[name]?.toString() ?? '';
+        return encode ? Uri.encodeComponent(value) : value;
+      },
+    );
+  }
+
+  Object? _renderApiValue(Object? value, Map<String, Object?> variables) {
+    if (value is String) {
+      final exact = RegExp(r'^@([A-Za-z_][A-Za-z0-9_]*)$').firstMatch(value);
+      if (exact != null) {
+        final name = exact.group(1)!;
+        if (!variables.containsKey(name)) {
+          throw _RuleApiException('缺少模板变量 @$name', unsupported: true);
+        }
+        return variables[name];
+      }
+      return _renderApiTemplate(value, variables);
+    }
+    if (value is List) {
+      return [
+        for (final item in value) _renderApiValue(item, variables),
+      ];
+    }
+    if (value is Map) {
+      return {
+        for (final entry in value.entries)
+          entry.key.toString(): _renderApiValue(entry.value, variables),
+      };
+    }
+    return value;
+  }
+
+  Future<RulePage> _fetchApi(RuleApiRequest request) async {
+    try {
+      return await apiFetcher(request).timeout(perSourceTimeout);
+    } on TimeoutException {
+      rethrow;
+    } on RuleFetchException {
+      rethrow;
+    } catch (e) {
+      throw RuleFetchException(_describeFetchError(e));
+    }
+  }
+
   // ==================== 详情 / 目录 ====================
 
   /// 抓详情页并解析线路 + 集；**永不抛**。
-  Future<RuleDetailResult> loadDetail(VideoRule rule, String url) async {
+  ///
+  /// [source] 是 API 模式搜索出来的原始 source 值（章节接口 `@source` /
+  /// `episodePage` 要用）；不传时退回用 [url]。
+  Future<RuleDetailResult> loadDetail(
+    VideoRule rule,
+    String url, {
+    String? source,
+  }) async {
     try {
+      if (rule.chapterMode == 'api') {
+        return await _loadDetailApi(rule, url, source: source);
+      }
       final target = resolveRuleUrl(url, rule.baseUrl);
       if (target.isEmpty) {
         return RuleDetailResult.failure('详情页地址不对（可能是相对链接没拼上 baseUrl）');
@@ -483,6 +935,11 @@ class VideoRuleService {
       );
     } on RuleFetchException catch (e) {
       return RuleDetailResult.failure('打开详情页失败：${e.message}');
+    } on _RuleApiException catch (e) {
+      return RuleDetailResult.failure(
+        e.unsupported ? _unsupportedApiMessage(e.message) : e.message,
+        ruleLikelyBroken: e.unsupported,
+      );
     } on TimeoutException {
       return RuleDetailResult.failure(
         '打开详情页超时（${_durationText(perSourceTimeout)}未返回）',
@@ -490,6 +947,206 @@ class VideoRuleService {
     } catch (e) {
       return RuleDetailResult.failure('解析详情页失败：$e');
     }
+  }
+
+  // ==================== API 模式章节（U 批） ====================
+
+  /// 走 Kazumi `chapterApiConfig`：支持 `nested`（线路 → 剧集嵌套 JSONPath）与
+  /// `delimited`（`$$$` 分线路、`#` 分剧集、`$` 分集名与地址）。
+  Future<RuleDetailResult> _loadDetailApi(
+    VideoRule rule,
+    String url, {
+    String? source,
+  }) async {
+    final problem = _apiChapterProblem(rule);
+    if (problem != null) {
+      return RuleDetailResult.failure(
+        _unsupportedApiMessage(problem),
+        ruleLikelyBroken: true,
+      );
+    }
+    final config = rule.chapterApiConfig!;
+    final sourceRaw = (source ?? url).trim();
+    final request = _buildApiRequest(
+      rule,
+      _apiMap(config['request']),
+      <String, Object?>{'source': sourceRaw},
+    );
+    final page = await _fetchApi(request);
+    final document = _decodeApiJson(page.body);
+
+    final variables = <String, Object?>{'source': sourceRaw};
+    final rawVariables = _apiMap(config['variables']);
+    for (final entry in rawVariables.entries) {
+      final path = (entry.value ?? '').toString();
+      final value = evalJsonPath(document, path);
+      if (value == null) {
+        throw _RuleApiException(
+          '章节接口变量 ${entry.key} 未匹配到值：$path',
+        );
+      }
+      variables[entry.key] = value;
+    }
+
+    final format = _apiChapterFormat(config);
+    final rawRoads = format == 'delimited'
+        ? _parseDelimitedApiRoads(rule, config, document, variables)
+        : _parseNestedApiRoads(rule, config, document, variables);
+    final roads = dedupeRuleRoads([
+      for (var i = 0; i < rawRoads.length; i++)
+        RuleRoad(name: '线路 ${i + 1}', episodes: rawRoads[i]),
+    ]);
+    if (roads.isEmpty) {
+      return RuleDetailResult.failure(
+        '这个源的规则可能已失效：章节接口里没有解析出剧集（检查 chapterApiConfig）',
+        ruleLikelyBroken: true,
+      );
+    }
+    return RuleDetailResult(title: '', roads: roads);
+  }
+
+  List<List<RuleEpisode>> _parseNestedApiRoads(
+    VideoRule rule,
+    Map<String, dynamic> config,
+    Object? document,
+    Map<String, Object?> variables,
+  ) {
+    final roadsPath = _apiConfigString(config, 'roadsPath', r'$.data.roads[*]');
+    final episodesPath =
+        _apiConfigString(config, 'episodesPath', r'$.episodes[*]');
+    final episodeNamePath =
+        _apiConfigString(config, 'episodeNamePath', r'$.name');
+    final episodeUrlPath =
+        _apiConfigString(config, 'episodeUrlPath', r'$.url');
+    final hasRoads = roadsPath.trim().isNotEmpty;
+    final roadNodes =
+        hasRoads ? evalJsonPathAll(document, roadsPath) : <Object?>[document];
+    final out = <List<RuleEpisode>>[];
+    for (var roadIndex = 0; roadIndex < roadNodes.length; roadIndex++) {
+      final roadNode = roadNodes[roadIndex];
+      final episodeNodes = evalJsonPathAll(roadNode, episodesPath);
+      final episodes = <RuleEpisode>[];
+      for (var episodeIndex = 0;
+          episodeIndex < episodeNodes.length;
+          episodeIndex++) {
+        final episodeNode = episodeNodes[episodeIndex];
+        final name = _apiString(evalJsonPath(episodeNode, episodeNamePath));
+        final rawUrl = episodeUrlPath.trim().isEmpty
+            ? ''
+            : _apiString(evalJsonPath(episodeNode, episodeUrlPath));
+        final pageUrl = _resolveApiEpisodeUrl(
+          rule,
+          config,
+          variables,
+          rawUrl: rawUrl,
+          roadIndex: roadIndex,
+          episodeIndex: episodeIndex,
+        );
+        if (pageUrl.isEmpty) continue;
+        episodes.add(RuleEpisode(
+          name: name.isEmpty ? '第${episodeIndex + 1}集' : name,
+          url: pageUrl,
+        ));
+      }
+      out.add(episodes);
+    }
+    return out;
+  }
+
+  List<List<RuleEpisode>> _parseDelimitedApiRoads(
+    VideoRule rule,
+    Map<String, dynamic> config,
+    Object? document,
+    Map<String, Object?> variables,
+  ) {
+    final episodesPath = _apiConfigString(config, 'roadEpisodesPath', '');
+    final roadSeparator = _apiConfigString(config, 'roadSeparator', r'$$$');
+    final episodeSeparator = _apiConfigString(config, 'episodeSeparator', '#');
+    final fieldSeparator = _apiConfigString(config, 'fieldSeparator', r'$');
+    final episodesValue = _apiString(evalJsonPath(document, episodesPath));
+    if (episodesValue.isEmpty) return const [];
+    final roadGroups = episodesValue.split(roadSeparator);
+    final out = <List<RuleEpisode>>[];
+    for (var roadIndex = 0; roadIndex < roadGroups.length; roadIndex++) {
+      final episodes = <RuleEpisode>[];
+      final entries = roadGroups[roadIndex].split(episodeSeparator);
+      for (var episodeIndex = 0;
+          episodeIndex < entries.length;
+          episodeIndex++) {
+        final entry = entries[episodeIndex].trim();
+        if (entry.isEmpty) continue;
+        final separatorIndex = entry.indexOf(fieldSeparator);
+        if (separatorIndex < 0) continue;
+        final name = entry.substring(0, separatorIndex).trim();
+        final rawUrl = entry
+            .substring(separatorIndex + fieldSeparator.length)
+            .trim();
+        final pageUrl = _resolveApiEpisodeUrl(
+          rule,
+          config,
+          variables,
+          rawUrl: rawUrl,
+          roadIndex: roadIndex,
+          episodeIndex: episodeIndex,
+        );
+        if (pageUrl.isEmpty) continue;
+        episodes.add(RuleEpisode(
+          name: name.isEmpty ? '第${episodeIndex + 1}集' : name,
+          url: pageUrl,
+        ));
+      }
+      out.add(episodes);
+    }
+    return out;
+  }
+
+  /// 单集地址：有 `episodePage` 就按模板渲染（变量含 `episodeUrl` / 0 基与
+  /// 1 基的线路、剧集下标），否则把 `episodeUrlPath` 取到的地址按 baseUrl 归一。
+  String _resolveApiEpisodeUrl(
+    VideoRule rule,
+    Map<String, dynamic> config,
+    Map<String, Object?> rootVariables, {
+    required String rawUrl,
+    required int roadIndex,
+    required int episodeIndex,
+  }) {
+    final episodePageRaw = config['episodePage'];
+    if (episodePageRaw is! Map) {
+      return resolveRuleUrl(rawUrl, rule.baseUrl);
+    }
+    final episodePage = _apiMap(episodePageRaw);
+    final urlTemplate = (episodePage['url'] ?? '').toString().trim();
+    if (urlTemplate.isEmpty) {
+      throw const _RuleApiException('播放页地址模板不能为空', unsupported: true);
+    }
+    final variables = <String, Object?>{
+      ...rootVariables,
+      'episodeUrl': rawUrl,
+      'roadIndex': roadIndex,
+      'roadNumber': roadIndex + 1,
+      'episodeIndex': episodeIndex,
+      'episodeNumber': episodeIndex + 1,
+    };
+    final renderedPath =
+        _renderApiTemplate(urlTemplate, variables, encode: true);
+    Uri? uri;
+    try {
+      uri = Uri.parse(renderedPath);
+    } catch (_) {
+      uri = null;
+    }
+    if (uri == null) {
+      throw _RuleApiException('剧集页面 URL 无效：$renderedPath', unsupported: true);
+    }
+    final query = <String, String>{...uri.queryParameters};
+    final rawQuery = _apiMap(episodePage['query']);
+    for (final entry in rawQuery.entries) {
+      final key = _renderApiTemplate(entry.key.toString(), variables);
+      final value = _renderApiValue(entry.value, variables);
+      query[key] = value == null ? '' : value.toString();
+    }
+    final merged = query.isEmpty ? uri : uri.replace(queryParameters: query);
+    return resolveRuleUrl(merged.toString(), rule.baseUrl);
   }
 
   List<RuleEpisode> _episodesOf(
@@ -610,7 +1267,7 @@ class VideoRuleService {
       return null;
     }
     final item = group.items.first;
-    final detail = await loadDetail(rule, item.url);
+    final detail = await loadDetail(rule, item.url, source: item.source);
     if (!detail.ok) {
       debugPrint('[video_rule] 跨源「${rule.name}」详情失败：${detail.error}');
       return null;
@@ -1093,6 +1750,12 @@ Future<RulePage> dioFetcher(Uri url, Map<String, String> headers) async {
       validateStatus: (status) => status != null && status >= 200 && status < 400,
     ),
   );
+  return _decodeDioPage(response);
+}
+
+/// 一次 Dio 字节响应 → [RulePage]（xpath 抓页与 API 抓取共用同一套解码：
+/// 按字节抓再走 `decodeTextBytes`，GBK / 误声明 UTF-8 都能正确解）。
+RulePage _decodeDioPage(Response<List<int>> response) {
   final bytes = response.data;
   if (bytes == null || bytes.isEmpty) {
     throw const RuleFetchException('站点返回了空内容');
@@ -1108,6 +1771,35 @@ Future<RulePage> dioFetcher(Uri url, Map<String, String> headers) async {
     body: body,
     encoding: decoded.encoding,
   );
+}
+
+/// API 模式默认抓取实现（U 批）：支持 GET / POST（`body` 已由服务层渲染为
+/// JSON / 表单串），其余与 [dioFetcher] 同一套 UA、字节抓取与 GBK 解码。
+Future<RulePage> dioApiFetcher(RuleApiRequest request) async {
+  final dio = Dio(BaseOptions(
+    connectTimeout: const Duration(seconds: 15),
+    receiveTimeout: const Duration(seconds: 20),
+    followRedirects: true,
+  ));
+  final headers = <String, dynamic>{
+    'User-Agent':
+        'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 '
+            '(KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+    'Accept': 'application/json,text/plain,*/*',
+    ...request.headers,
+  };
+  final response = await dio.requestUri<List<int>>(
+    request.url,
+    data: request.method == 'POST' ? request.body : null,
+    options: Options(
+      method: request.method,
+      responseType: ResponseType.bytes,
+      validateStatus: (status) =>
+          status != null && status >= 200 && status < 400,
+      headers: headers,
+    ),
+  );
+  return _decodeDioPage(response);
 }
 
 String? _charsetOf(String? contentType) {

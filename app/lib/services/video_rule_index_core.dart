@@ -277,7 +277,45 @@ Map<String, dynamic> normalizeVideoRuleSourceEntry(Map<String, dynamic> raw) {
   if (referer.isNotEmpty) headers['referer'] = referer;
   if (headers.isNotEmpty) map['headers'] = headers;
 
+  // U 批：API 模式字段透传（Kazumi `searchMode` / `chapterMode` /
+  // `searchApiConfig` / `chapterApiConfig`）。这几个键本来就随 map 拷贝带过来了，
+  // 这里显式做大小写归一 / 深拷贝：避免上游写成 `SearchMode`、或调用方改返回的
+  // Map 时反向污染原始索引对象。配置内部是 JSON，一个字段都不改写。
+  final searchMode = textOf('searchMode');
+  if (searchMode.isNotEmpty) {
+    map['searchMode'] = searchMode.toLowerCase() == 'api' ? 'api' : 'xpath';
+  }
+  final chapterMode = textOf('chapterMode');
+  if (chapterMode.isNotEmpty) {
+    map['chapterMode'] = chapterMode.toLowerCase() == 'api' ? 'api' : 'xpath';
+  }
+  for (final key in const ['searchApiConfig', 'chapterApiConfig']) {
+    final found = _findKey(map, [key]);
+    if (found == null) continue;
+    final value = map[found];
+    if (value is Map) {
+      map[key] = {
+        for (final entry in value.entries)
+          entry.key.toString(): _deepCopyJsonValue(entry.value),
+      };
+    }
+  }
+
   return map;
+}
+
+/// 深拷贝 JSON 值（索引核心保持零依赖，不 import 模型层）。
+Object? _deepCopyJsonValue(Object? value) {
+  if (value is Map) {
+    return {
+      for (final entry in value.entries)
+        entry.key.toString(): _deepCopyJsonValue(entry.value),
+    };
+  }
+  if (value is List) {
+    return [for (final item in value) _deepCopyJsonValue(item)];
+  }
+  return value;
 }
 
 /// 这条 JSON 是不是 Kazumi 写法的规则文件（只认它独有的键名）。

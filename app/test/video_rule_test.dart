@@ -9,6 +9,7 @@
 import 'package:flutter_test/flutter_test.dart';
 
 import 'package:bili_whitelist_app/models/video_rule.dart';
+import 'package:bili_whitelist_app/services/video_rule_index_core.dart';
 
 Map<String, dynamic> _sample({String? id}) => {
       'schema': 1,
@@ -223,5 +224,154 @@ void main() {
       'play': {'prefer': const <String>[]},
     });
     expect(empty.play.prefer, kDefaultVideoRulePrefer);
+  });
+
+  // ==================== U 批：API 模式字段 ====================
+
+  Map<String, dynamic> apiSample() => {
+        'name': 'API 源',
+        'baseUrl': 'https://api.example/',
+        'version': '1.2',
+        'searchMode': 'api',
+        'chapterMode': 'api',
+        'searchApiConfig': {
+          'request': {
+            'method': 'POST',
+            'url': 'https://api.example/search',
+            'query': {'wd': '@keyword', 'limit': 30},
+            'bodyType': 'json',
+            'body': {
+              'keyword': '@keyword',
+              'filter': {
+                'type': [2],
+              },
+            },
+          },
+          'listPath': r'$.data[*]',
+          'namePath': r'$.name_cn',
+          'sourcePath': r'$.id',
+          'sourceTemplate': '',
+        },
+        'chapterApiConfig': {
+          'request': {
+            'method': 'GET',
+            'url': 'https://api.example/episodes',
+            'query': {'id': '@source'},
+          },
+          'format': 'delimited',
+          'roadNamesPath': r'$.from',
+          'roadEpisodesPath': r'$.urls',
+          'roadSeparator': r'$$$',
+          'episodeSeparator': '#',
+          'fieldSeparator': r'$',
+        },
+      };
+
+  test('API 字段 JSON 往返不丢（searchMode/chapterMode/两份配置）', () {
+    final rule = parseVideoRule(apiSample());
+    expect(rule.searchMode, 'api');
+    expect(rule.chapterMode, 'api');
+    expect(rule.searchApiConfig, isNotNull);
+    expect(rule.chapterApiConfig, isNotNull);
+
+    final json = rule.toJson();
+    expect(json['searchMode'], 'api');
+    expect(json['chapterMode'], 'api');
+    final searchConfig = json['searchApiConfig'] as Map<String, dynamic>;
+    expect((searchConfig['request'] as Map)['method'], 'POST');
+    expect((searchConfig['request'] as Map)['body'], isNotNull);
+    expect((json['chapterApiConfig'] as Map)['format'], 'delimited');
+
+    // 再解析一遍必须逐键相等（存储 → 重启 → 再存储不漂移）
+    expect(parseVideoRule(json).toJson(), equals(json));
+  });
+
+  test('rebuildVideoRule / normalize 都保留 API 字段', () {
+    final rule = parseVideoRule(apiSample());
+    final rebuilt = rebuildVideoRule(rule, enabled: false);
+    expect(rebuilt.enabled, isFalse);
+    expect(rebuilt.searchMode, 'api');
+    expect(rebuilt.chapterMode, 'api');
+    expect(rebuilt.searchApiConfig, equals(rule.searchApiConfig));
+    expect(rebuilt.chapterApiConfig, equals(rule.chapterApiConfig));
+
+    final normalized = normalizeVideoRule(rule);
+    expect(normalized.searchMode, 'api');
+    expect(normalized.searchApiConfig, equals(rule.searchApiConfig));
+    expect(normalized.chapterApiConfig, equals(rule.chapterApiConfig));
+  });
+
+  test('mode 默认 xpath；未知值归一 xpath；配置字符串也认', () {
+    final plain = parseVideoRule({'name': 'X', 'baseUrl': 'https://x.example'});
+    expect(plain.searchMode, 'xpath');
+    expect(plain.chapterMode, 'xpath');
+    expect(plain.searchApiConfig, isNull);
+    expect(plain.toJson().containsKey('searchApiConfig'), isFalse);
+
+    final weird = parseVideoRule({
+      'name': 'X',
+      'baseUrl': 'https://x.example',
+      'searchMode': 'API',
+      'chapterMode': 'html',
+      'searchApiConfig': '{"listPath":"\$.list[*]"}',
+      'chapterApiConfig': 'not-json',
+    });
+    expect(weird.searchMode, 'api');
+    expect(weird.chapterMode, 'xpath');
+    expect(weird.searchApiConfig?['listPath'], r'$.list[*]');
+    expect(weird.chapterApiConfig, isNull);
+  });
+
+  test('配置内部字段不改写；normalize 返回的是独立深拷贝', () {
+    final rule = parseVideoRule(apiSample());
+    final normalized = normalizeVideoRule(rule);
+    expect(normalized.searchApiConfig, equals(rule.searchApiConfig));
+    (normalized.searchApiConfig!['request'] as Map)['method'] = 'PATCH';
+    expect((rule.searchApiConfig!['request'] as Map)['method'], 'POST');
+  });
+
+  test('索引透传：normalizeVideoRuleSourceEntry 不丢 API 字段', () {
+    final raw = <String, dynamic>{
+      'name': 'cyfz',
+      'baseURL': 'https://www.cyfz.org',
+      'version': '1.1',
+      'searchMode': 'API',
+      'chapterMode': 'api',
+      'searchApiConfig': {
+        'request': {
+          'method': 'GET',
+          'url': 'https://www.cyfz.org/index.php/ajax/suggest',
+          'query': {'mid': '1', 'wd': '@keyword'},
+        },
+        'listPath': r'$.list[*]',
+        'namePath': r'$.name',
+        'sourcePath': r'$.id',
+      },
+      'chapterApiConfig': {
+        'request': {
+          'method': 'GET',
+          'url': 'https://www.cyfz.org/api.php/app/video_detail',
+          'query': {'id': '@source'},
+        },
+        'format': 'delimited',
+        'roadNamesPath': r'$.data.vod_play_from',
+        'roadEpisodesPath': r'$.data.vod_play_url',
+      },
+    };
+    final entry = normalizeVideoRuleSourceEntry(raw);
+    expect(entry['baseUrl'], 'https://www.cyfz.org');
+    expect(entry['searchMode'], 'api');
+    expect(entry['chapterMode'], 'api');
+    expect(entry['searchApiConfig'], isNotNull);
+    expect(entry['chapterApiConfig'], isNotNull);
+
+    final rule = parseVideoRule(entry);
+    expect(rule.searchMode, 'api');
+    expect(rule.chapterMode, 'api');
+    expect(rule.searchApiConfig?['listPath'], r'$.list[*]');
+    expect(
+      (rule.chapterApiConfig?['request'] as Map)['url'],
+      'https://www.cyfz.org/api.php/app/video_detail',
+    );
   });
 }

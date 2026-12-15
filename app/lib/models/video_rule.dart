@@ -21,6 +21,10 @@
 /// }
 /// ```
 /// - 只有 [VideoRule.name] / [VideoRule.baseUrl] 是必填；
+/// - **U 批（v2.90.0）**：Kazumi API 模式字段按同名接进来 —— `searchMode` /
+///   `chapterMode`（`xpath` | `api`）、`searchApiConfig` / `chapterApiConfig`
+///   （原样 JSON Map，内部不改写）；模型只负责存取 / 透传，执行在
+///   `services/video_rule_service.dart`；
 /// - 选择器**复用** `services/book_rule/selector.dart` 的 [parseSelector]
 ///   （CSS / XPath / `@text` / `@attr:x` / `||` / `&&` / 链式 / 索引都能用），
 ///   但**不复用 legado 的整套字段语义**；
@@ -39,6 +43,8 @@
 /// 规则是用户手抄 / 从网上抄的 JSON，缺字段、类型错、选择器写坏都不该让
 /// 整个规则列表崩掉。解析层全部容错，坏数据由 [isUsableVideoRule] 逐条过滤。
 library;
+
+import 'dart:convert';
 
 import '../services/book_rule/selector.dart';
 
@@ -80,6 +86,20 @@ class VideoRule {
   final VideoPlayRule play;
   final VideoHeaders headers;
 
+  /// 搜索模式（U 批，照 Kazumi `Plugin.searchMode`）：`xpath`（默认，HTML 选择器）
+  /// / `api`（JSON 接口，配置在 [searchApiConfig]）。
+  final String searchMode;
+
+  /// 章节模式（U 批，照 Kazumi `Plugin.chapterMode`）：`xpath` / `api`。
+  final String chapterMode;
+
+  /// API 搜索配置（Kazumi `searchApiConfig` 原样结构：`request` / `listPath` /
+  /// `namePath` / `sourcePath` / `sourceTemplate`）。内部是 JSON，清洗不改写。
+  final Map<String, dynamic>? searchApiConfig;
+
+  /// API 章节配置（Kazumi `chapterApiConfig` 原样结构）。
+  final Map<String, dynamic>? chapterApiConfig;
+
   const VideoRule({
     this.schema = kVideoRuleSchema,
     this.id = '',
@@ -91,6 +111,10 @@ class VideoRule {
     this.chapters = const VideoChaptersRule(),
     this.play = const VideoPlayRule(),
     this.headers = const VideoHeaders(),
+    this.searchMode = 'xpath',
+    this.chapterMode = 'xpath',
+    this.searchApiConfig,
+    this.chapterApiConfig,
   });
 
   /// 存储 / 去重键。
@@ -107,6 +131,10 @@ class VideoRule {
         'chapters': chapters.toJson(),
         'play': play.toJson(),
         'headers': headers.toJson(),
+        'searchMode': searchMode,
+        'chapterMode': chapterMode,
+        if (searchApiConfig != null) 'searchApiConfig': searchApiConfig,
+        if (chapterApiConfig != null) 'chapterApiConfig': chapterApiConfig,
       };
 
   @override
@@ -284,6 +312,10 @@ VideoRule parseVideoRule(Map<String, dynamic> json) {
       chapters: VideoChaptersRule.fromJson(_asMap(json['chapters'])),
       play: VideoPlayRule.fromJson(_asMap(json['play'])),
       headers: VideoHeaders.fromJson(_asMap(json['headers'])),
+      searchMode: _cleanRuleMode(json['searchMode']),
+      chapterMode: _cleanRuleMode(json['chapterMode']),
+      searchApiConfig: _asJsonMapOrNull(json['searchApiConfig']),
+      chapterApiConfig: _asJsonMapOrNull(json['chapterApiConfig']),
     ),
   );
 }
@@ -330,6 +362,11 @@ VideoRule normalizeVideoRule(VideoRule rule) {
       userAgent: _cleanHeaderValue(rule.headers.userAgent),
       referer: _cleanHeaderValue(rule.headers.referer),
     ),
+    searchMode: _cleanRuleMode(rule.searchMode),
+    chapterMode: _cleanRuleMode(rule.chapterMode),
+    // API 配置内部是 JSON 结构，只做深拷贝，不改写字段
+    searchApiConfig: _deepCopyJsonMap(rule.searchApiConfig),
+    chapterApiConfig: _deepCopyJsonMap(rule.chapterApiConfig),
   );
 }
 
@@ -364,6 +401,10 @@ VideoRule rebuildVideoRule(VideoRule rule, {bool? enabled}) => VideoRule(
       chapters: rule.chapters,
       play: rule.play,
       headers: rule.headers,
+      searchMode: rule.searchMode,
+      chapterMode: rule.chapterMode,
+      searchApiConfig: rule.searchApiConfig,
+      chapterApiConfig: rule.chapterApiConfig,
     );
 
 /// 比较两条规则的版本号：>0 表示 [candidate] 更新，<0 表示更旧，0 = 同版本。
@@ -496,6 +537,49 @@ String _cleanMethod(String raw) {
 String _cleanToken(String raw, String fallback) {
   final v = raw.trim().toLowerCase();
   return v.isEmpty ? fallback : v;
+}
+
+/// 规则模式：只认 `api`，其余（含空）一律 `xpath`（照 Kazumi `RuleMode.normalize`）。
+String _cleanRuleMode(Object? v) =>
+    _asString(v).trim().toLowerCase() == 'api' ? 'api' : 'xpath';
+
+/// API 配置：Map 或 JSON 字符串都接（手抄规则可能写成字符串），否则 null。
+/// 内部字段一个不改，深拷贝保证调用方改返回值不会串到模型里。
+Map<String, dynamic>? _asJsonMapOrNull(Object? v) {
+  Object? raw = v;
+  if (raw is String) {
+    final text = raw.trim();
+    if (text.isEmpty) return null;
+    try {
+      raw = jsonDecode(text);
+    } catch (_) {
+      return null;
+    }
+  }
+  if (raw is! Map) return null;
+  return {
+    for (final entry in raw.entries)
+      entry.key.toString(): _deepCopyJson(entry.value),
+  };
+}
+
+Map<String, dynamic>? _deepCopyJsonMap(Map<String, dynamic>? map) {
+  if (map == null) return null;
+  return {
+    for (final entry in map.entries)
+      entry.key: _deepCopyJson(entry.value),
+  };
+}
+
+Object? _deepCopyJson(Object? value) {
+  if (value is Map) {
+    return {
+      for (final entry in value.entries)
+        entry.key.toString(): _deepCopyJson(entry.value),
+    };
+  }
+  if (value is List) return [for (final item in value) _deepCopyJson(item)];
+  return value;
 }
 
 List<String> _normalizePrefer(List<String> raw) {
