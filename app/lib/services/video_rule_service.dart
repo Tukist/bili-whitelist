@@ -968,18 +968,32 @@ String? _selectorProblem(SelectorValue selector) {
       return null;
     case SelectorKind.xpath:
       final lower = selector.query.toLowerCase();
-      // `contains(@a,'v')` / `starts-with(@a,'v')` 引擎已经会算（O2，见
-      // `video_rule_html.dart` 的 `_applyXPathPredicate`）；这里挡的是**仍然**
-      // 算不了的那些：`text()`（要看文本节点）、轴、`@*`。
-      for (final token in const [
-        'text()',
-        'following-',
-        'preceding-',
-        'ancestor',
-        'descendant',
-        '@*',
-      ]) {
-        if (lower.contains(token)) return 'XPath 的 $token 暂不支持';
+      // 本版支持的：`contains(@a,'v')` / `starts-with(@a,'v')`（O2）、
+      // `text()='v'` / `text()="v"`、轴 `parent::` / `following-sibling::` /
+      // `preceding-sibling::` / `child::`、联合 `|`（S 批，见
+      // `video_rule_html.dart` 的 `selectXPath`）。这里挡的是**仍然算不了**的：
+      // `contains(text(),…)`、其它轴的 `::`、`@*`、以及剩余任何 `text()`。
+      if (lower.contains('@*')) return 'XPath 的 @* 暂不支持';
+      if (RegExp(r'(contains|starts-with)\s*\(\s*text\s*\(').hasMatch(lower)) {
+        return 'XPath 的 contains(text(),…) 暂不支持';
+      }
+      // 去掉已支持的 `text()='v'` / `text()="v"` 后还剩下 text() → 其它用法不支持
+      final restText = lower.replaceAll(
+        RegExp(r'''text\(\s*\)\s*=\s*(?:"[^"]*"|'[^']*')'''),
+        '',
+      );
+      if (restText.contains('text()')) return 'XPath 的 text() 暂不支持';
+      for (final match in RegExp(r'([a-z][a-z-]*)::').allMatches(lower)) {
+        final axis = match.group(1)!;
+        if (axis != 'parent' &&
+            axis != 'following-sibling' &&
+            axis != 'preceding-sibling' &&
+            axis != 'child') {
+          return 'XPath 的 $axis:: 轴暂不支持';
+        }
+      }
+      if (lower.contains('ancestor') || lower.contains('descendant')) {
+        return 'XPath 的 ancestor / descendant 轴暂不支持';
       }
       return null;
     case SelectorKind.jsonPath:

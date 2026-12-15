@@ -19,8 +19,10 @@
 ///   后代（空格）与直接子（`>`）组合，逗号分组；`:xxx` 伪类**不支持**
 ///   （解析期判 unsupported，绝不猜语义）；
 /// - XPath：`/`、`//`、`*`、`[N]`（1 基，按父节点分组）、`[@attr]`、
-///   `[@attr='v']`、`[last()]`、`[contains(@attr,'v')]`、`[starts-with(@attr,'v')]`。
-///   `text()` / `contains(text(),…)` / 轴（`following-sibling` 等）仍然不支持
+///   `[@attr='v']`、`[last()]`、`[contains(@attr,'v')]`、`[starts-with(@attr,'v')]`、
+///   `[text()='v']`（单双引号）、轴 `parent::` / `following-sibling::` /
+///   `preceding-sibling::` / `child::`、联合 `A | B`（文档顺序合并去重）。
+///   `contains(text(),…)` / `following::` / `ancestor::` 等仍然不支持
 ///   —— 那类规则交给用户改写或等后续版本。
 library;
 
@@ -918,37 +920,93 @@ bool _matchComplex(
 // XPath（子集）
 // ===========================================================================
 
-/// 一条 XPath 步：`//` 或 `/` + 标签名 + 谓词。
+/// 本版支持的 XPath 轴。
+enum _XPathAxis { child, parent, followingSibling, precedingSibling }
+
+/// 一条 XPath 步：`//` 或 `/` + 轴 + 标签名 + 谓词。
 class _XPathStep {
   final bool descendant; // true = `//`，false = `/`
+  final _XPathAxis axis;
   final String tag; // '*' = 任意
   final List<String> predicates;
 
-  const _XPathStep(this.descendant, this.tag, this.predicates);
+  const _XPathStep(
+    this.descendant,
+    this.tag,
+    this.predicates, {
+    this.axis = _XPathAxis.child,
+  });
 }
 
 /// 求值 XPath 子集；不支持的写法返回空列表。
+///
+/// 联合 `A | B`：各支分别求值，再按 **HTML 文档顺序**合并去重——不是按
+/// 表达式里 A、B 的书写顺序（同一条规则换一下两支的先后，结果顺序不该变）。
 List<HtmlNode> selectXPath(HtmlNode root, String query) {
-  final steps = _parseXPath(query);
-  if (steps == null) return const [];
+  final branches = _splitXPathUnion(query);
+  if (branches.isEmpty) return const [];
+  final merged = <HtmlNode>[];
+  final seen = <HtmlNode>{};
+  for (final branch in branches) {
+    final steps = _parseXPath(branch);
+    if (steps == null) continue;
+    for (final node in _evalXPathSteps(root, steps)) {
+      if (seen.add(node)) merged.add(node);
+    }
+  }
+  if (merged.isEmpty) return const [];
+  return _sortInDocumentOrder(root, merged);
+}
+
+/// 按步骤求值单支 XPath。
+List<HtmlNode> _evalXPathSteps(HtmlNode root, List<_XPathStep> steps) {
   var nodes = <HtmlNode>[root];
   for (final step in steps) {
     final candidates = <HtmlNode>[];
     for (final node in nodes) {
-      if (step.descendant) {
-        candidates.addAll(allElements(node));
-      } else {
-        for (final child in node.children) {
-          if (child.isElement) candidates.add(child);
-        }
+      switch (step.axis) {
+        case _XPathAxis.child:
+          if (step.descendant) {
+            candidates.addAll(allElements(node));
+          } else {
+            for (final child in node.children) {
+              if (child.isElement) candidates.add(child);
+            }
+          }
+        case _XPathAxis.parent:
+          final parent = node.parent;
+          if (parent != null && parent.isElement) candidates.add(parent);
+        case _XPathAxis.followingSibling:
+          final parent = node.parent;
+          if (parent != null) {
+            final start = parent.children.indexOf(node);
+            if (start >= 0) {
+              for (var i = start + 1; i < parent.children.length; i++) {
+                final sibling = parent.children[i];
+                if (sibling.isElement) candidates.add(sibling);
+              }
+            }
+          }
+        case _XPathAxis.precedingSibling:
+          final parent = node.parent;
+          if (parent != null) {
+            final end = parent.children.indexOf(node);
+            if (end >= 0) {
+              // 轴本身是反向轴，但节点集合按文档顺序收集（与最终结果一致）
+              for (var i = 0; i < end; i++) {
+                final sibling = parent.children[i];
+                if (sibling.isElement) candidates.add(sibling);
+              }
+            }
+          }
       }
     }
-    final filtered = <HtmlNode>[
-      for (final node in candidates)
+    final unique = _dedupeNodes(candidates);
+    var result = <HtmlNode>[
+      for (final node in unique)
         if (step.tag == '*' || node.tag == step.tag) node,
     ];
     // `[N]` / `[last()]` 按父节点分组（XPath 语义）；属性谓词不分
-    var result = filtered;
     for (final predicate in step.predicates) {
       result = _applyXPathPredicate(result, predicate);
       if (result.isEmpty) break;
@@ -957,6 +1015,65 @@ List<HtmlNode> selectXPath(HtmlNode root, String query) {
     if (nodes.isEmpty) return const [];
   }
   return nodes;
+}
+
+/// 顶层 `|` 切联合（引号 / `[]` / `()` 里的不算）。
+List<String> _splitXPathUnion(String query) {
+  final out = <String>[];
+  final buffer = StringBuffer();
+  var depth = 0;
+  var quote = '';
+  for (var i = 0; i < query.length; i++) {
+    final ch = query[i];
+    if (quote.isNotEmpty) {
+      buffer.write(ch);
+      if (ch == quote) quote = '';
+      continue;
+    }
+    if (ch == '"' || ch == "'") {
+      quote = ch;
+      buffer.write(ch);
+      continue;
+    }
+    if (ch == '[' || ch == '(') {
+      depth++;
+    } else if (ch == ']' || ch == ')') {
+      if (depth > 0) depth--;
+    } else if (ch == '|' && depth == 0) {
+      final part = buffer.toString().trim();
+      if (part.isNotEmpty) out.add(part);
+      buffer.clear();
+      continue;
+    }
+    buffer.write(ch);
+  }
+  final last = buffer.toString().trim();
+  if (last.isNotEmpty) out.add(last);
+  return out;
+}
+
+/// 联合结果按 HTML 文档顺序排序（同一节点只留一份，由调用方去重）。
+List<HtmlNode> _sortInDocumentOrder(HtmlNode root, List<HtmlNode> nodes) {
+  if (nodes.length <= 1) return nodes;
+  final order = <HtmlNode, int>{};
+  var index = 0;
+  void visit(HtmlNode node) {
+    order[node] = index++;
+    for (final child in node.children) {
+      visit(child);
+    }
+  }
+
+  visit(root);
+  final indexed = <(int, int, HtmlNode)>[
+    for (var i = 0; i < nodes.length; i++)
+      (order[nodes[i]] ?? ((1 << 30) + i), i, nodes[i]),
+  ];
+  indexed.sort((a, b) {
+    final byOrder = a.$1.compareTo(b.$1);
+    return byOrder != 0 ? byOrder : a.$2.compareTo(b.$2);
+  });
+  return [for (final item in indexed) item.$3];
 }
 
 List<HtmlNode> _applyXPathPredicate(List<HtmlNode> nodes, String predicate) {
@@ -1020,6 +1137,19 @@ List<HtmlNode> _applyXPathPredicate(List<HtmlNode> nodes, String predicate) {
         if (_attrMatches(node.attribute(name), value, kind)) node,
     ];
   }
+  // `text()='1'` / `text()="1"`：看节点自身文字（直接子文本节点，折叠空白后
+  // 去首尾；`<a> 1 </a>` 与 `<a>1</a>` 都算 1）。
+  final textEquals = RegExp(
+    r'''^text\(\)\s*=\s*(?:"([^"]*)"|'([^']*)')$''',
+    caseSensitive: false,
+  ).firstMatch(text);
+  if (textEquals != null) {
+    final value = textEquals.group(1) ?? textEquals.group(2) ?? '';
+    return [
+      for (final node in nodes)
+        if (node.ownText == value) node,
+    ];
+  }
   return const [];
 }
 
@@ -1045,6 +1175,26 @@ List<_XPathStep>? _parseXPath(String query) {
   }
   if (i >= text.length) return null;
   while (i < text.length) {
+    // 可选轴前缀：`parent::` / `following-sibling::` / `preceding-sibling::` /
+    // `child::`；其它轴（`following::` / `ancestor::` 等）明确判解析失败。
+    var axis = _XPathAxis.child;
+    final axisMatch = RegExp(r'([A-Za-z][\w-]*)::').matchAsPrefix(text, i);
+    if (axisMatch != null) {
+      final name = axisMatch.group(1)!.toLowerCase();
+      switch (name) {
+        case 'child':
+          axis = _XPathAxis.child;
+        case 'parent':
+          axis = _XPathAxis.parent;
+        case 'following-sibling':
+          axis = _XPathAxis.followingSibling;
+        case 'preceding-sibling':
+          axis = _XPathAxis.precedingSibling;
+        default:
+          return null;
+      }
+      i = axisMatch.end;
+    }
     final tagMatch = RegExp(r'(\*|[A-Za-z][\w:-]*)').matchAsPrefix(text, i);
     if (tagMatch == null) return null;
     final tag = tagMatch.group(1)!.toLowerCase();
@@ -1056,7 +1206,7 @@ List<_XPathStep>? _parseXPath(String query) {
       predicates.add(text.substring(i + 1, close));
       i = close + 1;
     }
-    steps.add(_XPathStep(descendant, tag, predicates));
+    steps.add(_XPathStep(descendant, tag, predicates, axis: axis));
     if (i >= text.length) break;
     if (text[i] != '/') return null;
     descendant = i + 1 < text.length && text[i + 1] == '/';

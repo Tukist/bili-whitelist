@@ -560,6 +560,138 @@ void main() {
       expect(calls, 0);
     });
   });
+
+  // ==================== S 批：XPath 文本谓词 / 轴 / 联合 ====================
+  group('XPath S 批：text() 谓词 / 轴 / 联合', () {
+    const html = '''
+<html><body>
+  <ul class="eps">
+    <li><a href="/1">1</a></li>
+    <li><a href="/2">2</a></li>
+    <li><a href="/3">3</a></li>
+    <li><a href="/4"> 4 </a></li>
+  </ul>
+</body></html>
+''';
+
+    test("text()='v' 与 text()=\"v\" 只匹配自身文字相等的节点", () {
+      final doc = parseHtml(html);
+      expect(
+        evaluateSelector(doc, parseSelector("xpath://a[text()='1']"))
+            .map((h) => h.value)
+            .toList(),
+        ['1'],
+      );
+      expect(
+        evaluateSelector(doc, parseSelector('xpath://a[text()="2"]'))
+            .map((h) => h.value)
+            .toList(),
+        ['2'],
+      );
+      // HTML 空白折叠后比较
+      expect(
+        evaluateSelector(doc, parseSelector("xpath://a[text()='4']"))
+            .map((h) => h.node.attribute('href'))
+            .toList(),
+        ['/4'],
+      );
+      expect(
+        evaluateSelector(doc, parseSelector("xpath://a[text()='9']")),
+        isEmpty,
+      );
+    });
+
+    test('parent:: / following-sibling:: / preceding-sibling:: / child::', () {
+      final doc = parseHtml(html);
+      expect(
+        evaluateSelector(
+                doc, parseSelector("xpath://a[text()='2']/parent::li"))
+            .map((h) => h.node.tag)
+            .toList(),
+        ['li'],
+      );
+      expect(
+        evaluateSelector(doc,
+                parseSelector("xpath://a[text()='2']/parent::li/following-sibling::li/a@href"))
+            .map((h) => h.value)
+            .toList(),
+        ['/3', '/4'],
+      );
+      expect(
+        evaluateSelector(doc,
+                parseSelector("xpath://a[text()='3']/parent::li/preceding-sibling::li/a@href"))
+            .map((h) => h.value)
+            .toList(),
+        ['/1', '/2'],
+      );
+      expect(
+        evaluateSelector(doc,
+                parseSelector('xpath://ul/child::li/child::a@href'))
+            .map((h) => h.value)
+            .toList(),
+        ['/1', '/2', '/3', '/4'],
+      );
+    });
+
+    test('联合按 HTML 文档顺序合并去重（不是表达式顺序）', () {
+      final doc = parseHtml(html);
+      final nodes = selectXPath(
+        doc,
+        "//a[text()='3'] | //a[text()='1'] | //a[text()='1']",
+      );
+      expect(
+        nodes.map((n) => n.attribute('href')).toList(),
+        ['/1', '/3'],
+        reason: '表达式先写 3 再写 1，结果仍按文档顺序且去重',
+      );
+      // 通过 evaluateSelector + 整条规则取值后缀再确认一次
+      final hits = evaluateSelector(
+        doc,
+        parseSelector("xpath://a[text()='3'] | //a[text()='1']@href"),
+      );
+      expect(hits.map((h) => h.value).toList(), ['/1', '/3']);
+    });
+
+    test('DM84 的 chapterResult 整条表达式能解析出全部集', () {
+      const dm84 = "//a[text()='1']/parent::li/a | "
+          "//a[text()='1']/parent::li/following-sibling::li/a | "
+          "//a[text()='1']/parent::li/preceding-sibling::li/a | "
+          '//li/a';
+      final doc = parseHtml(html);
+      expect(
+        selectXPath(doc, dm84).map((n) => n.attribute('href')).toList(),
+        ['/1', '/2', '/3', '/4'],
+      );
+      expect(
+        evaluateSelector(doc, parseSelector('xpath:$dm84@href'))
+            .map((h) => h.value)
+            .toList(),
+        ['/1', '/2', '/3', '/4'],
+      );
+      expect(videoRuleSelectorProblem('xpath:$dm84'), isNull);
+    });
+
+    test('不支持的轴 / contains(text()) 仍静态报错，支持的写法返回 null', () {
+      expect(videoRuleSelectorProblem("xpath://a[text()='1']"), isNull);
+      expect(videoRuleSelectorProblem('xpath://a[text()="1"]'), isNull);
+      expect(videoRuleSelectorProblem('xpath://a/parent::li'), isNull);
+      expect(videoRuleSelectorProblem('xpath://a/following-sibling::li'), isNull);
+      expect(videoRuleSelectorProblem('xpath://a/preceding-sibling::li'), isNull);
+      expect(videoRuleSelectorProblem('xpath://ul/child::li'), isNull);
+      expect(videoRuleSelectorProblem('xpath://a | //li/a'), isNull);
+
+      expect(videoRuleSelectorProblem('xpath://a/following::b'), contains('轴'));
+      expect(videoRuleSelectorProblem('xpath://a/ancestor::ul'), contains('轴'));
+      expect(videoRuleSelectorProblem('xpath://a/descendant::b'), contains('轴'));
+      expect(
+        videoRuleSelectorProblem('xpath://div[contains(text(),"a")]'),
+        contains('contains(text()'),
+      );
+      // 运行时也绝不猜语义：不支持的轴返回空（不抛）
+      final doc = parseHtml(html);
+      expect(selectXPath(doc, '//a/following::b'), isEmpty);
+    });
+  });
 }
 
 /// 跨源测试用：一页只有一条结果的搜索页。

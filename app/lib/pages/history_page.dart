@@ -3,18 +3,26 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../api/bilibili_api.dart';
+import '../models/external_stream.dart';
 import '../models/whitelist_video.dart';
 import '../services/bili_history_api.dart';
 import '../services/history_store.dart';
+import '../services/video_rule_history_store.dart';
+import '../services/video_rule_service.dart';
+import '../services/video_rule_store.dart';
 import '../theme/app_tokens.dart';
 import '../widgets/app_snack.dart';
 import '../widgets/app_state_view.dart';
 import '../widgets/history_tile.dart';
 import '../widgets/staggered_entrance.dart';
 import 'player_page.dart';
+import 'rule_detail_page.dart' show ruleStreamFailureText;
 
 /// 「同步 B 站历史」按钮的 key（测试锚点；v2.57.0+）。
 const Key kHistorySyncButtonKey = Key('history-sync-button');
+
+/// 历史页「B 站历史 / 视频源」分段切换的 key（测试锚点；S 批）。
+const Key kHistorySegmentKey = Key('history-segment');
 
 /// 页内「自动同步没跑成 / 未登录」那行轻提示的 key（v2.59.0，测试锚点）。
 ///
@@ -68,7 +76,14 @@ WhitelistVideo videoFromHistoryEntry(HistoryEntry e) => WhitelistVideo(
 ///
 /// 写方向（本机进度写进账号历史）不在这里，在设置页开关 + 播放页上报。
 class HistoryPage extends StatefulWidget {
-  const HistoryPage({super.key, this.sync, this.loggedIn, this.now});
+  const HistoryPage({
+    super.key,
+    this.sync,
+    this.loggedIn,
+    this.now,
+    this.ruleService,
+    this.ruleStore,
+  });
 
   /// 同步服务（**测试注入用**；null = 首次点击时用真实依赖构造）。
   ///
@@ -85,6 +100,12 @@ class HistoryPage extends StatefulWidget {
 
   /// 当前时间（**测试注入用**；null = [DateTime.now]）。自动同步的节流按它算。
   final DateTime Function()? now;
+
+  /// 规则源嗅探/解析服务（**测试注入用**；视频源历史续播前要嗅探一集）。
+  final VideoRuleService? ruleService;
+
+  /// 规则源存储（**测试注入用**；按 ruleId 找回规则本体）。
+  final VideoRuleStore? ruleStore;
 
   @override
   HistoryPageState createState() => HistoryPageState();
@@ -122,6 +143,21 @@ class HistoryPageState extends State<HistoryPage> {
   /// 懒建的登录态判定用客户端（只读 SESSDATA，不发请求）。
   BiliApi? _loginApi;
 
+  /// 当前分段：0 = B 站历史，1 = 视频源（S 批）。
+  int _segment = 0;
+
+  /// 规则源观看历史（`video_history:list`；按 updatedAt 倒序）。
+  List<VideoRuleHistoryEntry> _videoEntries = const [];
+
+  /// 正在为某条视频源历史嗅探 + 打开播放页（挡连点）。
+  bool _openingVideo = false;
+
+  /// 懒建的规则源服务 / 存储（测试注入时用注入的）。
+  VideoRuleService? _ruleService;
+  VideoRuleService get _ruleSvc =>
+      widget.ruleService ?? (_ruleService ??= VideoRuleService());
+  VideoRuleStore get _ruleStore => widget.ruleStore ?? VideoRuleStore.instance;
+
   /// 入场记账本：**由 State 持有**（活在列表项之外），列表项被回收再建时不重播。
   final EntranceLedger _entranceLedger = EntranceLedger();
 
@@ -148,16 +184,19 @@ class HistoryPageState extends State<HistoryPage> {
   Future<void> reload() async {
     final entries = await HistoryStore.instance.getAll();
     final lastSyncAt = await HistoryStore.instance.readLastSyncAt();
+    final videoEntries = await VideoRuleHistoryStore.instance.getAll();
     if (!mounted) return;
     setState(() {
       _entries = entries;
       _lastSyncAt = lastSyncAt;
+      _videoEntries = videoEntries;
       _loading = false;
       // 数据换新 → 记账作废，列表项重建时可再演一次交错入场
       _reloadToken++;
       _entranceLedger.clear();
     });
-    unawaited(_syncOnEnter());
+    // 只在不同段都触发一次 B 站自动同步：切到「视频源」段时**不**触发
+    if (_segment == 0) unawaited(_syncOnEnter());
   }
 
   /// 本机是否已登录 B 站（本地读凭据，不发网络请求）。
@@ -268,7 +307,17 @@ class HistoryPageState extends State<HistoryPage> {
   /// RefreshIndicator 要求这个回调自己 await 到"刷新真的结束"——同步完再 reload，
   /// 转圈就会一直转到数据落定，用户看到的"刷新"才有意义。
   /// 未登录时这里立刻结束（页内给说明），不会挂着一个转不完的圈。
-  Future<void> _onPullRefresh() => _syncOnEnter(force: true);
+  Future<void> _onPullRefresh() {
+    // 视频源段的下拉刷新只重读本地历史，不触发 B 站同步
+    if (_segment == 1) return reload();
+    return _syncOnEnter(force: true);
+  }
+
+  /// 切换分段（B 站历史 / 视频源）：切到视频源段不触发任何 B 站同步。
+  void _switchSegment(int value) {
+    if (value == _segment) return;
+    setState(() => _segment = value);
+  }
 
   /// 点击条目 → [videoFromHistoryEntry] → push 播放页（进度自动续播）。
   void _openEntry(HistoryEntry e) {
@@ -330,9 +379,307 @@ class HistoryPageState extends State<HistoryPage> {
     await reload();
   }
 
+  // ==================== 视频源历史（S 批） ====================
+
+  /// 点击视频源历史 → 按 ruleId 找回规则 → 重新嗅探当前集 → push 播放页
+  /// （带 episodes / episodeIndex / positionMs 续播）。
+  Future<void> _openVideoEntry(VideoRuleHistoryEntry e) async {
+    if (_openingVideo) return;
+    setState(() => _openingVideo = true);
+    try {
+      final rule = await _ruleStore.getById(e.ruleId);
+      if (!mounted) return;
+      if (rule == null) {
+        AppSnack.show(
+          context,
+          '规则源已删除，无法续播（${e.ruleName.isEmpty ? e.ruleId : e.ruleName}）',
+          kind: SnackKind.error,
+        );
+        return;
+      }
+      final stream = await _ruleSvc.resolveStream(rule, e.episodeUrl);
+      if (!mounted) return;
+      if (!stream.ok) {
+        AppSnack.show(
+          context,
+          '这一集取不到可播放的流：${ruleStreamFailureText(stream.error)}',
+          kind: SnackKind.error,
+        );
+        return;
+      }
+      final episodes = e.episodes.isNotEmpty
+          ? e.episodes
+          : [RuleEpisodeRef(name: e.episodeName, url: e.episodeUrl)];
+      var index = e.episodeIndex;
+      if (index < 0 || index >= episodes.length) {
+        final found = episodes.indexWhere((item) => item.url == e.episodeUrl);
+        index = found >= 0 ? found : 0;
+      }
+      final title = e.workTitle.trim().isNotEmpty ? e.workTitle : e.ruleName;
+      final ruleName = e.ruleName.trim().isNotEmpty ? e.ruleName : rule.name;
+      final external = ExternalStream(
+        url: stream.url,
+        audioUrl: null,
+        format: stream.isHls ? 'hls' : 'progressive',
+        headers: stream.headers.isEmpty
+            ? rule.headers.toRequestHeaders()
+            : stream.headers,
+        episodes: episodes,
+        episodeIndex: index,
+        positionMs: e.positionMs,
+        sourceName: ruleName,
+        title: title,
+        roadName: '',
+        rule: rule,
+        episodeUrl: e.episodeUrl,
+        timeoutMs: rule.play.timeoutMs,
+      );
+      await Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          settings: const RouteSettings(name: kPlayerRouteName),
+          builder: (_) => PlayerPage(
+            video: WhitelistVideo(
+              bvid: 'rule_${rule.id}',
+              cid: index + 1,
+              title: title,
+              cover: '',
+              duration: e.durationMs ~/ 1000,
+              upName: ruleName,
+              addedAt: '',
+            ),
+            externalStream: external,
+          ),
+        ),
+      );
+      await reload();
+    } catch (err) {
+      if (mounted) {
+        AppSnack.show(context, '打开视频源历史失败：$err', kind: SnackKind.error);
+      }
+    } finally {
+      _openingVideo = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  /// 删除单条视频源历史：弹确认框 → remove → 刷新。
+  Future<void> _confirmRemoveVideo(VideoRuleHistoryEntry e) async {
+    final label = [
+      if (e.workTitle.trim().isNotEmpty) e.workTitle.trim(),
+      if (e.episodeName.trim().isNotEmpty) e.episodeName.trim(),
+    ].join(' · ');
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('删除这条历史？'),
+        content: Text(label.isEmpty ? e.episodeUrl : label),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, true),
+            child: Text('删除', style: TextStyle(color: kError)),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await VideoRuleHistoryStore.instance.remove(e.ruleId, e.episodeUrl);
+    await reload();
+  }
+
+  /// 清空全部视频源历史：弹确认框 → clear → 刷新。
+  Future<void> _confirmClearVideo() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogCtx) => AlertDialog(
+        title: const Text('清空全部视频源历史记录？'),
+        content: const Text('将删除所有规则源播放历史，此操作不可恢复。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogCtx, true),
+            child: Text('清空', style: TextStyle(color: kError)),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await VideoRuleHistoryStore.instance.clear();
+    await reload();
+  }
+
+  /// 视频源历史卡片（规则名、作品名、集名、进度条、时间）。
+  Widget _videoHistoryTile(BuildContext context, VideoRuleHistoryEntry e) {
+    final theme = Theme.of(context);
+    final progress =
+        e.durationMs > 0 ? (e.positionMs / e.durationMs).clamp(0.0, 1.0) : 0.0;
+    final title = e.workTitle.trim().isNotEmpty
+        ? e.workTitle
+        : (e.episodeName.trim().isNotEmpty ? e.episodeName : e.ruleName);
+    final subline = [
+      if (e.ruleName.trim().isNotEmpty) e.ruleName.trim(),
+      if (e.episodeName.trim().isNotEmpty) e.episodeName.trim(),
+    ].join(' · ');
+    return Material(
+      key: ValueKey('video-history-${e.key}'),
+      color: kPaperRaised,
+      elevation: 0,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(kRadiusMd),
+        side: BorderSide(color: kRuleStrong),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: ListTile(
+        onTap: _openingVideo ? null : () => unawaited(_openVideoEntry(e)),
+        onLongPress: _openingVideo ? null : () => _confirmRemoveVideo(e),
+        leading: Container(
+          width: 40,
+          height: 40,
+          decoration: BoxDecoration(
+            color: kPaperCool,
+            borderRadius: BorderRadius.circular(kRadiusSm),
+          ),
+          child: Icon(
+            Icons.movie_outlined,
+            size: 20,
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        title: Text(
+          title,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: theme.textTheme.titleSmall,
+        ),
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const SizedBox(height: 4),
+            Text(
+              subline,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+            const SizedBox(height: 6),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(2),
+              child: LinearProgressIndicator(
+                value: progress,
+                minHeight: 4,
+                backgroundColor: theme.colorScheme.surfaceContainerHighest,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '上次看到 ${HistoryTile.fmtMs(e.positionMs)} / '
+              '${HistoryTile.fmtMs(e.durationMs)} · '
+              '${HistoryTile.relativeTime(e.updatedAt)}',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.outline,
+              ),
+            ),
+          ],
+        ),
+        trailing: _openingVideo
+            ? const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            : IconButton(
+                tooltip: '删除',
+                icon: const Icon(Icons.delete_outline, size: 20),
+                onPressed: () => _confirmRemoveVideo(e),
+              ),
+      ),
+    );
+  }
+
+  Widget _videoBody(BuildContext context) {
+    if (_loading) return const AppLoadingHero(seed: 'history');
+    return RefreshIndicator(
+      onRefresh: reload,
+      child: _videoEntries.isEmpty
+          ? const AppStateView(
+              kind: AppStateKind.empty,
+              title: '暂无视频源历史',
+              subtitle: '在视频源里看过的番剧会出现在这里，点击可续播',
+              illustrationSeed: 'history',
+              scrollable: true,
+            )
+          : ListView.separated(
+              padding: const EdgeInsets.all(12),
+              physics: const AlwaysScrollableScrollPhysics(),
+              itemCount: _videoEntries.length,
+              separatorBuilder: (_, __) => const SizedBox(height: kListGap),
+              itemBuilder: (context, i) =>
+                  _videoHistoryTile(context, _videoEntries[i]),
+            ),
+    );
+  }
+
+  Widget _biliBody(BuildContext context) {
+    if (_loading) return const AppLoadingHero(seed: 'history');
+    // 下拉刷新 = **强制同步**（v2.59.0）：绕过节流，用户明确要求刷新。
+    // 空态也裹在里面——否则"一条都没有"时反而下拉不动，而这个场景
+    // 恰恰最需要拉一次（第一次用、刚清空）。
+    return RefreshIndicator(
+      onRefresh: _onPullRefresh,
+      child: _entries.isEmpty
+          // 空态：细线插画 + 文案（文案走 UiCopyStore，可在设置页改写）
+          ? const AppStateView(
+              kind: AppStateKind.empty,
+              copyId: 'empty.history',
+              subtitleCopyId: 'empty.history.sub',
+              illustrationSeed: 'history',
+              // 旧空态是 ListView(AlwaysScrollableScrollPhysics) → 保持同结构
+              scrollable: true,
+            )
+          : StaggeredListScope(
+              generation: 'history#$_reloadToken',
+              ledger: _entranceLedger,
+              child: ListView.separated(
+                padding: const EdgeInsets.all(12),
+                // 内容不满一屏也要能下拉（否则拉不动 = 不能强制同步）
+                physics: const AlwaysScrollableScrollPhysics(),
+                itemCount: _entries.length,
+                // 历史卡自带 1px 强描边，间距用 kListGap 才不显挤
+                separatorBuilder: (_, __) => const SizedBox(height: kListGap),
+                itemBuilder: (context, i) {
+                  final e = _entries[i];
+                  return StaggeredEntrance(
+                    // 稳定标识：同一 bvid 的不同分 P 是两条记录
+                    entryKey: '${e.bvid}#${e.pageIndex}',
+                    index: i,
+                    child: HistoryTile(
+                      entry: e,
+                      onOpen: () => _openEntry(e),
+                      onRemove: () => _confirmRemove(e),
+                    ),
+                  );
+                },
+              ),
+            ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final isVideoTab = _segment == 1;
+    final canClear =
+        isVideoTab ? _videoEntries.isNotEmpty : _entries.isNotEmpty;
     return Column(
       children: [
         // 顶部小标题栏（风格同 UP 主管理页；「清空」入口只在有记录时显示）
@@ -340,125 +687,111 @@ class HistoryPageState extends State<HistoryPage> {
           width: double.infinity,
           padding: const EdgeInsets.fromLTRB(16, 10, 8, 8),
           color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: .4),
-          child: Row(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text('历史记录', style: theme.textTheme.titleSmall),
-                    const SizedBox(height: 2),
-                    Text(
-                      // v2.59.0：副标题把"同步怎么发生"说全 —— 进页面自动同步、
-                      // 下拉刷新强制同步（旧文案只提"点击条目续播"，用户不知道
-                      // 还有后者）。
-                      '进页面自动同步 B 站历史 · 下拉可强制刷新 · 点击条目续播',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('历史记录', style: theme.textTheme.titleSmall),
+                        const SizedBox(height: 2),
+                        if (isVideoTab)
+                          Text(
+                            '规则源播放记录 · 点击条目续播 · 下拉刷新列表',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          )
+                        else ...[
+                          Text(
+                            // v2.59.0：副标题把"同步怎么发生"说全 —— 进页面自动同步、
+                            // 下拉刷新强制同步（旧文案只提"点击条目续播"，用户不知道
+                            // 还有后者）。
+                            '进页面自动同步 B 站历史 · 下拉可强制刷新 · 点击条目续播',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          // 上次同步时间（v2.57.0+）：不显示"上次什么时候同步的"的话，
+                          // 用户无从判断列表里那些没见过的条目是新拉来的还是本来就有的。
+                          // v2.59.0 起同步会自动跑（进页面 + 节流），这行更是唯一的
+                          // "刚才那次到底同步了没有"的凭据。
+                          Text(
+                            _lastSyncAt == null
+                                ? '还没同步过 B 站历史'
+                                : '上次同步 B 站历史：'
+                                    '${HistoryTile.relativeTime(_lastSyncAt!)}',
+                            style: theme.textTheme.bodySmall?.copyWith(
+                              color: theme.colorScheme.outline,
+                            ),
+                          ),
+                          // 自动同步的"安静"呈现（v2.59.0）：未登录说明 / 自动同步失败
+                          // 都只在这里占一行，绝不弹 SnackBar —— 用户没点任何东西时弹错
+                          // 只会变成每次进页面都被骂一顿。
+                          if (_autoSyncNotice != null) ...[
+                            const SizedBox(height: 2),
+                            Text(
+                              _autoSyncNotice!,
+                              key: kHistoryAutoSyncNoticeKey,
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: theme.colorScheme.outline,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ],
                     ),
-                    const SizedBox(height: 2),
-                    // 上次同步时间（v2.57.0+）：不显示"上次什么时候同步的"的话，
-                    // 用户无从判断列表里那些没见过的条目是新拉来的还是本来就有的。
-                    // v2.59.0 起同步会自动跑（进页面 + 节流），这行更是唯一的
-                    // "刚才那次到底同步了没有"的凭据。
-                    Text(
-                      _lastSyncAt == null
-                          ? '还没同步过 B 站历史'
-                          : '上次同步 B 站历史：'
-                              '${HistoryTile.relativeTime(_lastSyncAt!)}',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.outline,
-                      ),
+                  ),
+                  // 「同步 B 站历史」入口只在 B 站历史段显示（视频源段不联网同步）
+                  if (!isVideoTab)
+                    IconButton(
+                      key: kHistorySyncButtonKey,
+                      onPressed: _syncing ? null : _syncFromBilibili,
+                      tooltip: '同步 B 站历史',
+                      icon: _syncing
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.sync, size: 20),
                     ),
-                    // 自动同步的"安静"呈现（v2.59.0）：未登录说明 / 自动同步失败
-                    // 都只在这里占一行，绝不弹 SnackBar —— 用户没点任何东西时弹错
-                    // 只会变成每次进页面都被骂一顿。
-                    if (_autoSyncNotice != null) ...[
-                      const SizedBox(height: 2),
-                      Text(
-                        _autoSyncNotice!,
-                        key: kHistoryAutoSyncNoticeKey,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: theme.colorScheme.outline,
-                        ),
-                      ),
-                    ],
-                  ],
+                  if (canClear)
+                    TextButton.icon(
+                      onPressed: isVideoTab ? _confirmClearVideo : _confirmClear,
+                      icon: const Icon(Icons.delete_sweep_outlined, size: 18),
+                      label: const Text('清空'),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              // 分段切换：B 站历史 / 视频源（S 批）
+              SegmentedButton<int>(
+                key: kHistorySegmentKey,
+                showSelectedIcon: false,
+                segments: const [
+                  ButtonSegment(value: 0, label: Text('B 站历史')),
+                  ButtonSegment(value: 1, label: Text('视频源')),
+                ],
+                selected: {_segment},
+                onSelectionChanged: (set) => _switchSegment(set.first),
+                style: SegmentedButton.styleFrom(
+                  selectedBackgroundColor: theme.colorScheme.secondaryContainer,
+                  selectedForegroundColor:
+                      theme.colorScheme.onSecondaryContainer,
+                  foregroundColor: theme.colorScheme.onSurfaceVariant,
+                  textStyle: theme.textTheme.bodySmall,
+                  visualDensity: VisualDensity.compact,
                 ),
               ),
-              // 「同步 B 站历史」入口（只读，不需要写操作开关）。同步中显示
-              // 转圈 + 置灰，避免连点叠加多次同步。v2.59.0 起它不再是唯一入口
-              // （进页面/下拉刷新都会同步），保留是因为"我现在就要刷"仍需要它。
-              IconButton(
-                key: kHistorySyncButtonKey,
-                onPressed: _syncing ? null : _syncFromBilibili,
-                tooltip: '同步 B 站历史',
-                icon: _syncing
-                    ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.sync, size: 20),
-              ),
-              if (_entries.isNotEmpty)
-                TextButton.icon(
-                  onPressed: _confirmClear,
-                  icon: const Icon(Icons.delete_sweep_outlined, size: 18),
-                  label: const Text('清空'),
-                ),
             ],
           ),
         ),
-        Expanded(
-          child: _loading
-              // 整页加载态：风衣男剪影 + 文案。加载中还没有可滚动内容，
-              // 不裹 RefreshIndicator（下拉刷新要有可滚动子节点才成立）
-              ? const AppLoadingHero(seed: 'history')
-              // 下拉刷新 = **强制同步**（v2.59.0）：绕过节流，用户明确要求刷新。
-              // 空态也裹在里面——否则"一条都没有"时反而下拉不动，而这个场景
-              // 恰恰最需要拉一次（第一次用、刚清空）。
-              : RefreshIndicator(
-                  onRefresh: _onPullRefresh,
-                  child: _entries.isEmpty
-                      // 空态：细线插画 + 文案（文案走 UiCopyStore，可在设置页改写）
-                      ? const AppStateView(
-                          kind: AppStateKind.empty,
-                          copyId: 'empty.history',
-                          subtitleCopyId: 'empty.history.sub',
-                          illustrationSeed: 'history',
-                          // 旧空态是 ListView(AlwaysScrollableScrollPhysics) → 保持同结构
-                          scrollable: true,
-                        )
-                      : StaggeredListScope(
-                          generation: 'history#$_reloadToken',
-                          ledger: _entranceLedger,
-                          child: ListView.separated(
-                            padding: const EdgeInsets.all(12),
-                            // 内容不满一屏也要能下拉（否则拉不动 = 不能强制同步）
-                            physics: const AlwaysScrollableScrollPhysics(),
-                            itemCount: _entries.length,
-                            // 历史卡自带 1px 强描边，间距用 kListGap 才不显挤
-                            separatorBuilder: (_, __) =>
-                                const SizedBox(height: kListGap),
-                            itemBuilder: (context, i) {
-                              final e = _entries[i];
-                              return StaggeredEntrance(
-                                // 稳定标识：同一 bvid 的不同分 P 是两条记录
-                                entryKey: '${e.bvid}#${e.pageIndex}',
-                                index: i,
-                                child: HistoryTile(
-                                  entry: e,
-                                  onOpen: () => _openEntry(e),
-                                  onRemove: () => _confirmRemove(e),
-                                ),
-                              );
-                            },
-                          ),
-                        ),
-                ),
-        ),
+        Expanded(child: isVideoTab ? _videoBody(context) : _biliBody(context)),
       ],
     );
   }

@@ -38,6 +38,7 @@ import '../services/rule_stream_resolver.dart';
 import '../services/share_service.dart';
 import '../services/stream_status_store.dart';
 import '../services/ui_prefs_store.dart';
+import '../services/video_rule_history_store.dart';
 import '../services/video_rule_service.dart';
 import '../services/video_rule_store.dart';
 import '../services/video_shot_service.dart';
@@ -1643,6 +1644,10 @@ class _PlayerPageState extends State<PlayerPage>
   /// 当前播的是第几集（[ExternalStream.episodes] 下标；切集时更新）。
   int _extEpisodeIndex = 0;
 
+  /// 外部流起播位置（毫秒；来自 `initialPositionMs` 或 [ExternalStream.positionMs]，
+  /// 历史续播用；0 = 从头播）。
+  int _extInitialPositionMs = 0;
+
   /// 正在重新嗅探（挡连点 / 并发续播）。
   bool _extResolving = false;
 
@@ -2979,6 +2984,10 @@ class _PlayerPageState extends State<PlayerPage>
               ext.episodeIndex < ext.episodes.length)
           ? ext.episodeIndex
           : 0;
+      final explicitMs = widget.initialPositionMs;
+      _extInitialPositionMs = explicitMs != null && explicitMs > 0
+          ? explicitMs
+          : (ext.positionMs > 0 ? ext.positionMs : 0);
       // 外部流不碰 B 站：登录横幅 / UP 主元数据都不该为它发请求
     } else {
       _checkLoginExpiry();
@@ -3541,7 +3550,10 @@ class _PlayerPageState extends State<PlayerPage>
   /// 视频的进度、旧视频的观看记录丢失；本方法此前只有 dispose 一个调用点，
   /// 所以这个坑一直没暴露）。
   void _saveExitProgress() {
-    if (_isExternalStream) return; // 外部流不写 B 站进度 / 历史
+    if (_isExternalStream) {
+      _saveExternalExitProgress();
+      return;
+    }
     final store = _progressStore;
     final player = _player;
     final video = _video;
@@ -3735,7 +3747,9 @@ class _PlayerPageState extends State<PlayerPage>
       // 它很短的等待预算，绝不为了一个位置把起播拖住）。
       // 外部流（N2）不是 B 站视频，没有可补查的进度。
       if (!_isExternalStream) _primeRemoteProgress();
-      await _loadStreamAndPlay(positionMs: 0);
+      await _loadStreamAndPlay(
+        positionMs: _isExternalStream ? _extInitialPositionMs : 0,
+      );
       _ensureTickTimer();
     } catch (e) {
       if (!mounted) return;
@@ -4041,6 +4055,8 @@ class _PlayerPageState extends State<PlayerPage>
     if (ext == null || _extResolving) return;
     if (index < 0 || index >= ext.episodes.length) return;
     if (index == _extEpisodeIndex && _error == null && _loaded) return;
+    // 切集前把旧集最后位置写进规则源历史（快照在 await 之前取）
+    unawaited(_saveExternalProgress());
     final episode = ext.episodes[index];
     _extResolving = true;
     if (mounted) {
@@ -4263,6 +4279,13 @@ class _PlayerPageState extends State<PlayerPage>
       final headers = stream.headers.isEmpty
           ? match.rule.headers.toRequestHeaders()
           : stream.headers;
+      // 切源前把旧源当前集的位置记进规则源历史（快照旧 ext）
+      unawaited(_writeExternalHistory(
+        position,
+        ext: ext,
+        episodeIndex: _extEpisodeIndex,
+        durationMs: _durationMs,
+      ));
       setState(() {
         _extOverride = ExternalStream(
           url: stream.url,
@@ -4986,16 +5009,28 @@ class _PlayerPageState extends State<PlayerPage>
     _syncKeepScreenOn();
     final store = _progressStore;
     if (pos > 0 && !_completed) {
-      if (store != null) {
-        await store.saveProgress(_video.bvid, _currentPageIndex, pos);
+      if (_isExternalStream) {
+        final ext = _ext;
+        if (ext != null) {
+          await _writeExternalHistory(
+            pos,
+            ext: ext,
+            episodeIndex: _extEpisodeIndex,
+            durationMs: _durationMs,
+          );
+        }
+      } else {
+        if (store != null) {
+          await store.saveProgress(_video.bvid, _currentPageIndex, pos);
+        }
+        await _writeHistory(
+          pos,
+          video: _video,
+          pageIndex: _currentPageIndex,
+          cid: _currentCid,
+          durationMs: _durationMs,
+        );
       }
-      await _writeHistory(
-        pos,
-        video: _video,
-        pageIndex: _currentPageIndex,
-        cid: _currentCid,
-        durationMs: _durationMs,
-      );
     }
   }
 
@@ -5884,8 +5919,12 @@ class _PlayerPageState extends State<PlayerPage>
   /// 60s 节流统一收口）。
   Future<void> _saveProgress({bool reportHistoryNow = false}) async {
     // 外部流（N2）：没有 B 站进度 / 历史可写（把规则源的播放位置写进
-    // `playback_progress:<假 bvid>` 只会污染本机数据）
-    if (_isExternalStream) return;
+    // `playback_progress:<假 bvid>` 只会污染本机数据）；S 批起改写到
+    // `video_history:list`（复用同一批保存钩子，不另起定时器）。
+    if (_isExternalStream) {
+      await _saveExternalProgress();
+      return;
+    }
     final store = _progressStore;
     final player = _player;
     if (store == null || player == null || _completed) return;
@@ -6028,6 +6067,113 @@ class _PlayerPageState extends State<PlayerPage>
       );
     } catch (_) {
       // 历史写入失败静默（不阻塞播放/退出）
+    }
+  }
+
+  /// 外部流保存进度（S 批）：复用 B 站历史保存的钩子（10s tick / 暂停 /
+  /// 退出 / 切集），只写进 [VideoRuleHistoryStore]，不碰 B 站数据。
+  Future<void> _saveExternalProgress() async {
+    final ext = _ext;
+    final player = _player;
+    if (ext == null || player == null) return;
+    final episodeIndex = _extEpisodeIndex;
+    final durationMs = _durationMs;
+    final fallbackPos = _positionMs;
+    var pos = 0;
+    try {
+      pos = await player.getPosition();
+    } catch (_) {
+      pos = 0;
+    }
+    if (pos <= 0) pos = fallbackPos;
+    if (pos <= 0) return;
+    await _writeExternalHistory(
+      pos,
+      ext: ext,
+      episodeIndex: episodeIndex,
+      durationMs: durationMs,
+    );
+  }
+
+  /// 退出 / 换源 / 切集前的外部流历史保存（fire-and-forget；快照字段防
+  /// await 间隙切集后写错条目，与 [_saveExitProgress] 同源的坑）。
+  void _saveExternalExitProgress() {
+    final ext = _ext;
+    if (ext == null) return;
+    final episodeIndex = _extEpisodeIndex;
+    final durationMs = _durationMs;
+    final fallbackPos = _positionMs;
+    final player = _player;
+    if (player == null) {
+      if (fallbackPos > 0) {
+        unawaited(_writeExternalHistory(
+          fallbackPos,
+          ext: ext,
+          episodeIndex: episodeIndex,
+          durationMs: durationMs,
+        ));
+      }
+      return;
+    }
+    player.getPosition().then((pos) {
+      final value = pos > 0 ? pos : fallbackPos;
+      if (value <= 0) return;
+      unawaited(_writeExternalHistory(
+        value,
+        ext: ext,
+        episodeIndex: episodeIndex,
+        durationMs: durationMs,
+      ));
+    }).catchError((Object _) {
+      if (fallbackPos <= 0) return;
+      unawaited(_writeExternalHistory(
+        fallbackPos,
+        ext: ext,
+        episodeIndex: episodeIndex,
+        durationMs: durationMs,
+      ));
+    });
+  }
+
+  /// 写入一条规则源观看历史（S 批；快照参数，失败静默）。
+  Future<void> _writeExternalHistory(
+    int positionMs, {
+    required ExternalStream ext,
+    required int episodeIndex,
+    required int durationMs,
+  }) async {
+    try {
+      final episode = (episodeIndex >= 0 &&
+              episodeIndex < ext.episodes.length)
+          ? ext.episodes[episodeIndex]
+          : ext.currentEpisode;
+      final episodeUrl = (episode?.url ?? ext.episodeUrl).trim();
+      if (episodeUrl.isEmpty) return;
+      final episodes = ext.episodes.isNotEmpty
+          ? ext.episodes
+          : [RuleEpisodeRef(name: episode?.name ?? '', url: episodeUrl)];
+      final ruleId = ext.rule.id.trim().isNotEmpty
+          ? ext.rule.id
+          : videoRuleIdFor(ext.rule.name);
+      final ruleName = ext.sourceName.trim().isNotEmpty
+          ? ext.sourceName
+          : ext.rule.name;
+      await VideoRuleHistoryStore.instance.addOrUpdate(
+        VideoRuleHistoryEntry(
+          ruleId: ruleId,
+          ruleName: ruleName,
+          workTitle: ext.title,
+          episodeName: episode?.name ?? '',
+          episodeIndex: episodeIndex < 0 ? 0 : episodeIndex,
+          episodeUrl: episodeUrl,
+          episodes: episodes,
+          positionMs: positionMs < 0 ? 0 : positionMs,
+          durationMs: durationMs < 0 ? 0 : durationMs,
+          updatedAt: DateTime.now(),
+        ),
+      );
+    } catch (_) {
+      // 规则源历史写入失败静默（不阻塞播放/退出）
     }
   }
 

@@ -42,6 +42,9 @@ class ExternalStream {
   /// 当前播的是第几集（[episodes] 下标）。
   final int episodeIndex;
 
+  /// 起播位置（毫秒；S 批历史续播用，0 = 从头播）。
+  final int positionMs;
+
   /// 源名（通知副标题、源面板标题用）。
   final String sourceName;
 
@@ -70,6 +73,7 @@ class ExternalStream {
     this.headers = const {},
     this.episodes = const [],
     this.episodeIndex = 0,
+    this.positionMs = 0,
     required this.sourceName,
     required this.title,
     this.cover,
@@ -106,6 +110,8 @@ class ExternalStream {
       headers: headers,
       episodes: episodes,
       episodeIndex: index,
+      // 换集从头播，不带旧集的起播位置
+      positionMs: 0,
       sourceName: sourceName,
       title: title,
       cover: cover,

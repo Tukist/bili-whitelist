@@ -25,6 +25,7 @@ import 'package:bili_whitelist_app/models/external_stream.dart';
 import 'package:bili_whitelist_app/models/video_rule.dart';
 import 'package:bili_whitelist_app/models/whitelist_video.dart';
 import 'package:bili_whitelist_app/pages/player_page.dart';
+import 'package:bili_whitelist_app/services/video_rule_history_store.dart';
 import 'package:bili_whitelist_app/services/video_rule_service.dart';
 
 const String _kSource = '本地 Mock 源';
@@ -107,7 +108,7 @@ class _FakeAltService extends VideoRuleService {
   }
 }
 
-ExternalStream _stream({int index = 0}) => ExternalStream(
+ExternalStream _stream({int index = 0, int positionMs = 0}) => ExternalStream(
       url: index == 0
           ? _kMedia1
           : (index == 1 ? _kMedia2 : _kMedia3),
@@ -122,6 +123,7 @@ ExternalStream _stream({int index = 0}) => ExternalStream(
         RuleEpisodeRef(name: '第3集', url: _kEpisode3),
       ],
       episodeIndex: index,
+      positionMs: positionMs,
       sourceName: _kSource,
       title: _kTitle,
       roadName: '线路 1',
@@ -340,6 +342,7 @@ void main() {
     int index = 0,
     VideoRuleService? ruleService,
     int positionMs = 0,
+    int streamPositionMs = 0,
   }) async {
     final rec = _PlayerRec();
     final sniff = _SniffRec();
@@ -354,7 +357,7 @@ void main() {
       tester,
       PlayerPage(
         video: _video(),
-        externalStream: _stream(index: index),
+        externalStream: _stream(index: index, positionMs: streamPositionMs),
         ruleService: ruleService,
       ),
     );
@@ -608,6 +611,62 @@ void main() {
       expect(rec.last!['videoUrl'], _kAltMedia1);
       expect(rec.last!['positionMs'], 9000);
       expect(find.textContaining('已切换到 $_kAltSource'), findsOneWidget);
+    });
+  });
+
+  // ==================== S 批：规则源观看历史 ====================
+
+  group('规则源观看历史（S 批）', () {
+    testWidgets('ExternalStream.positionMs 作为起播位置传给 setDataSource',
+        (tester) async {
+      final (_, rec, _, _) = await mount(tester, streamPositionMs: 42000);
+      expect(rec.dataSources, hasLength(1));
+      expect(rec.last!['positionMs'], 42000,
+          reason: '从历史续播要按记录的 positionMs 起播');
+    });
+
+    testWidgets('退出播放页写入规则源历史（带 positionMs / durationMs / 集列表）',
+        (tester) async {
+      final (_, rec, _, _) = await mount(tester, positionMs: 42000);
+      expect(rec.dataSources, hasLength(1));
+      // onPrepared 报的 durationMs = 3000 已写进页面状态
+      await tester.pump(const Duration(milliseconds: 50));
+
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      final entries = await VideoRuleHistoryStore.instance.getAll();
+      expect(entries, hasLength(1));
+      final e = entries.single;
+      expect(e.ruleId, _rule().id);
+      expect(e.ruleName, _kSource);
+      expect(e.workTitle, _kTitle);
+      expect(e.episodeName, '第1集');
+      expect(e.episodeIndex, 0);
+      expect(e.episodeUrl, _kEpisode1);
+      expect(e.episodes, hasLength(3));
+      expect(e.episodes.last.url, _kEpisode3);
+      expect(e.positionMs, 42000);
+      expect(e.durationMs, 3000);
+    });
+
+    testWidgets('切集前保存旧集的观看位置', (tester) async {
+      final (_, rec, _, _) = await mount(tester, positionMs: 33000);
+      await tester.tap(find.byKey(_kSourceButton));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(_kEpisode3Item));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(rec.last!['videoUrl'], _kMedia3);
+
+      final entries = await VideoRuleHistoryStore.instance.getAll();
+      final old = entries.where((e) => e.episodeUrl == _kEpisode1);
+      expect(old, hasLength(1), reason: '切集前应把旧集写进历史');
+      expect(old.single.positionMs, 33000);
+      expect(old.single.episodeIndex, 0);
     });
   });
 }
