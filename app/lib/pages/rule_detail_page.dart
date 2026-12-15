@@ -12,6 +12,7 @@
 library;
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
@@ -24,6 +25,26 @@ import '../theme/app_tokens.dart';
 import '../widgets/app_snack.dart';
 import '../widgets/app_state_view.dart';
 import 'player_page.dart';
+
+/// 长番剧分段选集（W 批，参考 Kazumi 的 EpisodeRangeStrip）：每段 100 集。
+const int kRuleEpisodeSegmentSize = 100;
+
+/// 超过该集数才显示分段条；≤200 集保持原来的单列表样子。
+const int kRuleEpisodeSegmentThreshold = 200;
+
+/// 分段条段数（每 [kRuleEpisodeSegmentSize] 集一段；空列表 → 0）。
+int ruleEpisodeSegmentCount(int totalEpisodes) {
+  if (totalEpisodes <= 0) return 0;
+  return (totalEpisodes + kRuleEpisodeSegmentSize - 1) ~/
+      kRuleEpisodeSegmentSize;
+}
+
+/// 第 [segment] 段的标题（`1-100` / `101-200` …，末段按实际集数收尾）。
+String ruleEpisodeSegmentLabel(int segment, int totalEpisodes) {
+  final start = segment * kRuleEpisodeSegmentSize;
+  final end = math.min(start + kRuleEpisodeSegmentSize, totalEpisodes);
+  return '${start + 1}-$end';
+}
 
 class RuleDetailPage extends StatefulWidget {
   /// 规则（搜索命中时的那一条）。
@@ -60,6 +81,9 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
   bool _ruleLikelyBroken = false;
   bool _loading = true;
   int _roadIndex = 0;
+
+  /// 当前分段下标（长番剧每 100 集一段；短番剧恒为 0）。
+  int _segmentIndex = 0;
 
   /// 正在嗅探的集下标（-1 = 没有；挡连点，并在那一行显示进度）。
   int _resolvingIndex = -1;
@@ -98,6 +122,7 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
       _ruleLikelyBroken = result.ruleLikelyBroken;
       _loading = false;
       _roadIndex = 0;
+      _segmentIndex = 0;
     });
   }
 
@@ -116,7 +141,11 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
     if (road == null || _resolvingIndex >= 0) return;
     if (index < 0 || index >= road.episodes.length) return;
     final episode = road.episodes[index];
-    setState(() => _resolvingIndex = index);
+    setState(() {
+      _resolvingIndex = index;
+      // 当前集所在段自动对齐高亮（分段条）
+      _segmentIndex = index ~/ kRuleEpisodeSegmentSize;
+    });
     final stream = await _service.resolveStream(widget.rule, episode.url);
     if (!mounted) return;
     setState(() => _resolvingIndex = -1);
@@ -201,25 +230,40 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
     }
     final road = _currentRoad!;
     final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
+    // 长番剧（>200 集）按每 100 集分段懒加载：只渲染当前段的集，
+    // 切段重建列表（列表 key 带段号，滚动位置归零）。
+    final total = road.episodes.length;
+    final segmented = total > kRuleEpisodeSegmentThreshold;
+    final segCount = ruleEpisodeSegmentCount(total);
+    final seg = segCount == 0 ? 0 : _segmentIndex.clamp(0, segCount - 1);
+    final start = segmented ? seg * kRuleEpisodeSegmentSize : 0;
+    final end = segmented
+        ? math.min(start + kRuleEpisodeSegmentSize, total)
+        : total;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _header(context, road),
+        _header(context, road, seg),
         Expanded(
           child: ListView.separated(
+            key: ValueKey('rule-episode-list-$_roadIndex-$seg'),
             padding: EdgeInsets.only(top: kSpace8, bottom: kSpace24 + bottomInset),
-            itemCount: road.episodes.length,
+            itemCount: end - start,
             separatorBuilder: (_, __) =>
                 const Divider(height: 1, indent: kPagePadH),
-            itemBuilder: (context, i) => _episodeTile(context, road, i),
+            itemBuilder: (context, i) =>
+                _episodeTile(context, road, start + i),
           ),
         ),
       ],
     );
   }
 
-  Widget _header(BuildContext context, RuleRoad road) {
+  Widget _header(BuildContext context, RuleRoad road, int seg) {
     final roads = _roads;
+    final total = road.episodes.length;
+    final segmented = total > kRuleEpisodeSegmentThreshold;
+    final segCount = ruleEpisodeSegmentCount(total);
     return Padding(
       padding: const EdgeInsets.fromLTRB(kPagePadH, kSpace12, kPagePadH, 0),
       child: Column(
@@ -247,7 +291,11 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
                     key: ValueKey('rule-road-$i'),
                     label: Text('${roads[i].name} (${roads[i].episodes.length} 集)'),
                     selected: i == _roadIndex,
-                    onSelected: (_) => setState(() => _roadIndex = i),
+                    // 切线路后分段回到第 1 段（W 批）
+                    onSelected: (_) => setState(() {
+                      _roadIndex = i;
+                      _segmentIndex = 0;
+                    }),
                   ),
                   if (i != roads.length - 1) const SizedBox(width: kSpace8),
                 ],
@@ -259,6 +307,27 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
             '${road.name} · ${road.episodes.length} 集',
             style: kTypeBodyS.copyWith(color: kInkGray50),
           ),
+          // 长番剧分段条（W 批，参考 Kazumi EpisodeRangeStrip）：每 100 集
+          // 一段，横向 chips 可点切换；当前集所在段自动高亮。≤200 集不显示。
+          if (segmented) ...[
+            const SizedBox(height: kSpace8),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (var i = 0; i < segCount; i++) ...[
+                    ChoiceChip(
+                      key: ValueKey('rule-segment-$i'),
+                      label: Text(ruleEpisodeSegmentLabel(i, total)),
+                      selected: i == seg,
+                      onSelected: (_) => setState(() => _segmentIndex = i),
+                    ),
+                    if (i != segCount - 1) const SizedBox(width: kSpace8),
+                  ],
+                ],
+              ),
+            ),
+          ],
         ],
       ),
     );

@@ -387,6 +387,10 @@ void main() {
 
     expect(find.byType(DanmakuSettingsSheet), findsOneWidget);
 
+    // W 批起面板分「外观 / 播放」两分区：屏蔽类型在「播放」分区里，先切过去
+    await tester.tap(find.byKey(const ValueKey('danmaku-tab-playback')));
+    await tester.pump();
+
     // 关掉「滚动弹幕」（= blockScroll true）
     await tester.tap(find.text('滚动弹幕'));
     for (var i = 0; i < 6; i++) {

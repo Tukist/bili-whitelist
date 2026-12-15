@@ -467,7 +467,7 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
     }
 
     return ListView.builder(
-      padding: const EdgeInsets.only(bottom: kSpace24),
+      padding: EdgeInsets.only(bottom: kSpace24 + bottomInset),
       itemCount: groups.length,
       itemBuilder: (context, i) => _groupBlock(context, groups[i]),
     );
@@ -504,10 +504,22 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
               ),
               if (health != null) ...[
                 const SizedBox(width: kSpace8),
-                Text(
-                  '上次：${health.label}',
+                // 健康状态小标签：与书源管理页 / 视频源管理页同款 chip 样式
+                Container(
                   key: ValueKey('rule-search-health-${group.rule.id}'),
-                  style: kTypeBodyS.copyWith(color: healthColor, fontSize: 11),
+                  padding: const EdgeInsets.symmetric(
+                      horizontal: 6, vertical: 1),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(kRadiusSm),
+                    border:
+                        Border.all(color: healthColor.withValues(alpha: .45)),
+                    color: healthColor.withValues(alpha: .08),
+                  ),
+                  child: Text(
+                    '上次：${health.label}',
+                    style:
+                        kTypeBodyS.copyWith(color: healthColor, fontSize: 11),
+                  ),
                 ),
               ],
             ],
@@ -541,16 +553,18 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
           vertical: kSpace8,
         ),
         child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Container(
-              width: 40,
-              height: 40,
-              decoration: BoxDecoration(
+            // 封面占位：与书源搜索结果同款 48×64 + kRadiusSm 圆角
+            ClipRRect(
+              borderRadius: BorderRadius.circular(kRadiusSm),
+              child: Container(
+                width: 48,
+                height: 64,
                 color: kPaperCool,
-                borderRadius: BorderRadius.circular(kRadiusSm),
+                child: Icon(Icons.movie_outlined,
+                    size: 20, color: context.palette.inkText),
               ),
-              child: Icon(Icons.movie_outlined,
-                  size: 20, color: context.palette.inkText),
             ),
             const SizedBox(width: kSpace12),
             Expanded(
@@ -564,7 +578,7 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
                     style: kTypeTitleS.copyWith(color: kInkBlack),
                   ),
                   if (host.isNotEmpty) ...[
-                    const SizedBox(height: 2),
+                    const SizedBox(height: kSpace4),
                     Text(
                       host,
                       maxLines: 1,
@@ -575,6 +589,7 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
                 ],
               ),
             ),
+            const SizedBox(width: kSpace8),
             Icon(Icons.chevron_right, size: 18, color: kInkGray50),
           ],
         ),

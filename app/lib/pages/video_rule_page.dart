@@ -833,7 +833,10 @@ class _VideoRulePageState extends State<VideoRulePage> {
         ),
         Expanded(
           child: ListView.separated(
-            padding: const EdgeInsets.only(top: kSpace8, bottom: kSpace24),
+            padding: EdgeInsets.only(
+              top: kSpace8,
+              bottom: kSpace24 + MediaQuery.viewPaddingOf(context).bottom,
+            ),
             itemCount: rules.length,
             separatorBuilder: (_, __) => const Divider(height: 1, indent: kPagePadH),
             itemBuilder: (context, i) => _ruleTile(context, rules[i]),
@@ -860,7 +863,10 @@ class _VideoRulePageState extends State<VideoRulePage> {
       );
     }
     return ListView.separated(
-      padding: const EdgeInsets.only(top: kSpace8, bottom: kSpace24),
+      padding: EdgeInsets.only(
+        top: kSpace8,
+        bottom: kSpace24 + MediaQuery.viewPaddingOf(context).bottom,
+      ),
       itemCount: entries.length,
       separatorBuilder: (_, __) => const Divider(height: 1, indent: kPagePadH),
       itemBuilder: (context, i) => _downloadTile(context, entries[i]),

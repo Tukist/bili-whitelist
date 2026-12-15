@@ -66,6 +66,8 @@ import '../models/danmaku_settings.dart';
 
 /// 滚动弹幕从出现到完全出左屏的总时长（秒）——可按观感调整（可配置点）。
 /// v2.16.6 由 5.0 收紧到 4.0：原 5s 视觉偏"拖"，调快后更接近 B 站节奏。
+/// W 批起用户可在设置面板调 [DanmakuSettings.travelSec]（2~8s），
+/// 这里保留默认值，默认设置下行为与改动前逐值一致。
 const double kDanmakuTravelSec = 4.0;
 
 /// 顶部/底部弹幕停留时长（秒）。
@@ -379,10 +381,11 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
       _lastPosMs = widget.positionMs;
       return;
     }
-    // 设置变化（父层改动屏蔽词/屏蔽类型/透明度/显示区域 → copyWith 新实例）：
-    // 清活跃 + 游标对齐当前播放位置重载，让屏蔽即时生效（在屏残留立即移除，
-    // 且不重放已播弹幕）。**显示区域变化还要重算布局**（轨道数/锚点随百分
-    // 比变）——否则区域调小不生效，直到下次旋转/切集才重排。
+    // 设置变化（父层改动屏蔽词/屏蔽类型/透明度/显示区域/字号/行高等 →
+    // copyWith 新实例）：清活跃 + 游标对齐当前播放位置重载，让屏蔽即时生效
+    // （在屏残留立即移除，且不重放已播弹幕）。**影响布局的字段还要重算布局**
+    // （显示区域 → 轨道数/锚点；字号/行高系数 → 行高与轨道数）——否则改动
+    // 不生效，直到下次旋转/切集才重排。
     if (!identical(oldWidget.settings, widget.settings)) {
       debugPrint('[danmaku] 设置变更 -> ${widget.settings}，清屏重载');
       if (oldWidget.settings.displayAreaPercent !=
@@ -390,6 +393,15 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
         _needRelayout = true;
         debugPrint('[danmaku] 显示区域 ${oldWidget.settings.displayAreaPercent}%'
             ' -> ${widget.settings.displayAreaPercent}%，标记重算布局');
+      }
+      if (oldWidget.settings.fontSize != widget.settings.fontSize ||
+          oldWidget.settings.lineHeightRatio !=
+              widget.settings.lineHeightRatio) {
+        _needRelayout = true;
+        debugPrint('[danmaku] 字号/行高 '
+            '${oldWidget.settings.fontSize}/${oldWidget.settings.lineHeightRatio}'
+            ' -> ${widget.settings.fontSize}/${widget.settings.lineHeightRatio}，'
+            '标记重算布局');
       }
       _reset();
       _lastPosMs = widget.positionMs;
@@ -429,7 +441,13 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
     _needRelayout = false;
     final w = size.width;
     final h = size.height;
-    _laneH = danmakuDisplayFontSize(25) * 1.6; // 行高：普通字号行高+余量
+    // 行高：基准字号（固定字号优先，否则按普通档 25→17px）× 行高系数。
+    // 默认（自动 + 1.6）逐值等于旧实现 `danmakuDisplayFontSize(25) * 1.6`；
+    // 系数可调到 0，保底 1px 防除零（轨道数换算不会炸）。
+    final baseFont = widget.settings.fontSize > 0
+        ? widget.settings.fontSize
+        : danmakuDisplayFontSize(25).toDouble();
+    _laneH = math.max(1.0, baseFont * widget.settings.lineHeightRatio);
     // 显示区域 + 三类重叠布局（本次调整，语义见文件头）：
     // - 顶锚/底缘随 displayAreaPercent 等比缩放（100% = 旧版 0.12h~0.82h
     //   带锚点位置，逐像素一致）；
@@ -596,6 +614,31 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
   @visibleForTesting
   int get debugLayoutScrollLanes => _lanes?.scrollLanes ?? 0;
 
+  /// 测试探针：当前活跃弹幕实际排版字号（W 批字号设置生效断言）。
+  @visibleForTesting
+  List<double> get debugActiveFontSizes => [
+        for (final a in _active)
+          if (a.painter.text is TextSpan)
+            (a.painter.text! as TextSpan).style?.fontSize ?? double.nan
+          else
+            double.nan,
+      ];
+
+  /// 测试探针：第一条活跃弹幕阴影描边偏移量（W 批描边粗细生效断言）。
+  @visibleForTesting
+  double get debugActiveShadowDx {
+    for (final a in _active) {
+      final text = a.painter.text;
+      if (text is TextSpan) {
+        final shadows = text.style?.shadows;
+        if (shadows != null && shadows.isNotEmpty) {
+          return shadows.first.offset.dx;
+        }
+      }
+    }
+    return double.nan;
+  }
+
   /// 测试探针：丢弃/发射计数（供小显示区域重叠语义测试断言「三类互不挤占」）。
   @visibleForTesting
   int get debugScrollDropped => _lanes?.scrollDropped ?? 0;
@@ -658,7 +701,12 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
   /// 一次并缓存 TextPainter。
   bool _spawn(Danmaku d, Size size) {
     final lanes = _lanes;
-    final fontSize = danmakuDisplayFontSize(d.fontSize).toDouble();
+    // 字号：固定字号（fontSize > 0）压过源档位映射；默认 0 走旧映射。
+    final fontSize = widget.settings.fontSize > 0
+        ? widget.settings.fontSize
+        : danmakuDisplayFontSize(d.fontSize).toDouble();
+    // 描边粗细：四向阴影偏移量 = borderWidth；默认 1.0 与旧四向阴影逐值一致。
+    final bw = widget.settings.borderWidth;
     final painter = TextPainter(
       text: TextSpan(
         text: d.text,
@@ -667,11 +715,11 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
           color: Color(d.color),
           fontWeight: FontWeight.w600,
           // 黑色阴影描边：白/亮弹幕在浅色画面也可读
-          shadows: const [
-            ui.Shadow(color: Colors.black, offset: ui.Offset(1, 1)),
-            ui.Shadow(color: Colors.black, offset: ui.Offset(-1, -1)),
-            ui.Shadow(color: Colors.black, offset: ui.Offset(-1, 1)),
-            ui.Shadow(color: Colors.black, offset: ui.Offset(1, -1)),
+          shadows: [
+            ui.Shadow(color: Colors.black, offset: ui.Offset(bw, bw)),
+            ui.Shadow(color: Colors.black, offset: ui.Offset(-bw, -bw)),
+            ui.Shadow(color: Colors.black, offset: ui.Offset(-bw, bw)),
+            ui.Shadow(color: Colors.black, offset: ui.Offset(bw, -bw)),
           ],
         ),
       ),
@@ -714,8 +762,9 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
       // 滚动：真碰撞选轨道（空轨/追不上的轨），全部打满 → 丢弃
       if (lanes == null) return _drop(painter);
       final distance = size.width + textW;
-      // 倍速联动：穿越时长运行时除以系数，kDanmakuTravelSec 常量本身不动
-      final travelSec = kDanmakuTravelSec / scale;
+      // 倍速联动：穿越时长运行时除以系数；时长取设置值（默认 4.0 =
+      // kDanmakuTravelSec），默认设置下与改动前逐值一致。
+      final travelSec = widget.settings.travelSec / scale;
       final speed = distance / travelSec; // 速率 px/s（正值）
       final lane = lanes.pickScrollLane(textWidth: textW, speed: speed);
       if (lane == null) return _drop(painter);

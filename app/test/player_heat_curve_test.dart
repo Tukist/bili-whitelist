@@ -623,6 +623,9 @@ void main() {
     await tester.longPress(find.text('弹幕'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
+    // W 批起设置面板分「外观 / 播放」两分区：热度曲线在「播放」分区里，先切过去
+    await tester.tap(find.byKey(const ValueKey('danmaku-tab-playback')));
+    await tester.pump();
     expect(find.text('热度曲线'), findsOneWidget);
 
     // 「进度条上方显示弹幕密度高峰（默认开启）」= 19 个非空白字符（上限 42）

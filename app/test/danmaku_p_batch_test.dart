@@ -365,6 +365,10 @@ void main() {
           ),
         ),
       ));
+      // W 批起面板分「外观 / 播放」两分区：这些项在「播放」分区里，
+      // 先切到该分区再断言（旧断言逐条保留）。
+      await tester.tap(find.byKey(const ValueKey('danmaku-tab-playback')));
+      await tester.pump();
       expect(find.text('合并相同弹幕'), findsOneWidget);
       expect(find.text('跟随倍速'), findsOneWidget);
       expect(find.text('时间校准'), findsOneWidget);

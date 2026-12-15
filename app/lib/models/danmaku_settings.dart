@@ -31,6 +31,35 @@ const double kDanmakuTimeOffsetMax = 180.0;
 /// 时间偏移滑杆步进（10 秒）。
 const double kDanmakuTimeOffsetStep = 10.0;
 
+/// 弹幕字号（W 批）：0 = 「按源档位」（沿用 [danmakuDisplayFontSize] 映射），
+/// 大于 0 = 固定字号（px，10~30，步进 1）。固定字号压过源档位映射，默认 0
+/// 保证老数据 / 默认设置下与既有渲染逐值一致。
+const double kDanmakuFontSizeAuto = 0.0;
+const double kDanmakuFontSizeMin = 10.0;
+const double kDanmakuFontSizeMax = 30.0;
+const double kDanmakuFontSizeStep = 1.0;
+
+/// 切到「固定字号」时的初始值（= 普通档 25 → 17px，观感与默认一致）。
+const double kDanmakuFontSizeDefault = 17.0;
+
+/// 滚动弹幕穿越时长（秒，2~8，默认 4.0 = danmaku_overlay 的 kDanmakuTravelSec）。
+const double kDanmakuTravelSecMin = 2.0;
+const double kDanmakuTravelSecMax = 8.0;
+const double kDanmakuTravelSecStep = 0.5;
+const double kDanmakuTravelSecDefault = 4.0;
+
+/// 黑色描边粗细（四向阴影偏移量，px，0.1~3.0，默认 1.0 = 原四向阴影）。
+const double kDanmakuBorderWidthMin = 0.1;
+const double kDanmakuBorderWidthMax = 3.0;
+const double kDanmakuBorderWidthStep = 0.1;
+const double kDanmakuBorderWidthDefault = 1.0;
+
+/// 弹幕行高系数（行高 = 基准字号 × 系数，0~3，默认 1.6 = 原 17px×1.6）。
+const double kDanmakuLineHeightRatioMin = 0.0;
+const double kDanmakuLineHeightRatioMax = 3.0;
+const double kDanmakuLineHeightRatioStep = 0.1;
+const double kDanmakuLineHeightRatioDefault = 1.6;
+
 /// 正则屏蔽词的模式长度上限（`/.../` 内层超过该长度按字面量匹配）。
 const int kDanmakuBlockRegexMaxLen = 64;
 
@@ -120,6 +149,19 @@ class DanmakuSettings {
   /// （按 `播放位置 − 偏移` 判定发射），负数 = 提前。
   final double timeOffsetSec;
 
+  /// 弹幕字号（W 批）：0 = 按源档位自动映射（默认，老行为不变）；
+  /// 10~30 = 固定字号（px），压过源档位映射统一所有弹幕大小。
+  final double fontSize;
+
+  /// 滚动弹幕穿越时长（秒，2~8，默认 4.0 = [kDanmakuTravelSecDefault]）。
+  final double travelSec;
+
+  /// 描边粗细（四向黑色阴影偏移量 px，0.1~3.0，默认 1.0 = 原四向阴影）。
+  final double borderWidth;
+
+  /// 弹幕行高系数（0~3，默认 1.6 = 原普通字号 17px × 1.6）。
+  final double lineHeightRatio;
+
   const DanmakuSettings({
     this.blockWords = const [],
     this.blockScroll = false,
@@ -132,12 +174,50 @@ class DanmakuSettings {
     this.dedup = false,
     this.followSpeed = true,
     this.timeOffsetSec = 0,
+    this.fontSize = kDanmakuFontSizeAuto,
+    this.travelSec = kDanmakuTravelSecDefault,
+    this.borderWidth = kDanmakuBorderWidthDefault,
+    this.lineHeightRatio = kDanmakuLineHeightRatioDefault,
   });
 
   /// 时间偏移归一化：非有限值 → 0，越界 clamp 到 ±[kDanmakuTimeOffsetMax]。
   static double normalizeTimeOffset(double raw) {
     if (raw.isNaN || raw.isInfinite) return 0;
     return raw.clamp(-kDanmakuTimeOffsetMax, kDanmakuTimeOffsetMax).toDouble();
+  }
+
+  /// 字号归一化：非有限值 / ≤0 → [kDanmakuFontSizeAuto]（按源档位）；
+  /// 其余 clamp 到 10~30 并保留 1 位小数（滑杆 steps 为 1，脏数据也能收敛）。
+  static double normalizeFontSize(double raw) {
+    if (raw.isNaN || raw.isInfinite || raw <= 0) return kDanmakuFontSizeAuto;
+    final clamped =
+        raw.clamp(kDanmakuFontSizeMin, kDanmakuFontSizeMax).toDouble();
+    return (clamped * 10).round() / 10.0;
+  }
+
+  /// 滚动穿越时长归一化：非有限值 → 默认 4.0；其余 clamp 到 2~8（1 位小数）。
+  static double normalizeTravelSec(double raw) {
+    if (raw.isNaN || raw.isInfinite) return kDanmakuTravelSecDefault;
+    final clamped =
+        raw.clamp(kDanmakuTravelSecMin, kDanmakuTravelSecMax).toDouble();
+    return (clamped * 10).round() / 10.0;
+  }
+
+  /// 描边粗细归一化：非有限值 → 默认 1.0；其余 clamp 到 0.1~3.0（1 位小数）。
+  static double normalizeBorderWidth(double raw) {
+    if (raw.isNaN || raw.isInfinite) return kDanmakuBorderWidthDefault;
+    final clamped =
+        raw.clamp(kDanmakuBorderWidthMin, kDanmakuBorderWidthMax).toDouble();
+    return (clamped * 10).round() / 10.0;
+  }
+
+  /// 行高系数归一化：非有限值 → 默认 1.6；其余 clamp 到 0~3（2 位小数）。
+  static double normalizeLineHeightRatio(double raw) {
+    if (raw.isNaN || raw.isInfinite) return kDanmakuLineHeightRatioDefault;
+    final clamped =
+        raw.clamp(kDanmakuLineHeightRatioMin, kDanmakuLineHeightRatioMax)
+            .toDouble();
+    return (clamped * 100).round() / 100.0;
   }
 
   /// 构造时的入参约束依赖调用方传入已清洗的词；本方法提供标准清洗入口
@@ -205,6 +285,10 @@ class DanmakuSettings {
     bool? dedup,
     bool? followSpeed,
     double? timeOffsetSec,
+    double? fontSize,
+    double? travelSec,
+    double? borderWidth,
+    double? lineHeightRatio,
   }) {
     return DanmakuSettings(
       blockWords: blockWords ?? this.blockWords,
@@ -222,6 +306,11 @@ class DanmakuSettings {
       followSpeed: followSpeed ?? this.followSpeed,
       timeOffsetSec:
           normalizeTimeOffset(timeOffsetSec ?? this.timeOffsetSec),
+      fontSize: normalizeFontSize(fontSize ?? this.fontSize),
+      travelSec: normalizeTravelSec(travelSec ?? this.travelSec),
+      borderWidth: normalizeBorderWidth(borderWidth ?? this.borderWidth),
+      lineHeightRatio:
+          normalizeLineHeightRatio(lineHeightRatio ?? this.lineHeightRatio),
     );
   }
 
@@ -250,6 +339,11 @@ class DanmakuSettings {
         'dedup': dedup,
         'followSpeed': followSpeed,
         'timeOffsetSec': timeOffsetSec,
+        // W 批：字号（0=按源档位）/ 穿越时长 / 描边粗细 / 行高系数
+        'fontSize': fontSize,
+        'travelSec': travelSec,
+        'borderWidth': borderWidth,
+        'lineHeightRatio': lineHeightRatio,
       };
 
   /// 反序列化：字段缺失/类型非法回退默认；blockWords 走 [normalizeWords]
@@ -289,6 +383,28 @@ class DanmakuSettings {
             ? (json['timeOffsetSec'] as num).toDouble()
             : 0,
       ),
+      // W 批：缺字段（老数据）→ 默认值（0 自动 / 4.0s / 1.0 / 1.6），
+      // 保证老数据下的渲染行为逐值不变；脏值走 normalize 收敛。
+      fontSize: normalizeFontSize(
+        json['fontSize'] is num
+            ? (json['fontSize'] as num).toDouble()
+            : kDanmakuFontSizeAuto,
+      ),
+      travelSec: normalizeTravelSec(
+        json['travelSec'] is num
+            ? (json['travelSec'] as num).toDouble()
+            : kDanmakuTravelSecDefault,
+      ),
+      borderWidth: normalizeBorderWidth(
+        json['borderWidth'] is num
+            ? (json['borderWidth'] as num).toDouble()
+            : kDanmakuBorderWidthDefault,
+      ),
+      lineHeightRatio: normalizeLineHeightRatio(
+        json['lineHeightRatio'] is num
+            ? (json['lineHeightRatio'] as num).toDouble()
+            : kDanmakuLineHeightRatioDefault,
+      ),
     );
   }
 
@@ -309,7 +425,11 @@ class DanmakuSettings {
         heatCurve == other.heatCurve &&
         dedup == other.dedup &&
         followSpeed == other.followSpeed &&
-        timeOffsetSec == other.timeOffsetSec;
+        timeOffsetSec == other.timeOffsetSec &&
+        fontSize == other.fontSize &&
+        travelSec == other.travelSec &&
+        borderWidth == other.borderWidth &&
+        lineHeightRatio == other.lineHeightRatio;
   }
 
   @override
@@ -325,6 +445,10 @@ class DanmakuSettings {
         dedup,
         followSpeed,
         timeOffsetSec,
+        fontSize,
+        travelSec,
+        borderWidth,
+        lineHeightRatio,
       );
 
   @override
@@ -337,5 +461,9 @@ class DanmakuSettings {
       ' heat=${heatCurve ? '开' : '关'}'
       ' dedup=${dedup ? '开' : '关'}'
       ' followSpeed=${followSpeed ? '开' : '关'}'
-      ' offset=${timeOffsetSec.toStringAsFixed(1)}s)';
+      ' offset=${timeOffsetSec.toStringAsFixed(1)}s'
+      ' fontSize=${fontSize <= 0 ? '自动' : fontSize.toStringAsFixed(1)}'
+      ' travel=${travelSec.toStringAsFixed(1)}s'
+      ' border=${borderWidth.toStringAsFixed(1)}'
+      ' lineH=${lineHeightRatio.toStringAsFixed(2)})';
 }
