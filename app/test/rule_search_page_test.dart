@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:bili_whitelist_app/models/video_rule.dart';
 import 'package:bili_whitelist_app/pages/rule_search_page.dart';
+import 'package:bili_whitelist_app/services/video_rule_health_service.dart';
 import 'package:bili_whitelist_app/services/video_rule_index_service.dart';
 import 'package:bili_whitelist_app/services/video_rule_service.dart';
 import 'package:bili_whitelist_app/services/video_rule_store.dart';
@@ -296,6 +297,86 @@ void main() {
     expect(find.textContaining('规则用了本版不支持的写法'), findsOneWidget);
     expect(find.textContaining('..'), findsWidgets);
     expect(find.textContaining('好源 · 2 条 · 正常'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  // ==================== V 批：分组标题旁的健康状态 ====================
+
+  testWidgets('分组标题旁显示该源上次的健康状态（已检查时）', (tester) async {
+    final good = _rule(name: '好源');
+    final bad = parseVideoRule(_ruleJson(
+      name: '坏源',
+      baseUrl: 'http://127.0.0.1:8081/',
+    ));
+    SharedPreferences.setMockInitialValues({
+      VideoRuleStore.storageKey:
+          jsonEncode([good.toJson(), bad.toJson()]),
+      kVideoRuleHealthStorageKey: jsonEncode({
+        good.id: {
+          'status': 'ok',
+          'count': 12,
+          'message': '',
+          'at': 123,
+        },
+        bad.id: {
+          'status': 'error',
+          'count': 0,
+          'message': '站点返回 HTTP 500',
+          'at': 123,
+        },
+      }),
+    });
+    await _pump(tester, service: VideoRuleService(fetcher: _fetcher()));
+    await _search(tester, '测试');
+
+    expect(find.byKey(ValueKey('rule-search-health-${good.id}')),
+        findsOneWidget);
+    expect(find.text('上次：可用 12 条'), findsOneWidget);
+    expect(find.byKey(ValueKey('rule-search-health-${bad.id}')), findsOneWidget);
+    expect(find.text('上次：失败'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('0 结果时区分「没搜到」与「不支持 / 失败」', (tester) async {
+    _seed([
+      _rule(name: '空源'),
+      parseVideoRule(_apiRuleJson(
+        name: '不支持源',
+        searchConfig: {
+          'request': {
+            'method': 'GET',
+            'url': 'http://127.0.0.1:8080/api/search',
+          },
+          'listPath': r'$..list',
+        },
+      )),
+    ]);
+    var apiCalls = 0;
+    await _pump(
+      tester,
+      service: VideoRuleService(
+        fetcher: (uri, headers) async => RulePage(
+          url: uri.toString(),
+          body: '<html><body><div class="nothing"></div></body></html>',
+        ),
+        apiFetcher: (request) async {
+          apiCalls++;
+          return RulePage(url: request.url.toString(), body: '{}');
+        },
+      ),
+    );
+    await _search(tester, '测试');
+
+    expect(apiCalls, 0, reason: '不支持的规则不该发请求');
+    expect(
+      find.text('没有找到「测试」（部分源不可用）'),
+      findsOneWidget,
+      reason: '不是干巴巴一句「没找到」',
+    );
+    expect(find.textContaining('空源（无结果）'), findsOneWidget);
+    expect(find.textContaining('不支持源（不支持）'), findsOneWidget);
+    expect(find.textContaining('规则用了本版不支持的写法'), findsOneWidget);
+    expect(find.textContaining('规则没匹配到结果'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

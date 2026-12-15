@@ -18,6 +18,7 @@ import 'package:flutter/material.dart';
 import '../models/video_rule.dart';
 import '../services/search_history_store.dart';
 import '../services/video_rule_bundle.dart';
+import '../services/video_rule_health_service.dart';
 import '../services/video_rule_index_service.dart';
 import '../services/video_rule_service.dart';
 import '../services/video_rule_store.dart';
@@ -44,12 +45,16 @@ class RuleSearchPage extends StatefulWidget {
   /// 测试注入：远程索引服务（空态「同步规则」按钮用；默认真 Dio）。
   final VideoRuleIndexService? indexService;
 
+  /// 测试注入：规则健康检查服务（只读 prefs 显示上次检查结果）。
+  final VideoRuleHealthService? healthService;
+
   const RuleSearchPage({
     super.key,
     this.ruleStore,
     this.historyStore,
     this.service,
     this.indexService,
+    this.healthService,
   });
 
   @override
@@ -71,6 +76,9 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
   /// 空态「同步规则」是否在跑（同步中禁用重复点击）。
   bool _syncingRules = false;
 
+  /// 规则健康结果（ruleId → 上次检查结果；V 批：分组标题旁显示）。
+  Map<String, VideoRuleHealth> _health = const {};
+
   /// 搜索代次：回来时对不上就整批丢掉（取消 / 重新搜 / 离开页面）。
   int _token = 0;
 
@@ -80,15 +88,20 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
   VideoRuleService get _service => widget.service ?? VideoRuleService();
   VideoRuleIndexService get _index =>
       widget.indexService ?? _defaultIndexService;
+  VideoRuleHealthService get _healthService =>
+      widget.healthService ?? _defaultHealthService;
 
   late final VideoRuleIndexService _defaultIndexService =
       VideoRuleIndexService();
+  late final VideoRuleHealthService _defaultHealthService =
+      VideoRuleHealthService();
 
   @override
   void initState() {
     super.initState();
     unawaited(_loadRules());
     unawaited(_loadHistory());
+    unawaited(_loadHealth());
   }
 
   @override
@@ -102,6 +115,13 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
     final list = await _store.getAll();
     if (!mounted) return;
     setState(() => _rules = list);
+  }
+
+  /// 读回上次健康检查结果（没检查过 / 存储坏都是空表，页面照常显示）。
+  Future<void> _loadHealth() async {
+    final map = await _healthService.loadAll();
+    if (!mounted) return;
+    setState(() => _health = map);
   }
 
   Future<void> _loadHistory() async {
@@ -179,10 +199,12 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
         builder: (_) => VideoRulePage(
           store: widget.ruleStore,
           indexService: widget.indexService,
+          healthService: widget.healthService,
         ),
       ),
     );
     await _loadRules();
+    await _loadHealth();
   }
 
   /// 空态一键同步（v2.87.0）：地址空就先播种默认仓库，再拉索引合并。
@@ -410,19 +432,34 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
 
     final total = groups.fold<int>(0, (n, g) => n + g.items.length);
     if (total == 0) {
+      final hasBroken = groups.any((g) =>
+          g.status == RuleSearchStatus.unsupported ||
+          g.status == RuleSearchStatus.error);
       final allFailed = groups.isNotEmpty &&
           groups.every((g) =>
               g.status != RuleSearchStatus.ok &&
               g.status != RuleSearchStatus.noResult);
-      final reasons = [
+      // 「没搜到」与「不支持 / 失败」分开：坏的源（原因）排前面，没结果的排后面，
+      // 否则一堆源都 0 条时，真正需要用户处理的「不支持 / 失败」会被截断看不见。
+      final reasonLines = <String>[
         for (final group in groups)
-          if ((group.message ?? '').trim().isNotEmpty)
-            '${group.sourceName}：${group.message}',
+          if (group.status == RuleSearchStatus.unsupported ||
+              group.status == RuleSearchStatus.error)
+            '${group.sourceName}（${ruleSearchStatusLabel(group.status)}）：'
+                '${group.message ?? ruleSearchStatusLabel(group.status)}',
+        for (final group in groups)
+          if (group.status == RuleSearchStatus.noResult)
+            '${group.sourceName}（${ruleSearchStatusLabel(group.status)}）：'
+                '${group.message ?? '没有结果'}',
       ];
       return AppStateView(
         kind: AppStateKind.empty,
-        title: allFailed ? '所有视频源都失败了' : '没有找到「$_keyword」',
-        subtitle: reasons.take(3).join('\n'),
+        title: allFailed
+            ? '所有视频源都失败了'
+            : hasBroken
+                ? '没有找到「$_keyword」（部分源不可用）'
+                : '没有找到「$_keyword」',
+        subtitle: reasonLines.take(4).join('\n'),
         actionLabel: '视频源管理',
         onAction: _openRules,
         illustrationSeed: 'rulesearch',
@@ -436,8 +473,17 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
     );
   }
 
-  /// 一个源一块：标题「源名 · N 条 · 状态」+（有结果时）条目列表 /（无结果时）原因。
+  /// 一个源一块：标题「源名 · N 条 · 状态」+（已检查过时）上次健康状态
+  /// +（有结果时）条目列表 /（无结果时）原因。
   Widget _groupBlock(BuildContext context, RuleSearchGroup group) {
+    final health = _health[group.rule.id];
+    final healthColor = switch (health?.status) {
+      null => kInkGray50,
+      VideoRuleHealthStatus.ok => kSuccess,
+      VideoRuleHealthStatus.noResult => kInkGray70,
+      VideoRuleHealthStatus.unsupported => context.palette.accent,
+      VideoRuleHealthStatus.error => kError,
+    };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -451,9 +497,19 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
                 child: Text(
                   '${group.sourceName} · ${group.items.length} 条'
                   ' · ${ruleSearchStatusLabel(group.status)}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: kTypeTitleS.copyWith(color: kInkBlack),
                 ),
               ),
+              if (health != null) ...[
+                const SizedBox(width: kSpace8),
+                Text(
+                  '上次：${health.label}',
+                  key: ValueKey('rule-search-health-${group.rule.id}'),
+                  style: kTypeBodyS.copyWith(color: healthColor, fontSize: 11),
+                ),
+              ],
             ],
           ),
         ),

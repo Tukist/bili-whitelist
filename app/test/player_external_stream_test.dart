@@ -701,6 +701,24 @@ void main() {
       expect(rec.last!['positionMs'], 9000);
       expect(find.textContaining('已切换到 $_kAltSource'), findsOneWidget);
     });
+
+    testWidgets('「换源…」没有候选时显示「没找到其它可用的源」', (tester) async {
+      final fake = _FakeAltService(const []);
+      await mount(tester, ruleService: fake);
+
+      await tester.tap(find.byKey(_kSourceButton));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(const ValueKey('player-ext-switch-source')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.byKey(const ValueKey('player-ext-no-alternative')),
+          findsOneWidget);
+      expect(find.text('没找到其它可用的源'), findsOneWidget);
+      expect(fake.workTitles, [_kTitle]);
+    });
   });
 
   // ==================== S 批：规则源观看历史 ====================

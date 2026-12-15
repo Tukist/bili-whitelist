@@ -36,6 +36,7 @@ import '../models/whitelist_video.dart';
 import '../services/file_import_service.dart';
 import '../services/rule_download_service.dart';
 import '../services/video_rule_bundle.dart';
+import '../services/video_rule_health_service.dart';
 import '../services/video_rule_index_service.dart';
 import '../services/video_rule_store.dart';
 import '../theme/app_palette.dart';
@@ -225,12 +226,16 @@ class VideoRulePage extends StatefulWidget {
   /// 测试注入：规则源离线下载服务（默认单例）。
   final RuleDownloadService? downloadService;
 
+  /// 测试注入：规则健康检查服务（默认新建一份，只读 prefs / 检查时走搜索服务）。
+  final VideoRuleHealthService? healthService;
+
   const VideoRulePage({
     super.key,
     this.store,
     this.fileImport,
     this.indexService,
     this.downloadService,
+    this.healthService,
   });
 
   @override
@@ -260,17 +265,33 @@ class _VideoRulePageState extends State<VideoRulePage> {
   /// 已下载列表（null = 还在读）。
   List<RuleDownloadEntry>? _downloadEntries;
 
+  /// 规则健康结果（ruleId → 上次检查结果；空 = 都没检查过）。
+  Map<String, VideoRuleHealth> _health = const {};
+
+  /// 「检查全部规则」是否在跑 + 进度 + 取消标记（V 批）。
+  bool _checkingAll = false;
+  bool _checkCancel = false;
+  int _checkDone = 0;
+  int _checkTotal = 0;
+
+  /// 正在单条检查的规则 id（null = 没有）。
+  String? _checkingRuleId;
+
   VideoRuleStore get _store => widget.store ?? VideoRuleStore.instance;
   FileImportService get _file => widget.fileImport ?? const FileImportService();
   VideoRuleIndexService get _index =>
       widget.indexService ?? _defaultIndexService;
   RuleDownloadService get _downloads =>
       widget.downloadService ?? RuleDownloadService.instance;
+  VideoRuleHealthService get _healthService =>
+      widget.healthService ?? _defaultHealthService;
 
   /// 页面自己造一份（每帧 new 一个 Dio 没必要，但也不要放全局单例：
   /// 单测注入的假适配器必须优先）。
   late final VideoRuleIndexService _defaultIndexService =
       VideoRuleIndexService();
+  late final VideoRuleHealthService _defaultHealthService =
+      VideoRuleHealthService();
 
   @override
   void initState() {
@@ -284,6 +305,7 @@ class _VideoRulePageState extends State<VideoRulePage> {
     final lastSync = await _index.loadLastSync();
     final lastError = await _index.loadLastError();
     final downloads = await _downloads.getAll();
+    final health = await _healthService.loadAll();
     if (!mounted) return;
     setState(() {
       _rules = list;
@@ -291,7 +313,15 @@ class _VideoRulePageState extends State<VideoRulePage> {
       _lastSyncAt = lastSync?.at;
       _lastError = lastError;
       _downloadEntries = downloads;
+      _health = health;
     });
+  }
+
+  /// 只重读健康结果（检查完一条 / 一批后调用；不动规则列表）。
+  Future<void> _loadHealth() async {
+    final health = await _healthService.loadAll();
+    if (!mounted) return;
+    setState(() => _health = health);
   }
 
   /// 重新读一次「已下载」索引（切到已下载段 / 删除后）。
@@ -509,6 +539,119 @@ class _VideoRulePageState extends State<VideoRulePage> {
     await _load();
   }
 
+  // ==================== 健康检查（V 批） ====================
+
+  /// 检查单条规则（行菜单「检查这个源」）：跑一次搜索 → 写 prefs → 刷新角标。
+  ///
+  /// [VideoRuleHealthService.check] 本身永不抛；这里再兜一层，网络再差也只变成
+  /// 「失败：<原因>」而不是把页面打崩。
+  Future<void> _checkOne(VideoRule rule) async {
+    if (_checkingAll || _checkingRuleId != null) return;
+    setState(() => _checkingRuleId = rule.id);
+    VideoRuleHealth health;
+    try {
+      health = await _healthService.check(rule);
+    } catch (e) {
+      health = VideoRuleHealth(
+        ruleId: rule.id,
+        status: VideoRuleHealthStatus.error,
+        message: '检查失败：$e',
+        at: DateTime.now(),
+      );
+    }
+    if (!mounted) return;
+    await _loadHealth();
+    if (!mounted) return;
+    setState(() => _checkingRuleId = null);
+    AppSnack.show(context, '「${rule.name}」${health.describe}');
+  }
+
+  /// 检查全部规则（⋮「检查全部规则」）：并发 2、可取消、顶部显示进度。
+  Future<void> _checkAllRules() async {
+    if (_checkingAll || _importing || _syncing) return;
+    final rules = _rules ?? await _store.getAll();
+    if (!mounted) return;
+    if (rules.isEmpty) {
+      AppSnack.show(context, '还没有视频规则可检查');
+      return;
+    }
+    setState(() {
+      _checkingAll = true;
+      _checkCancel = false;
+      _checkDone = 0;
+      _checkTotal = rules.length;
+    });
+    List<VideoRuleHealth> results = const [];
+    try {
+      results = await _healthService.checkAll(
+        rules,
+        onProgress: (done, total) {
+          if (mounted) {
+            setState(() {
+              _checkDone = done;
+              _checkTotal = total;
+            });
+          }
+        },
+        isCancelled: () => _checkCancel,
+      );
+    } finally {
+      if (mounted) setState(() => _checkingAll = false);
+    }
+    if (!mounted) return;
+    await _loadHealth();
+    if (!mounted) return;
+    final counts = <VideoRuleHealthStatus, int>{};
+    for (final health in results) {
+      counts[health.status] = (counts[health.status] ?? 0) + 1;
+    }
+    final parts = [
+      for (final status in VideoRuleHealthStatus.values)
+        if ((counts[status] ?? 0) > 0) '${status.label} ${counts[status]}',
+    ];
+    final body = parts.isEmpty ? '没有结果' : parts.join('、');
+    final tail = _checkCancel
+        ? '（已取消，检查了 ${results.length} / ${rules.length} 个）'
+        : '';
+    AppSnack.show(context, '检查完成：$body$tail');
+  }
+
+  // ==================== 编辑 JSON（V 批） ====================
+
+  /// 点一行（或行菜单「编辑 JSON」）打开编辑对话框；合法才 upsert 回存储。
+  ///
+  /// 校验失败在对话框里给原因、**不关弹窗也不静默丢弃**；取消不改任何东西。
+  /// 名称（id）改了就按新 id 追加（原规则保留），成功台账里明说一句 ——
+  /// 不做「改名即覆盖旧 id」这种会悄悄丢数据的操作。
+  Future<void> _editRule(VideoRule rule) async {
+    if (_importing || _syncing) return;
+    final edited = await showDialog<VideoRule>(
+      context: context,
+      builder: (_) => _RuleEditDialog(rule: rule),
+    );
+    if (!mounted || edited == null) return;
+    final ok = await _store.upsertAll([edited]);
+    if (!mounted) return;
+    if (!ok) {
+      AppSnack.show(
+        context,
+        '保存失败：规则超过 ${VideoRuleStore.maxRules} 条或存储不可用',
+        kind: SnackKind.error,
+      );
+      return;
+    }
+    await _load();
+    if (!mounted) return;
+    if (edited.id != rule.id) {
+      AppSnack.show(
+        context,
+        '已保存为新规则「${edited.name}」（原规则「${rule.name}」保留）',
+      );
+    } else {
+      AppSnack.show(context, '已保存「${edited.name}」');
+    }
+  }
+
   void _showJson(VideoRule rule) {
     final text = const JsonEncoder.withIndent('  ').convert(rule.toJson());
     showDialog<void>(
@@ -576,14 +719,19 @@ class _VideoRulePageState extends State<VideoRulePage> {
           PopupMenuButton<String>(
             key: const ValueKey('video-rule-menu'),
             tooltip: '更多',
-            enabled: !_importing && !_syncing,
+            enabled: !_importing && !_syncing && !_checkingAll,
             onSelected: (value) {
               if (value == 'index') unawaited(_updateFromIndex());
+              if (value == 'check_all') unawaited(_checkAllRules());
             },
             itemBuilder: (_) => const [
               PopupMenuItem(
                 value: 'index',
                 child: Text('从索引地址更新…'),
+              ),
+              PopupMenuItem(
+                value: 'check_all',
+                child: Text('检查全部规则'),
               ),
             ],
           ),
@@ -892,6 +1040,37 @@ class _VideoRulePageState extends State<VideoRulePage> {
               ],
             ),
           ],
+          if (_checkingAll) ...[
+            const SizedBox(height: kSpace4),
+            Row(
+              children: [
+                const SizedBox(
+                  width: 14,
+                  height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                const SizedBox(width: kSpace8),
+                Expanded(
+                  child: Text(
+                    '正在检查规则 $_checkDone/$_checkTotal…',
+                    key: const ValueKey('video-rule-health-progress'),
+                    style: kTypeBodyS.copyWith(color: kInkGray50),
+                  ),
+                ),
+                TextButton(
+                  key: const ValueKey('video-rule-health-cancel'),
+                  onPressed: _checkCancel
+                      ? null
+                      : () => setState(() => _checkCancel = true),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    minimumSize: const Size(48, 32),
+                  ),
+                  child: const Text('取消'),
+                ),
+              ],
+            ),
+          ],
           if (_lastError != null) ...[
             const SizedBox(height: kSpace4),
             InkWell(
@@ -911,8 +1090,46 @@ class _VideoRulePageState extends State<VideoRulePage> {
     );
   }
 
+  /// 健康状态角标：绿「可用 N 条」/ 灰「无结果」/ 黄「不支持」/ 红「失败」/ 灰「未检查」。
+  ///
+  /// 颜色只用主题里的语义色（[kSuccess] / [kError] / [kInkGray50] / accent），
+  /// 不写字面量 —— 换配色配方时角标会自己跟着变（与书源管理页同款）。
+  Widget _healthBadge(BuildContext context, VideoRule rule) {
+    final palette = context.palette;
+    if (_checkingRuleId == rule.id) {
+      return Text(
+        '检查中…',
+        key: ValueKey('video-rule-health-${rule.id}'),
+        style: kTypeBodyS.copyWith(color: kInkGray50, fontSize: 11),
+      );
+    }
+    final health = _health[rule.id];
+    final (label, color) = switch (health?.status) {
+      null => ('未检查', kInkGray50),
+      VideoRuleHealthStatus.ok => (health!.label, kSuccess),
+      VideoRuleHealthStatus.noResult => (health!.label, kInkGray70),
+      VideoRuleHealthStatus.unsupported => (health!.label, palette.accent),
+      VideoRuleHealthStatus.error => (health!.label, kError),
+    };
+    return Container(
+      key: ValueKey('video-rule-health-${rule.id}'),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(kRadiusSm),
+        border: Border.all(color: color.withValues(alpha: .45)),
+        color: color.withValues(alpha: .08),
+      ),
+      child: Text(
+        label,
+        style: kTypeBodyS.copyWith(color: color, fontSize: 11),
+      ),
+    );
+  }
+
+  /// 行菜单：检查这个源 / 编辑 JSON / 查看 JSON（长按仍直接看 JSON，保持旧习惯）。
   Widget _ruleTile(BuildContext context, VideoRule rule) {
     final palette = context.palette;
+    final busy = _importing || _syncing || _checkingAll;
     return ListTile(
       key: ValueKey('video-rule-${rule.id}'),
       title: Text(
@@ -921,12 +1138,21 @@ class _VideoRulePageState extends State<VideoRulePage> {
         overflow: TextOverflow.ellipsis,
         style: kTypeTitleS.copyWith(color: kInkBlack),
       ),
-      subtitle: Text(
-        videoRuleTileSubtitle(rule),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: kTypeBodyS.copyWith(color: kInkGray50),
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            videoRuleTileSubtitle(rule),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: kTypeBodyS.copyWith(color: kInkGray50),
+          ),
+          const SizedBox(height: 2),
+          _healthBadge(context, rule),
+        ],
       ),
+      onTap: busy ? null : () => unawaited(_editRule(rule)),
       onLongPress: () => _showJson(rule),
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
@@ -935,6 +1161,23 @@ class _VideoRulePageState extends State<VideoRulePage> {
             key: ValueKey('video-rule-toggle-${rule.id}'),
             value: rule.enabled,
             onChanged: (value) => unawaited(_toggle(rule, value)),
+          ),
+          PopupMenuButton<String>(
+            key: ValueKey('video-rule-row-menu-${rule.id}'),
+            tooltip: '更多',
+            enabled: !busy && _checkingRuleId == null,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 140),
+            onSelected: (value) {
+              if (value == 'check') unawaited(_checkOne(rule));
+              if (value == 'edit') unawaited(_editRule(rule));
+              if (value == 'json') _showJson(rule);
+            },
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 'check', child: Text('检查这个源')),
+              PopupMenuItem(value: 'edit', child: Text('编辑 JSON')),
+              PopupMenuItem(value: 'json', child: Text('查看 JSON')),
+            ],
           ),
           IconButton(
             key: ValueKey('video-rule-delete-${rule.id}'),
@@ -1038,6 +1281,170 @@ class _IndexUrlDialogState extends State<_IndexUrlDialog> {
           key: const ValueKey('video-rule-index-apply'),
           onPressed: () => Navigator.of(context).pop(_controller.text.trim()),
           child: const Text('立即更新'),
+        ),
+      ],
+    );
+  }
+}
+
+/// 「编辑 JSON」对话框（V 批）。
+///
+/// 预填规则 `toJson()` 的格式化 JSON；「保存」时先 jsonDecode → parseVideoRule →
+/// isUsableVideoRule 校验，不合法就在对话框里写原因（不关弹窗、不静默丢弃）；
+/// 「取消」原样返回 null，页面不改任何东西。
+///
+/// 名称（id）变更：**允许改，但按新规则加入**（旧规则保留），输入时实时提示；
+/// 预填里带着 `enabled`，没改它保存后启用状态就保持原样。
+class _RuleEditDialog extends StatefulWidget {
+  final VideoRule rule;
+
+  const _RuleEditDialog({required this.rule});
+
+  @override
+  State<_RuleEditDialog> createState() => _RuleEditDialogState();
+}
+
+class _RuleEditDialogState extends State<_RuleEditDialog> {
+  late final TextEditingController _controller = TextEditingController(
+    text: const JsonEncoder.withIndent('  ').convert(widget.rule.toJson()),
+  );
+
+  /// 校验失败原因（null = 没有错误）。
+  String? _error;
+
+  /// 名称 / id 变更提示（null = id 未变）。
+  String? _renameHint;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller.addListener(_onTextChanged);
+  }
+
+  @override
+  void dispose() {
+    _controller.removeListener(_onTextChanged);
+    _controller.dispose();
+    super.dispose();
+  }
+
+  /// 实时看 id 有没有变（解析失败时只清提示，不打断输入）。
+  void _onTextChanged() {
+    String? hint;
+    final text = _controller.text.trim();
+    if (text.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(text);
+        if (decoded is Map) {
+          final parsed = parseVideoRule({
+            for (final e in decoded.entries) e.key.toString(): e.value,
+          });
+          if (parsed.id != widget.rule.id) {
+            hint = '名称（id）已变更：保存后会作为新规则加入，'
+                '原规则「${widget.rule.name}」保留';
+          }
+        }
+      } catch (_) {
+        // 输入到一半 JSON 不完整是常态，提示先清掉，保存时再报错
+      }
+    }
+    if (hint != _renameHint || _error != null) {
+      setState(() {
+        _renameHint = hint;
+        _error = null;
+      });
+    }
+  }
+
+  /// 校验并关闭：合法返回解析后的规则，不合法在对话框里给原因。
+  void _save() {
+    final text = _controller.text.trim();
+    if (text.isEmpty) {
+      setState(() => _error = '内容是空的');
+      return;
+    }
+    Object? decoded;
+    try {
+      decoded = jsonDecode(text);
+    } catch (_) {
+      setState(() => _error = '不是有效的 JSON');
+      return;
+    }
+    if (decoded is! Map) {
+      setState(() => _error = 'JSON 顶层应该是一个规则对象');
+      return;
+    }
+    final parsed = parseVideoRule({
+      for (final e in decoded.entries) e.key.toString(): e.value,
+    });
+    if (!isUsableVideoRule(parsed)) {
+      final reason = parsed.name.trim().isEmpty
+          ? '缺少 name'
+          : (parsed.baseUrl.trim().isEmpty ? '缺少 baseUrl' : '缺少 name 或 baseUrl');
+      setState(() => _error = reason);
+      return;
+    }
+    Navigator.of(context).pop(parsed);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = context.palette;
+    return AlertDialog(
+      title: const Text('编辑 JSON'),
+      content: SizedBox(
+        width: double.maxFinite,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SizedBox(
+              height: 280,
+              child: TextField(
+                key: const ValueKey('video-rule-edit-text'),
+                controller: _controller,
+                maxLines: null,
+                expands: true,
+                textAlignVertical: TextAlignVertical.top,
+                keyboardType: TextInputType.multiline,
+                style: kTypeBodyS.copyWith(fontFamily: 'monospace'),
+                decoration: InputDecoration(
+                  isDense: true,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(kRadiusSm),
+                  ),
+                ),
+              ),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: kSpace8),
+              Text(
+                _error!,
+                key: const ValueKey('video-rule-edit-error'),
+                style: kTypeBodyS.copyWith(color: kError),
+              ),
+            ],
+            if (_renameHint != null) ...[
+              const SizedBox(height: kSpace8),
+              Text(
+                _renameHint!,
+                key: const ValueKey('video-rule-edit-rename-hint'),
+                style: kTypeBodyS.copyWith(color: palette.accentDeep),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const ValueKey('video-rule-edit-cancel'),
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const ValueKey('video-rule-edit-save'),
+          onPressed: _save,
+          child: const Text('保存'),
         ),
       ],
     );

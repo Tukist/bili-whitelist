@@ -16,6 +16,7 @@ import 'package:bili_whitelist_app/models/video_rule.dart';
 import 'package:bili_whitelist_app/pages/video_rule_page.dart';
 import 'package:bili_whitelist_app/services/file_import_service.dart';
 import 'package:bili_whitelist_app/services/rule_download_service.dart';
+import 'package:bili_whitelist_app/services/video_rule_health_service.dart';
 import 'package:bili_whitelist_app/services/video_rule_index_core.dart';
 import 'package:bili_whitelist_app/services/video_rule_index_service.dart';
 import 'package:bili_whitelist_app/services/video_rule_store.dart';
@@ -66,6 +67,7 @@ Future<void> _pump(
   bool narrow = false,
   VideoRuleIndexService? indexService,
   RuleDownloadService? downloadService,
+  VideoRuleHealthService? healthService,
 }) async {
   tester.view.devicePixelRatio = 1.0;
   tester.view.physicalSize = Size(narrow ? 360 : 411, narrow ? 640 : 914);
@@ -74,10 +76,80 @@ Future<void> _pump(
     home: VideoRulePage(
       indexService: indexService,
       downloadService: downloadService,
+      healthService: healthService,
     ),
   ));
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 200));
+}
+
+/// 假健康检查服务：内存表，不碰网络；可闸门等待以测进度 / 取消。
+class _FakeHealthService extends VideoRuleHealthService {
+  _FakeHealthService({Map<String, VideoRuleHealth>? initial})
+      : map = {...?initial};
+
+  final Map<String, VideoRuleHealth> map;
+  Completer<void>? gate;
+  int checkCalls = 0;
+  final List<String> checkedIds = [];
+  final List<String> checkAllIds = [];
+  bool Function()? lastIsCancelled;
+
+  @override
+  Future<Map<String, VideoRuleHealth>> loadAll() async => Map.of(map);
+
+  @override
+  Future<VideoRuleHealth?> getHealth(String ruleId) async => map[ruleId.trim()];
+
+  @override
+  Future<VideoRuleHealth> check(
+    VideoRule rule, {
+    String keyword = kVideoRuleHealthDefaultKeyword,
+  }) async {
+    checkCalls++;
+    checkedIds.add(rule.id);
+    final health = VideoRuleHealth(
+      ruleId: rule.id,
+      status: VideoRuleHealthStatus.ok,
+      count: 5,
+      message: '搜到 5 条（关键词「$keyword」）',
+      at: DateTime(2026, 12, 15, 10),
+    );
+    map[rule.id] = health;
+    return health;
+  }
+
+  @override
+  Future<List<VideoRuleHealth>> checkAll(
+    List<VideoRule> rules, {
+    String keyword = kVideoRuleHealthDefaultKeyword,
+    int concurrency = kVideoRuleHealthConcurrency,
+    void Function(int done, int total)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    checkAllIds
+      ..clear()
+      ..addAll(rules.map((r) => r.id));
+    lastIsCancelled = isCancelled;
+    if (gate != null) await gate!.future;
+    final out = <VideoRuleHealth>[];
+    for (var i = 0; i < rules.length; i++) {
+      final first = i == 0;
+      final health = VideoRuleHealth(
+        ruleId: rules[i].id,
+        status: first
+            ? VideoRuleHealthStatus.ok
+            : VideoRuleHealthStatus.noResult,
+        count: first ? 3 : 0,
+        message: first ? '搜到 3 条（关键词「$keyword」）' : '规则没匹配到结果',
+        at: DateTime(2026, 12, 15, 10),
+      );
+      map[rules[i].id] = health;
+      out.add(health);
+      onProgress?.call(i + 1, rules.length);
+    }
+    return out;
+  }
 }
 
 /// 假下载服务：内存索引，不碰文件 / 网络。
@@ -876,5 +948,228 @@ void main() {
     );
     expect(find.textContaining('不支持'), findsNothing);
     expect(tester.takeException(), isNull, reason: '360dp 不溢出');
+  });
+
+  // ==================== V 批：健康检查与规则编辑 ====================
+
+  group('健康检查（V 批）', () {
+    testWidgets('每行显示健康角标：可用 N 条 / 失败 / 未检查', (tester) async {
+      final a = parseVideoRule(_ruleJson(name: '健康源A'));
+      final b = parseVideoRule(
+        _ruleJson(name: '健康源B', baseUrl: 'http://127.0.0.1:8081/'),
+      );
+      final c = parseVideoRule(
+        _ruleJson(name: '健康源C', baseUrl: 'http://127.0.0.1:8082/'),
+      );
+      SharedPreferences.setMockInitialValues({
+        VideoRuleStore.storageKey: jsonEncode([
+          a.toJson(),
+          b.toJson(),
+          c.toJson(),
+        ]),
+      });
+      final fake = _FakeHealthService(initial: {
+        a.id: VideoRuleHealth(
+          ruleId: a.id,
+          status: VideoRuleHealthStatus.ok,
+          count: 12,
+          message: '搜到 12 条（关键词「test」）',
+          at: DateTime(2026, 12, 15, 10),
+        ),
+        b.id: VideoRuleHealth(
+          ruleId: b.id,
+          status: VideoRuleHealthStatus.error,
+          message: '站点返回 HTTP 500',
+          at: DateTime(2026, 12, 15, 10),
+        ),
+      });
+      await _pump(tester, healthService: fake, narrow: true);
+
+      expect(find.text('可用 12 条'), findsOneWidget);
+      expect(find.text('失败'), findsOneWidget);
+      expect(find.text('未检查'), findsOneWidget);
+      expect(find.byKey(ValueKey('video-rule-health-${a.id}')), findsOneWidget);
+      expect(find.byKey(ValueKey('video-rule-health-${b.id}')), findsOneWidget);
+      expect(tester.takeException(), isNull, reason: '360dp 不溢出');
+    });
+
+    testWidgets('检查全部规则：显示进度 / 可取消，完成后刷新角标并汇总',
+        (tester) async {
+      final a = parseVideoRule(_ruleJson(name: '源一'));
+      final b = parseVideoRule(
+        _ruleJson(name: '源二', baseUrl: 'http://127.0.0.1:8081/'),
+      );
+      SharedPreferences.setMockInitialValues({
+        VideoRuleStore.storageKey: jsonEncode([a.toJson(), b.toJson()]),
+      });
+      final fake = _FakeHealthService()..gate = Completer<void>();
+      await _pump(tester, healthService: fake);
+
+      await tester.tap(find.byKey(const ValueKey('video-rule-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('检查全部规则'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(fake.checkAllIds, [a.id, b.id]);
+      expect(find.byKey(const ValueKey('video-rule-health-progress')),
+          findsOneWidget);
+      expect(find.textContaining('正在检查规则'), findsOneWidget);
+      final cancel = find.byKey(const ValueKey('video-rule-health-cancel'));
+      expect(cancel, findsOneWidget);
+      await tester.tap(cancel);
+      await tester.pump();
+      expect(fake.lastIsCancelled?.call(), isTrue, reason: '取消标记传给服务');
+
+      fake.gate!.complete();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.byKey(const ValueKey('video-rule-health-progress')),
+          findsNothing);
+      expect(find.text('可用 3 条'), findsOneWidget);
+      expect(find.text('无结果'), findsOneWidget);
+      expect(find.textContaining('检查完成'), findsOneWidget);
+      expect(find.textContaining('已取消'), findsOneWidget);
+      expect(tester.takeException(), isNull, reason: '360dp 不溢出');
+    });
+
+    testWidgets('行菜单「检查这个源」：调一次 check 并更新角标', (tester) async {
+      final rule = parseVideoRule(_ruleJson(name: '单查源'));
+      SharedPreferences.setMockInitialValues({
+        VideoRuleStore.storageKey: jsonEncode([rule.toJson()]),
+      });
+      final fake = _FakeHealthService();
+      await _pump(tester, healthService: fake);
+
+      await tester.tap(find.byKey(ValueKey('video-rule-row-menu-${rule.id}')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('检查这个源'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(fake.checkedIds, [rule.id]);
+      expect(find.text('可用 5 条'), findsOneWidget);
+      expect(find.textContaining('「单查源」可用 5 条'), findsOneWidget);
+    });
+  });
+
+  group('编辑 JSON（V 批）', () {
+    testWidgets('点一行打开编辑框：预填 JSON，保存后改写并保留停用状态',
+        (tester) async {
+      final rule = parseVideoRule(_ruleJson(name: '待改源', enabled: false));
+      SharedPreferences.setMockInitialValues({
+        VideoRuleStore.storageKey: jsonEncode([rule.toJson()]),
+      });
+      await _pump(tester);
+
+      await tester.tap(find.text('待改源'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.text('编辑 JSON'), findsOneWidget);
+      final field = find.byKey(const ValueKey('video-rule-edit-text'));
+      expect(field, findsOneWidget);
+      final initial = tester.widget<TextField>(field).controller!.text;
+      expect(initial, contains('"name": "待改源"'));
+      expect(initial, contains('"enabled": false'));
+
+      await tester.enterText(
+        field,
+        jsonEncode({
+          ...rule.toJson(),
+          'baseUrl': 'https://edited.example/',
+        }),
+      );
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('video-rule-edit-save')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      final stored = await VideoRuleStore().getAll();
+      expect(stored, hasLength(1));
+      expect(stored.single.baseUrl, 'https://edited.example/');
+      expect(stored.single.enabled, isFalse, reason: '编辑后启用状态保持');
+      expect(find.textContaining('已保存「待改源」'), findsOneWidget);
+      expect(find.text('编辑 JSON'), findsNothing);
+    });
+
+    testWidgets('非法 JSON / 缺字段：对话框里显示原因，不关窗不落库',
+        (tester) async {
+      final rule = parseVideoRule(_ruleJson(name: '原样源'));
+      SharedPreferences.setMockInitialValues({
+        VideoRuleStore.storageKey: jsonEncode([rule.toJson()]),
+      });
+      await _pump(tester);
+
+      await tester.tap(find.text('原样源'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      final field = find.byKey(const ValueKey('video-rule-edit-text'));
+
+      // 不是合法 JSON
+      await tester.enterText(field, '{bad');
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('video-rule-edit-save')));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('video-rule-edit-error')), findsOneWidget);
+      expect(find.text('不是有效的 JSON'), findsOneWidget);
+      expect(find.text('编辑 JSON'), findsOneWidget, reason: '校验失败不关弹窗');
+
+      // 缺 baseUrl
+      await tester.enterText(field, jsonEncode({'name': '缺地址'}));
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('video-rule-edit-save')));
+      await tester.pump();
+      expect(find.text('缺少 baseUrl'), findsOneWidget);
+      expect(find.text('编辑 JSON'), findsOneWidget);
+
+      // 取消：原规则一个字段都不改
+      await tester.tap(find.byKey(const ValueKey('video-rule-edit-cancel')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      final stored = await VideoRuleStore().getAll();
+      expect(stored, hasLength(1));
+      expect(stored.single.name, '原样源');
+      expect(stored.single.baseUrl, 'http://127.0.0.1:8080/');
+    });
+
+    testWidgets('名称（id）变更：提示会作为新规则加入，保存后原规则保留',
+        (tester) async {
+      final rule = parseVideoRule(_ruleJson(name: '旧源'));
+      SharedPreferences.setMockInitialValues({
+        VideoRuleStore.storageKey: jsonEncode([rule.toJson()]),
+      });
+      await _pump(tester);
+
+      await tester.tap(find.text('旧源'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      final field = find.byKey(const ValueKey('video-rule-edit-text'));
+      await tester.enterText(
+        field,
+        jsonEncode({
+          ...rule.toJson(),
+          'id': 'rule_new_id',
+          'name': '新源',
+        }),
+      );
+      await tester.pump();
+
+      expect(
+        find.byKey(const ValueKey('video-rule-edit-rename-hint')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('作为新规则加入'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('video-rule-edit-save')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      final stored = await VideoRuleStore().getAll();
+      expect(stored.map((r) => r.id).toSet(), {rule.id, 'rule_new_id'});
+      expect(find.textContaining('已保存为新规则「新源」'), findsOneWidget);
+    });
   });
 }

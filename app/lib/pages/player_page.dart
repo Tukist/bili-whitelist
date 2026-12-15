@@ -4436,7 +4436,7 @@ class _PlayerPageState extends State<PlayerPage>
                         padding: const EdgeInsets.fromLTRB(
                             kPagePadH, kSpace8, kPagePadH, kSpace16),
                         child: Text(
-                          '没有在其它已启用的源里找到这一集。',
+                          '没找到其它可用的源',
                           key: const ValueKey('player-ext-no-alternative'),
                           style: kTypeBodyS.copyWith(color: kInkGray50),
                         ),
