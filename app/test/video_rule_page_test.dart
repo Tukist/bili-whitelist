@@ -10,9 +10,12 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:bili_whitelist_app/cache/download_manager.dart';
+import 'package:bili_whitelist_app/models/external_stream.dart';
 import 'package:bili_whitelist_app/models/video_rule.dart';
 import 'package:bili_whitelist_app/pages/video_rule_page.dart';
 import 'package:bili_whitelist_app/services/file_import_service.dart';
+import 'package:bili_whitelist_app/services/rule_download_service.dart';
 import 'package:bili_whitelist_app/services/video_rule_index_service.dart';
 import 'package:bili_whitelist_app/services/video_rule_store.dart';
 
@@ -61,16 +64,70 @@ Future<void> _pump(
   WidgetTester tester, {
   bool narrow = false,
   VideoRuleIndexService? indexService,
+  RuleDownloadService? downloadService,
 }) async {
   tester.view.devicePixelRatio = 1.0;
   tester.view.physicalSize = Size(narrow ? 360 : 411, narrow ? 640 : 914);
   addTearDown(tester.view.reset);
   await tester.pumpWidget(MaterialApp(
-    home: VideoRulePage(indexService: indexService),
+    home: VideoRulePage(
+      indexService: indexService,
+      downloadService: downloadService,
+    ),
   ));
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 200));
 }
+
+/// 假下载服务：内存索引，不碰文件 / 网络。
+class _FakeDownloads extends RuleDownloadService {
+  _FakeDownloads(List<RuleDownloadEntry> initial) : entries = List.of(initial);
+
+  final List<RuleDownloadEntry> entries;
+  final List<String> removed = [];
+
+  @override
+  Future<List<RuleDownloadEntry>> getAll() async => List.of(entries);
+
+  @override
+  Future<void> remove(String id) async {
+    removed.add(id);
+    entries.removeWhere((e) => e.id == id);
+  }
+}
+
+/// 播放页用的内存 DownloadManager 替身（外部流路径不碰 B 站缓存）。
+class _FakeManager extends DownloadManager {
+  _FakeManager() {
+    cached.value = const [];
+  }
+}
+
+RuleDownloadEntry _downloadEntry({
+  String id = 'rule_test#abc',
+  String workTitle = '测试番剧',
+  String episodeName = '第1集',
+  String kind = 'hls',
+  String filePath = '/tmp/rule_cache/rule_test/abc/index.m3u8',
+  int sizeBytes = 2 * 1024 * 1024,
+  DateTime? savedAt,
+}) =>
+    RuleDownloadEntry(
+      id: id,
+      ruleId: 'rule_test',
+      ruleName: '测试源',
+      workTitle: workTitle,
+      episodeName: episodeName,
+      episodeIndex: 0,
+      kind: kind,
+      filePath: filePath,
+      sizeBytes: sizeBytes,
+      durationMs: 3000,
+      savedAt: savedAt ?? DateTime.now().subtract(const Duration(minutes: 5)),
+      episodes: const [
+        RuleEpisodeRef(name: '第1集', url: 'http://127.0.0.1:8080/play/1'),
+      ],
+    );
 
 /// 假索引服务：页面只负责「预填地址 → 调服务 → 显示结果」这一层接线。
 ///
@@ -575,5 +632,163 @@ void main() {
     expect(fake.fetchedUrls, hasLength(2));
     expect(find.textContaining('规则已同步：新增 5 / 更新 0 / 跳过 0'), findsOneWidget);
     expect(find.byKey(const ValueKey('video-rule-last-error')), findsNothing);
+  });
+
+  // ==================== T 批：已下载列表 ====================
+
+  group('已下载（T 批）', () {
+    testWidgets('空态：切到已下载显示「还没有下载」', (tester) async {
+      final fake = _FakeDownloads([]);
+      await _pump(tester, downloadService: fake, narrow: true);
+
+      await tester.tap(find.text('已下载'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(find.text('还没有下载'), findsOneWidget);
+      expect(tester.takeException(), isNull, reason: '360dp 不溢出');
+    });
+
+    testWidgets('已下载分段渲染：作品名 / 集名 / 大小 / 时间', (tester) async {
+      final fake = _FakeDownloads([
+        _downloadEntry(
+          id: 'rule_test#a',
+          workTitle: '测试番剧 A',
+          episodeName: '第1集',
+          sizeBytes: 2 * 1024 * 1024,
+        ),
+        _downloadEntry(
+          id: 'rule_test#b',
+          workTitle: '测试番剧 B',
+          episodeName: '第2集',
+          filePath: '/tmp/rule_cache/rule_test/b/video.mp4',
+          kind: 'progressive',
+          sizeBytes: 512 * 1024,
+        ),
+      ]);
+      await _pump(tester, downloadService: fake, narrow: true);
+
+      await tester.tap(find.text('已下载'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(find.text('测试番剧 A'), findsOneWidget);
+      expect(find.text('测试番剧 B'), findsOneWidget);
+      expect(find.textContaining('第1集 · 2.0 MB'), findsOneWidget);
+      expect(find.textContaining('第2集 · 512.0 KB'), findsOneWidget);
+      expect(find.byKey(const ValueKey('rule-download-delete-rule_test#a')),
+          findsOneWidget);
+      expect(tester.takeException(), isNull, reason: '360dp 不溢出');
+    });
+
+    testWidgets('单条删除：二次确认后调 remove，条目消失', (tester) async {
+      final fake = _FakeDownloads([
+        _downloadEntry(id: 'rule_test#a', workTitle: '测试番剧 A'),
+      ]);
+      await _pump(tester, downloadService: fake);
+
+      await tester.tap(find.text('已下载'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      await tester.tap(find.byKey(const ValueKey('rule-download-delete-rule_test#a')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('删除这个下载？'), findsOneWidget);
+
+      await tester.tap(find.widgetWithText(FilledButton, '删除'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(fake.removed, ['rule_test#a']);
+      expect(find.text('测试番剧 A'), findsNothing);
+      expect(find.text('还没有下载'), findsOneWidget);
+      expect(find.text('已删除下载'), findsOneWidget);
+    });
+
+    testWidgets('点已下载条目：直接播本地 file://，format=hls，不发嗅探',
+        (tester) async {
+      DownloadManager.debugOverride(_FakeManager());
+      addTearDown(DownloadManager.debugReset);
+      final dataSources = <Map<Object?, Object?>>[];
+      MockStreamHandlerEventSink? sink;
+      var sniffCalls = 0;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('bili_dash_player'),
+        (call) async {
+          switch (call.method) {
+            case 'create':
+              return 9;
+            case 'getPosition':
+              return 0;
+            case 'setDataSource':
+              final map = (call.arguments as Map).cast<Object?, Object?>();
+              dataSources.add(map);
+              sink?.success({
+                'event': 'onPrepared',
+                'textureId': map['textureId'],
+                'width': 1280,
+                'height': 720,
+                'durationMs': 3000,
+                'playWhenReady': true,
+              });
+          }
+          return null;
+        },
+      );
+      addTearDown(() => tester.binding.defaultBinaryMessenger
+          .setMockMethodCallHandler(const MethodChannel('bili_dash_player'), null));
+      tester.binding.defaultBinaryMessenger.setMockStreamHandler(
+        const EventChannel('bili_dash_player/events'),
+        MockStreamHandler.inline(
+          onListen: (arguments, events) {
+            sink = events;
+          },
+        ),
+      );
+      addTearDown(() => tester.binding.defaultBinaryMessenger.setMockStreamHandler(
+          const EventChannel('bili_dash_player/events'), null));
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('bili_whitelist/rule_stream'),
+        (call) async {
+          sniffCalls++;
+          throw PlatformException(code: 'NOT_FOUND');
+        },
+      );
+      addTearDown(() => tester.binding.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+              const MethodChannel('bili_whitelist/rule_stream'), null));
+      tester.binding.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async => null);
+      addTearDown(() => tester.binding.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, null));
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
+        (call) async => null,
+      );
+      addTearDown(() => tester.binding.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+              const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
+              null));
+
+      final entry = _downloadEntry(id: 'rule_test#local');
+      final fake = _FakeDownloads([entry]);
+      await _pump(tester, downloadService: fake);
+      await tester.tap(find.text('已下载'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.tap(find.byKey(const ValueKey('rule-download-rule_test#local')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(dataSources, hasLength(1));
+      expect(dataSources.single['videoUrl'], Uri.file(entry.filePath).toString());
+      expect(dataSources.single['format'], 'hls');
+      final headers = dataSources.single['headers'];
+      expect(headers == null || (headers as Map).isEmpty, isTrue);
+      expect(sniffCalls, 0, reason: '本地已下载文件不该再嗅探');
+      expect(tester.takeException(), isNull);
+    });
   });
 }

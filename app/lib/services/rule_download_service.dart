@@ -1,0 +1,1094 @@
+/// 规则源（第三方视频源）离线下载服务（T 批）。
+///
+/// 目标：把规则源里能播的流保存到本机，断网也能看。
+/// - **mp4 / flv（progressive）**：流式下载单文件到 `video.mp4`；
+/// - **m3u8（hls）**：拉播放列表 → 并发 4 下全部分片 + 可选 AES-128 密钥 →
+///   把 m3u8 改写成只含相对文件名的 `index.m3u8`。
+/// - 目录固定为 `<应用支持目录>/rule_cache/<ruleId>/<episodeKey>/`，
+///   `episodeKey` 是 [episodeUrl] 的稳定 hash（避免 URL 里的非法文件名字符）。
+///
+/// ## 硬约定（与 `bili_cache_service.dart` / `rule_stream_resolver.dart` 同款）
+/// - **永不抛到 UI**：[downloadEpisode] 的失败 / 取消全部折成
+///   [RuleDownloadResult]（看 [RuleDownloadResult.ok] / `.cancelled`）；
+/// - **成功才 rename 到正式目录**：先写 `<episodeKey>.tmp/`，失败 / 取消把
+///   临时目录删干净（不留半成品，也不毁掉同名旧下载）；
+/// - **索引不进 Gist**：shared_preferences 单 key [storageKey]
+///   `rule_downloads:list`（整表 JSON），上限 [maxEntries] 条；读失败 / 坏
+///   JSON 回空、写失败静默、脏数据逐条过滤；
+/// - 单集上限 [kRuleDownloadMaxBytes]（4GB）、分片数上限
+///   [kRuleDownloadMaxSegments]（5000）；
+/// - 单测注入 [dio] / [rootDir]（`flutter test` 没有 path_provider）。
+///
+/// ## 纯函数（可单测，不碰网络 / 文件）
+/// [ruleCacheEpisodeKey] / [parseHlsPlaylist] / [rewriteM3u8Local]。
+library;
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:dio/dio.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../models/external_stream.dart';
+import '../models/video_rule.dart';
+import 'rule_stream_resolver.dart';
+
+/// 单集大小上限：4GB（超大文件直接拒绝，避免写爆存储）。
+const int kRuleDownloadMaxBytes = 4 * 1024 * 1024 * 1024;
+
+/// 单个 m3u8 播放列表的分片数上限。
+const int kRuleDownloadMaxSegments = 5000;
+
+/// HLS 分片并发下载数（与搜索 / 书源同档）。
+const int kRuleDownloadConcurrency = 4;
+
+/// 一次下载的结果（**永不抛**）。
+class RuleDownloadResult {
+  /// 是否成功拿到可播的本地文件并写入索引。
+  final bool ok;
+
+  /// 是否被用户取消（取消不是错误）。
+  final bool cancelled;
+
+  /// 成功时的新索引条目。
+  final RuleDownloadEntry? entry;
+
+  /// 失败原因（一句中文；成功 / 取消时为 null）。
+  final String? error;
+
+  const RuleDownloadResult._({
+    required this.ok,
+    required this.cancelled,
+    this.entry,
+    this.error,
+  });
+
+  factory RuleDownloadResult.success(RuleDownloadEntry entry) =>
+      RuleDownloadResult._(ok: true, cancelled: false, entry: entry);
+
+  factory RuleDownloadResult.failure(String error) =>
+      RuleDownloadResult._(ok: false, cancelled: false, error: error);
+
+  factory RuleDownloadResult.cancelled() =>
+      const RuleDownloadResult._(ok: false, cancelled: true);
+
+  @override
+  String toString() => ok
+      ? 'RuleDownloadResult.ok(${entry?.id})'
+      : (cancelled
+          ? 'RuleDownloadResult.cancelled'
+          : 'RuleDownloadResult.failure($error)');
+}
+
+/// 一条规则源离线下载记录（`rule_downloads:list` 的一项）。
+class RuleDownloadEntry {
+  /// 稳定主键：`<ruleId>#<ruleCacheEpisodeKey(episodeUrl)>`。
+  final String id;
+
+  final String ruleId;
+  final String ruleName;
+
+  /// 作品名。
+  final String workTitle;
+
+  /// 集名。
+  final String episodeName;
+
+  /// 当前集在 [episodes] 里的下标（0 起；连播 / 历史续播用）。
+  final int episodeIndex;
+
+  /// `hls`（本地 index.m3u8）或 `progressive`（本地 video.mp4）。
+  final String kind;
+
+  /// 可播的本地文件绝对路径（hls 指向 index.m3u8，progressive 指向 video.mp4）。
+  final String filePath;
+
+  /// 整个集目录的字节数。
+  final int sizeBytes;
+
+  /// 时长（毫秒；未知为 0）。
+  final int durationMs;
+
+  /// 下载完成时间（本地时间）。
+  final DateTime savedAt;
+
+  /// 下载时的集列表（截断到 500 集；用于本地连播 / 续播）。
+  final List<RuleEpisodeRef> episodes;
+
+  const RuleDownloadEntry({
+    required this.id,
+    required this.ruleId,
+    required this.ruleName,
+    required this.workTitle,
+    required this.episodeName,
+    required this.episodeIndex,
+    required this.kind,
+    required this.filePath,
+    required this.sizeBytes,
+    required this.durationMs,
+    required this.savedAt,
+    this.episodes = const [],
+  });
+
+  /// 是不是可用的条目（缺主键 / filePath 的脏数据丢弃）。
+  bool get isValid =>
+      id.trim().isNotEmpty &&
+      ruleId.trim().isNotEmpty &&
+      filePath.trim().isNotEmpty;
+
+  /// 是不是 HLS 本地目录。
+  bool get isHls => kind == 'hls';
+
+  factory RuleDownloadEntry.fromJson(Map<String, dynamic> json) {
+    final rawEpisodes = json['episodes'];
+    final episodes = <RuleEpisodeRef>[];
+    if (rawEpisodes is List) {
+      for (final item in rawEpisodes) {
+        if (item is! Map) continue;
+        final name = item['name'] as String? ?? '';
+        final url = item['url'] as String? ?? '';
+        if (url.trim().isEmpty) continue;
+        episodes.add(RuleEpisodeRef(name: name, url: url));
+      }
+    }
+    return RuleDownloadEntry(
+      id: json['id'] as String? ?? '',
+      ruleId: json['ruleId'] as String? ?? '',
+      ruleName: json['ruleName'] as String? ?? '',
+      workTitle: json['workTitle'] as String? ?? '',
+      episodeName: json['episodeName'] as String? ?? '',
+      episodeIndex: (json['episodeIndex'] as num?)?.toInt() ?? 0,
+      kind: json['kind'] as String? ?? 'progressive',
+      filePath: json['filePath'] as String? ?? '',
+      sizeBytes: (json['sizeBytes'] as num?)?.toInt() ?? 0,
+      durationMs: (json['durationMs'] as num?)?.toInt() ?? 0,
+      savedAt: DateTime.tryParse(json['savedAt'] as String? ?? '') ??
+          DateTime.fromMillisecondsSinceEpoch(0),
+      episodes: episodes,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'ruleId': ruleId,
+        'ruleName': ruleName,
+        'workTitle': workTitle,
+        'episodeName': episodeName,
+        'episodeIndex': episodeIndex,
+        'kind': kind,
+        'filePath': filePath,
+        'sizeBytes': sizeBytes,
+        'durationMs': durationMs,
+        'savedAt': savedAt.toIso8601String(),
+        'episodes': [
+          for (final episode in episodes)
+            {'name': episode.name, 'url': episode.url},
+        ],
+      };
+}
+
+/// 合法 JSON 里的索引条目 id（纯函数，页面查「本集是否已下载」用）。
+String ruleDownloadEntryId(String ruleId, String episodeUrl) =>
+    '$ruleId#${ruleCacheEpisodeKey(episodeUrl)}';
+
+/// episodeUrl → 稳定、只含 `[0-9a-f]` 的目录键（FNV-1a 双段 16 位十六进制）。
+///
+/// 不用 `String.hashCode`（跨 Dart 版本 / 平台不稳定），也不把 URL 直接当
+/// 目录名（含 `?` `&` `/` 等非法字符）。两段不同初始值的 FNV-1a 拼一起，
+/// 碰撞概率足够低，且算法写死在代码里可复现。
+String ruleCacheEpisodeKey(String episodeUrl) {
+  final input = episodeUrl.trim();
+  var h1 = 0x811c9dc5;
+  var h2 = 0x811c9dc5 ^ 0x9e3779b9;
+  for (final unit in input.codeUnits) {
+    h1 ^= unit;
+    h1 = (h1 * 0x01000193) & 0xFFFFFFFF;
+    h2 = (h2 + unit) & 0xFFFFFFFF;
+    h2 ^= (h2 << 5) & 0xFFFFFFFF;
+    h2 = (h2 + 0x7f4a7c15) & 0xFFFFFFFF;
+  }
+  String hex8(int v) => v.toRadixString(16).padLeft(8, '0');
+  return '${hex8(h1)}${hex8(h2)}';
+}
+
+/// 解析后的 HLS 播放列表（[parseHlsPlaylist] 的返回值）。
+class HlsPlaylist {
+  /// 所有媒体分片（非注释、非空行）的原始 URI，按播放顺序。
+  final List<String> segments;
+
+  /// AES-128 密钥 URI（原始写法；没有则为 null）。
+  final String? keyUri;
+
+  /// `#EXT-X-KEY` 的 METHOD（没有则为 null）。
+  final String? keyMethod;
+
+  /// 播放列表里有 `#EXT-X-BYTERANGE`（本版不支持，服务层会拒绝）。
+  final bool hasByteRange;
+
+  /// 是不是 master playlist（含 `#EXT-X-STREAM-INF`，此时 [segments]
+  /// 实际是子播放列表地址，服务层会取第一条再拉一次）。
+  final bool isMaster;
+
+  /// 不支持的加密 / 结构原因（`SAMPLE-AES` / 多密钥 / `EXT-X-MAP` 等）。
+  final String? unsupportedReason;
+
+  const HlsPlaylist({
+    this.segments = const [],
+    this.keyUri,
+    this.keyMethod,
+    this.hasByteRange = false,
+    this.isMaster = false,
+    this.unsupportedReason,
+  });
+
+  /// 能不能继续下载（没有不支持的原因且至少有一个分片）。
+  bool get supported => unsupportedReason == null && segments.isNotEmpty;
+
+  @override
+  String toString() => 'HlsPlaylist(${segments.length} 片, '
+      'key=$keyMethod/${keyUri ?? '-'}, master=$isMaster)';
+}
+
+/// 解析 m3u8 文本：取分片 URI（忽略注释与空行）+ 识别密钥 / BYTERANGE /
+/// master / 不支持的 DRM。
+HlsPlaylist parseHlsPlaylist(String playlist) {
+  final segments = <String>[];
+  String? keyUri;
+  String? keyMethod;
+  var hasByteRange = false;
+  var isMaster = false;
+  String? unsupported;
+
+  for (final rawLine in playlist.split(RegExp(r'\r?\n'))) {
+    final line = rawLine.trim();
+    if (line.isEmpty) continue;
+    if (line.startsWith('#')) {
+      final upper = line.toUpperCase();
+      if (upper.startsWith('#EXT-X-BYTERANGE')) {
+        hasByteRange = true;
+        continue;
+      }
+      if (upper.startsWith('#EXT-X-STREAM-INF')) {
+        isMaster = true;
+        continue;
+      }
+      if (upper.startsWith('#EXT-X-MAP')) {
+        unsupported ??= '不支持 EXT-X-MAP（fMP4 分片）';
+        continue;
+      }
+      if (upper.startsWith('#EXT-X-KEY')) {
+        final colon = line.indexOf(':');
+        if (colon < 0) continue;
+        final attrs = _parseHlsAttributes(line.substring(colon + 1));
+        final method = (attrs['METHOD'] ?? '').trim().toUpperCase();
+        if (method.isEmpty || method == 'NONE') continue;
+        if (method == 'AES-128') {
+          keyMethod ??= method;
+          final uri = attrs['URI']?.trim() ?? '';
+          if (uri.isEmpty) {
+            unsupported ??= 'AES-128 缺少密钥地址（URI）';
+          } else if (keyUri == null) {
+            keyUri = uri;
+          } else if (keyUri != uri) {
+            unsupported ??= '播放列表含多个不同密钥，暂不支持';
+          }
+        } else {
+          // SAMPLE-AES / SAMPLE-AES-CTR / SAMPLE-AES-CENC 等 DRM 类一律拒绝
+          unsupported ??= '不支持的加密方式：$method';
+        }
+      }
+      continue;
+    }
+    segments.add(line);
+  }
+
+  return HlsPlaylist(
+    segments: segments,
+    keyUri: keyUri,
+    keyMethod: keyMethod,
+    hasByteRange: hasByteRange,
+    isMaster: isMaster,
+    unsupportedReason: unsupported,
+  );
+}
+
+/// 把 m3u8 改写成只含相对文件名的本地播放列表（纯函数）。
+///
+/// - 非注释行按顺序换成 [segmentFileNames]（数量必须一致，否则抛
+///   [ArgumentError]）；
+/// - `#EXT-X-KEY` 的 `URI=…` 换成 `URI="<localKeyName>"`（[localKeyName]
+///   为空则不替换；`METHOD=NONE` 行原样保留）；
+/// - `#EXT-X-BYTERANGE` 行丢弃（本版按整片下载，不做字节区间）；
+/// - 其余标签（`#EXTM3U` / `#EXTINF` / `#EXT-X-TARGETDURATION` / `#EXT-X-ENDLIST`
+///   等）原样保留。
+String rewriteM3u8Local(
+  String playlist, {
+  required List<String> segmentFileNames,
+  String? localKeyName,
+}) {
+  final out = StringBuffer();
+  var index = 0;
+  for (final rawLine in playlist.split(RegExp(r'\r?\n'))) {
+    final line = rawLine.trim();
+    if (line.isEmpty) continue;
+    if (line.startsWith('#')) {
+      final upper = line.toUpperCase();
+      if (upper.startsWith('#EXT-X-BYTERANGE')) continue;
+      if (upper.startsWith('#EXT-X-KEY') &&
+          localKeyName != null &&
+          localKeyName.isNotEmpty &&
+          !RegExp(r'METHOD\s*=\s*NONE', caseSensitive: false)
+              .hasMatch(line)) {
+        out.writeln(line.replaceAll(
+          RegExp(r'URI\s*=\s*(?:"[^"]*"|[^,\s]*)'),
+          'URI="$localKeyName"',
+        ));
+        continue;
+      }
+      out.writeln(line);
+      continue;
+    }
+    if (index >= segmentFileNames.length) {
+      throw ArgumentError('播放列表分片数多于给定的本地文件名数量');
+    }
+    out.writeln(segmentFileNames[index++]);
+  }
+  if (index != segmentFileNames.length) {
+    throw ArgumentError('给定的本地文件名数量与播放列表分片数不一致');
+  }
+  return out.toString();
+}
+
+/// 规则源离线下载服务。
+class RuleDownloadService {
+  /// 索引条数上限（超出按 savedAt 倒序裁剪最早的）。
+  static const int maxEntries = 500;
+
+  /// 单条记录里存下的集列表上限。
+  static const int maxEpisodesPerEntry = 500;
+
+  /// shared_preferences key（整表 JSON；**不进 Gist**）。
+  static const String storageKey = 'rule_downloads:list';
+
+  /// 全局单例（页面直接取；测试可注入自己的实例）。
+  static final RuleDownloadService instance = RuleDownloadService();
+
+  RuleDownloadService({Dio? dio, Directory? rootDir})
+      : _dio = dio ??
+            Dio(BaseOptions(
+              connectTimeout: const Duration(seconds: 15),
+              receiveTimeout: const Duration(seconds: 60),
+              sendTimeout: const Duration(seconds: 15),
+            )),
+        _rootDirOverride = rootDir;
+
+  final Dio _dio;
+  final Directory? _rootDirOverride;
+
+  // ==================== 下载 ====================
+
+  /// 下载一集到本机（**永不抛**；失败 / 取消折成 [RuleDownloadResult]）。
+  ///
+  /// [title] 是作品名，[episodeName] 是集名；[episodeUrl] 不传时退化为
+  /// [stream.url]（目录键仍由它稳定 hash 得出）。[episodeIndex] / [episodes] /
+  /// [durationMs] 是可选的补充信息，用于本地列表展示与连播。
+  Future<RuleDownloadResult> downloadEpisode({
+    required VideoRule rule,
+    required RuleStream stream,
+    required String title,
+    String? episodeName,
+    String? episodeUrl,
+    int episodeIndex = 0,
+    List<RuleEpisodeRef> episodes = const [],
+    int durationMs = 0,
+    void Function(int received, int? total)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    final sourceUrl = stream.url.trim();
+    if (!stream.ok) {
+      return RuleDownloadResult.failure('没有可下载的流地址（${stream.error ?? '未知'}）');
+    }
+    final episodeKeySource = (episodeUrl ?? '').trim().isNotEmpty
+        ? episodeUrl!.trim()
+        : sourceUrl;
+    final ruleId = rule.id.trim().isNotEmpty
+        ? rule.id.trim()
+        : videoRuleIdFor(rule.name);
+    final episodeKey = ruleCacheEpisodeKey(episodeKeySource);
+    Directory? tmpDir;
+    try {
+      final root = await _rootDir();
+      final baseDir = Directory('${root.path}/rule_cache/${_safeSegment(ruleId)}');
+      final finalDir = Directory('${baseDir.path}/$episodeKey');
+      tmpDir = Directory('${baseDir.path}/$episodeKey.tmp');
+      await baseDir.create(recursive: true);
+      if (await tmpDir.exists()) {
+        await tmpDir.delete(recursive: true);
+      }
+      await tmpDir.create(recursive: true);
+
+      final headers = _downloadHeaders(rule, stream);
+      final isHls = stream.isHls || stream.kind == 'hlsLocal';
+      late final String localFile;
+      late final int sizeBytes;
+      if (isHls) {
+        final hls = await _downloadHls(
+          playlistUrl: sourceUrl,
+          headers: headers,
+          tmpDir: tmpDir,
+          onProgress: onProgress,
+          isCancelled: isCancelled,
+        );
+        localFile = '${finalDir.path}/index.m3u8';
+        sizeBytes = hls.sizeBytes;
+      } else {
+        final result = await _downloadProgressive(
+          url: sourceUrl,
+          headers: headers,
+          tmpDir: tmpDir,
+          onProgress: onProgress,
+          isCancelled: isCancelled,
+        );
+        localFile = '${finalDir.path}/video.mp4';
+        sizeBytes = result;
+      }
+
+      // 成功：旧目录（同名旧下载）先删掉，再把临时目录改名成正式目录
+      if (await finalDir.exists()) {
+        await finalDir.delete(recursive: true);
+      }
+      await tmpDir.rename(finalDir.path);
+      tmpDir = null;
+
+      final entry = RuleDownloadEntry(
+        id: '$ruleId#$episodeKey',
+        ruleId: ruleId,
+        ruleName: rule.name.trim().isEmpty ? ruleId : rule.name,
+        workTitle: title,
+        episodeName: (episodeName ?? '').trim(),
+        episodeIndex: episodeIndex < 0 ? 0 : episodeIndex,
+        kind: isHls ? 'hls' : 'progressive',
+        filePath: localFile,
+        sizeBytes: sizeBytes,
+        durationMs: durationMs < 0 ? 0 : durationMs,
+        savedAt: DateTime.now(),
+        episodes: _clampEpisodes(episodes),
+      );
+      await _upsertEntry(entry);
+      return RuleDownloadResult.success(entry);
+    } on _RuleDownloadCancelled {
+      await _cleanupDir(tmpDir);
+      return RuleDownloadResult.cancelled();
+    } on _RuleDownloadFailure catch (e) {
+      await _cleanupDir(tmpDir);
+      return RuleDownloadResult.failure(e.message);
+    } on DioException catch (e) {
+      await _cleanupDir(tmpDir);
+      return RuleDownloadResult.failure(_describeDio(e));
+    } catch (e) {
+      await _cleanupDir(tmpDir);
+      return RuleDownloadResult.failure('下载失败：$e');
+    }
+  }
+
+  /// progressive：流式下载到 `video.mp4.part` → 改名 `video.mp4`，返回字节数。
+  Future<int> _downloadProgressive({
+    required String url,
+    required Map<String, String> headers,
+    required Directory tmpDir,
+    void Function(int received, int? total)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    final partPath = '${tmpDir.path}/video.mp4.part';
+    var totalBytes = 0;
+    await _downloadStreamToFile(
+      uri: _parseHttpUri(url),
+      partPath: partPath,
+      headers: headers,
+      isCancelled: isCancelled,
+      onContentLength: (contentLength) {
+        if (contentLength != null) {
+          if (contentLength > kRuleDownloadMaxBytes) {
+            throw const _RuleDownloadFailure('单集超过 4GB 上限，已拒绝下载');
+          }
+          totalBytes = contentLength;
+        }
+      },
+      onBytes: (received) => onProgress?.call(
+        received,
+        totalBytes > 0 ? totalBytes : null,
+      ),
+    );
+    final part = File(partPath);
+    final length = await part.length();
+    await part.rename('${tmpDir.path}/video.mp4');
+    return length;
+  }
+
+  /// hls：拉播放列表 → 并发下载分片 + 可选 AES-128 密钥 → 改写 `index.m3u8`。
+  Future<({int sizeBytes})> _downloadHls({
+    required String playlistUrl,
+    required Map<String, String> headers,
+    required Directory tmpDir,
+    void Function(int received, int? total)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    final baseUrl = playlistUrl;
+    var playlistText = await _fetchText(playlistUrl, headers);
+    var parsed = parseHlsPlaylist(playlistText);
+    if (parsed.isMaster) {
+      if (parsed.segments.isEmpty) {
+        throw const _RuleDownloadFailure('master 播放列表里没有子播放列表');
+      }
+      final variantUrl = _resolveHttp(baseUrl, parsed.segments.first);
+      playlistText = await _fetchText(variantUrl, headers);
+      parsed = parseHlsPlaylist(playlistText);
+      if (parsed.isMaster) {
+        throw const _RuleDownloadFailure('暂不支持多层 master 播放列表');
+      }
+      return _downloadHlsFromParsed(
+        playlistText: playlistText,
+        parsed: parsed,
+        baseUrl: variantUrl,
+        headers: headers,
+        tmpDir: tmpDir,
+        onProgress: onProgress,
+        isCancelled: isCancelled,
+      );
+    }
+    return _downloadHlsFromParsed(
+      playlistText: playlistText,
+      parsed: parsed,
+      baseUrl: baseUrl,
+      headers: headers,
+      tmpDir: tmpDir,
+      onProgress: onProgress,
+      isCancelled: isCancelled,
+    );
+  }
+
+  Future<({int sizeBytes})> _downloadHlsFromParsed({
+    required String playlistText,
+    required HlsPlaylist parsed,
+    required String baseUrl,
+    required Map<String, String> headers,
+    required Directory tmpDir,
+    void Function(int received, int? total)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    if (parsed.unsupportedReason != null) {
+      throw _RuleDownloadFailure(parsed.unsupportedReason!);
+    }
+    if (parsed.hasByteRange) {
+      throw const _RuleDownloadFailure('暂不支持 #EXT-X-BYTERANGE 分片');
+    }
+    if (parsed.segments.isEmpty) {
+      throw const _RuleDownloadFailure('播放列表里没有分片');
+    }
+    if (parsed.segments.length > kRuleDownloadMaxSegments) {
+      throw const _RuleDownloadFailure(
+          '分片数超过上限 $kRuleDownloadMaxSegments，已拒绝下载');
+    }
+
+    String? localKeyName;
+    if (parsed.keyUri != null && parsed.keyUri!.trim().isNotEmpty) {
+      final keyUrl = _resolveHttp(baseUrl, parsed.keyUri!);
+      localKeyName = 'key.bin';
+      final keyPart = '${tmpDir.path}/$localKeyName.part';
+      await _downloadStreamToFile(
+        uri: _parseHttpUri(keyUrl),
+        partPath: keyPart,
+        headers: headers,
+        isCancelled: isCancelled,
+        onContentLength: (len) {
+          if (len != null && len > 1024 * 1024) {
+            throw const _RuleDownloadFailure('密钥文件异常（超过 1MB）');
+          }
+        },
+        onBytes: (_) {},
+      );
+      final keyFile = File(keyPart);
+      await keyFile.rename('${tmpDir.path}/$localKeyName');
+    }
+
+    final segmentNames = <String>[
+      for (var i = 0; i < parsed.segments.length; i++)
+        'seg_${i.toString().padLeft(5, '0')}.ts',
+    ];
+    final total = _HlsProgress();
+    var nextIndex = 0;
+    Object? firstError;
+    var stopped = false;
+
+    Future<void> worker() async {
+      while (true) {
+        if (stopped) return;
+        if (isCancelled?.call() == true) {
+          firstError ??= const _RuleDownloadCancelled();
+          stopped = true;
+          return;
+        }
+        final index = nextIndex++;
+        if (index >= parsed.segments.length) return;
+        final segmentUrl = _resolveHttp(baseUrl, parsed.segments[index]);
+        final name = segmentNames[index];
+        final partPath = '${tmpDir.path}/$name.part';
+        try {
+          await _downloadStreamToFile(
+            uri: _parseHttpUri(segmentUrl),
+            partPath: partPath,
+            headers: headers,
+            isCancelled: isCancelled,
+            onContentLength: (length) {
+              if (length == null) {
+                total.unknownTotal = true;
+              } else {
+                total.total += length;
+              }
+            },
+            onBytes: (chunkBytes) {
+              total.received += chunkBytes;
+              if (total.received > kRuleDownloadMaxBytes) {
+                throw const _RuleDownloadFailure('下载内容超过单集 4GB 上限');
+              }
+              onProgress?.call(
+                total.received,
+                total.unknownTotal ? null : total.total,
+              );
+            },
+          );
+          final part = File(partPath);
+          await part.rename('${tmpDir.path}/$name');
+        } on _RuleDownloadCancelled catch (e) {
+          firstError ??= e;
+          stopped = true;
+          return;
+        } on _RuleDownloadFailure catch (e) {
+          firstError ??= e;
+          stopped = true;
+          return;
+        } on DioException catch (e) {
+          firstError ??= _RuleDownloadFailure(_describeDio(e));
+          stopped = true;
+          return;
+        } catch (e) {
+          firstError ??= _RuleDownloadFailure('分片下载失败：$e');
+          stopped = true;
+          return;
+        }
+      }
+    }
+
+    final workerCount = parsed.segments.length < kRuleDownloadConcurrency
+        ? parsed.segments.length
+        : kRuleDownloadConcurrency;
+    await Future.wait([for (var i = 0; i < workerCount; i++) worker()]);
+    if (firstError != null) {
+      if (firstError is _RuleDownloadCancelled) throw firstError!;
+      throw firstError!;
+    }
+
+    final indexText = rewriteM3u8Local(
+      playlistText,
+      segmentFileNames: segmentNames,
+      localKeyName: localKeyName,
+    );
+    final indexFile = File('${tmpDir.path}/index.m3u8');
+    await indexFile.writeAsString(indexText, flush: true);
+    // 目录总大小按实际文件统计（含分片 / 密钥 / 索引；不信任累计值）
+    var sizeBytes = 0;
+    try {
+      await for (final entity in tmpDir.list()) {
+        if (entity is File) {
+          sizeBytes += await entity.length();
+        }
+      }
+    } catch (_) {
+      // 统计失败只影响展示，不影响下载结果
+    }
+    return (sizeBytes: sizeBytes);
+  }
+
+  /// 用 Dio 流式把 [uri] 写到 [partPath]（自动建父目录；按块回调进度）。
+  Future<void> _downloadStreamToFile({
+    required Uri uri,
+    required String partPath,
+    required Map<String, String> headers,
+    required void Function(int chunkBytes) onBytes,
+    void Function(int? contentLength)? onContentLength,
+    bool Function()? isCancelled,
+  }) async {
+    if (isCancelled?.call() == true) throw const _RuleDownloadCancelled();
+    final response = await _dio.get<ResponseBody>(
+      uri.toString(),
+      options: Options(
+        responseType: ResponseType.stream,
+        headers: headers,
+        followRedirects: true,
+        validateStatus: (status) =>
+            status != null && status >= 200 && status < 300,
+      ),
+    );
+    final body = response.data;
+    if (body == null) throw const _RuleDownloadFailure('服务器返回空响应');
+    final contentLength = int.tryParse(
+      response.headers.value(Headers.contentLengthHeader) ?? '',
+    );
+    onContentLength?.call(contentLength);
+    if (contentLength != null && contentLength > kRuleDownloadMaxBytes) {
+      throw const _RuleDownloadFailure('单集超过 4GB 上限，已拒绝下载');
+    }
+
+    final file = File(partPath);
+    await file.parent.create(recursive: true);
+    final sink = file.openWrite();
+    var closed = false;
+    Future<void> closeSink() async {
+      if (closed) return;
+      closed = true;
+      try {
+        await sink.flush();
+      } catch (_) {
+        // 半成品关闭失败不覆盖原始错误
+      }
+      try {
+        await sink.close();
+      } catch (_) {
+        // 同上
+      }
+    }
+
+    final completer = Completer<void>();
+    late StreamSubscription<Uint8List> sub;
+    var received = 0;
+    sub = body.stream.listen(
+      (chunk) {
+        if (completer.isCompleted) return;
+        if (isCancelled?.call() == true) {
+          unawaited(sub.cancel());
+          completer.completeError(const _RuleDownloadCancelled());
+          return;
+        }
+        received += chunk.length;
+        if (received > kRuleDownloadMaxBytes) {
+          unawaited(sub.cancel());
+          completer.completeError(
+            const _RuleDownloadFailure('下载内容超过单集 4GB 上限'),
+          );
+          return;
+        }
+        sink.add(chunk);
+        try {
+          onBytes(chunk.length);
+        } on _RuleDownloadFailure catch (e) {
+          unawaited(sub.cancel());
+          completer.completeError(e);
+        }
+      },
+      onError: (Object e, StackTrace st) {
+        if (!completer.isCompleted) completer.completeError(e);
+      },
+      onDone: () {
+        if (!completer.isCompleted) completer.complete();
+      },
+      cancelOnError: true,
+    );
+    try {
+      await completer.future;
+    } finally {
+      await closeSink();
+    }
+  }
+
+  Future<String> _fetchText(String url, Map<String, String> headers) async {
+    final response = await _dio.get<String>(
+      url,
+      options: Options(
+        responseType: ResponseType.plain,
+        headers: headers,
+        followRedirects: true,
+        validateStatus: (status) =>
+            status != null && status >= 200 && status < 300,
+      ),
+    );
+    return response.data ?? '';
+  }
+
+  // ==================== 索引存储 ====================
+
+  /// 读取全部下载记录，按 savedAt 倒序（最近的在前）。
+  ///
+  /// 坏 JSON / 读失败返回空列表（永不抛）；脏条目逐条过滤；集列表截断。
+  Future<List<RuleDownloadEntry>> getAll() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(storageKey);
+      if (raw == null || raw.isEmpty) return const [];
+      final list = jsonDecode(raw) as List;
+      final entries = list
+          .whereType<Map<String, dynamic>>()
+          .map(RuleDownloadEntry.fromJson)
+          .where((e) => e.isValid)
+          .map(_clampEntryEpisodes)
+          .toList();
+      entries.sort((a, b) => b.savedAt.compareTo(a.savedAt));
+      return entries.length > maxEntries
+          ? entries.sublist(0, maxEntries)
+          : entries;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// 删除一条下载：索引移除 + 删除整个集目录（**永不抛**）。
+  Future<void> remove(String id) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final list = await getAll();
+      RuleDownloadEntry? target;
+      for (final entry in list) {
+        if (entry.id == id) {
+          target = entry;
+          break;
+        }
+      }
+      final next = list.where((e) => e.id != id).toList();
+      await prefs.setString(
+        storageKey,
+        jsonEncode(next.map((e) => e.toJson()).toList()),
+      );
+      if (target != null) {
+        await _deleteEntryDir(target);
+      }
+    } catch (_) {
+      // 删除失败静默
+    }
+  }
+
+  /// 清空全部下载：删索引 key + 删除 `rule_cache/` 目录（**永不抛**）。
+  Future<void> clear() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(storageKey);
+    } catch (_) {
+      // 索引清理失败不阻塞目录清理
+    }
+    try {
+      final root = await _tryRootDir();
+      if (root != null) {
+        final dir = Directory('${root.path}/rule_cache');
+        if (await dir.exists()) await dir.delete(recursive: true);
+      }
+    } catch (_) {
+      // 目录清理失败静默
+    }
+  }
+
+  /// 把一条下载记录变成可直接播的 [RuleStream]（本地 `file://`，空请求头）。
+  ///
+  /// hls → `file://…/index.m3u8`（kind `hlsLocal`）；progressive →
+  /// `file://…/video.mp4`（kind `progressive`）。
+  RuleStream localStreamOf(RuleDownloadEntry entry) {
+    final path = entry.filePath.trim();
+    if (path.isEmpty || !entry.isValid) {
+      return RuleStream.failure('notFound');
+    }
+    final uri = Uri.file(path).toString();
+    return RuleStream(
+      url: uri,
+      kind: entry.isHls ? 'hlsLocal' : 'progressive',
+      headers: const {},
+    );
+  }
+
+  Future<void> _upsertEntry(RuleDownloadEntry entry) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final list = await getAll();
+      final next = <RuleDownloadEntry>[
+        entry,
+        ...list.where((e) => e.id != entry.id),
+      ];
+      next.sort((a, b) => b.savedAt.compareTo(a.savedAt));
+      final trimmed = next.length > maxEntries
+          ? next.sublist(0, maxEntries)
+          : next;
+      await prefs.setString(
+        storageKey,
+        jsonEncode(trimmed.map((e) => e.toJson()).toList()),
+      );
+    } catch (_) {
+      // 索引写入失败静默（文件已下载成功，不阻塞播放）
+    }
+  }
+
+  Future<Directory> _rootDir() async {
+    final override = _rootDirOverride;
+    if (override != null) return override;
+    // 测试宿主没有 path_provider 实现，给一个短超时兜底
+    return await getApplicationSupportDirectory()
+        .timeout(const Duration(seconds: 2));
+  }
+
+  Future<Directory?> _tryRootDir() async {
+    try {
+      return await _rootDir();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> _deleteEntryDir(RuleDownloadEntry entry) async {
+    try {
+      final file = File(entry.filePath);
+      final dir = file.parent;
+      if (await dir.exists()) {
+        await dir.delete(recursive: true);
+      }
+    } catch (_) {
+      // 目录删不掉（占用 / 权限）不抛给 UI
+    }
+  }
+
+  Future<void> _cleanupDir(Directory? dir) async {
+    if (dir == null) return;
+    try {
+      if (await dir.exists()) await dir.delete(recursive: true);
+    } catch (_) {
+      // 清理失败静默
+    }
+  }
+
+  static List<RuleEpisodeRef> _clampEpisodes(List<RuleEpisodeRef> episodes) {
+    if (episodes.length <= maxEpisodesPerEntry) {
+      return List<RuleEpisodeRef>.unmodifiable(episodes);
+    }
+    return List<RuleEpisodeRef>.unmodifiable(
+      episodes.sublist(0, maxEpisodesPerEntry),
+    );
+  }
+
+  static RuleDownloadEntry _clampEntryEpisodes(RuleDownloadEntry entry) {
+    if (entry.episodes.length <= maxEpisodesPerEntry) return entry;
+    return RuleDownloadEntry(
+      id: entry.id,
+      ruleId: entry.ruleId,
+      ruleName: entry.ruleName,
+      workTitle: entry.workTitle,
+      episodeName: entry.episodeName,
+      episodeIndex: entry.episodeIndex,
+      kind: entry.kind,
+      filePath: entry.filePath,
+      sizeBytes: entry.sizeBytes,
+      durationMs: entry.durationMs,
+      savedAt: entry.savedAt,
+      episodes: entry.episodes.sublist(0, maxEpisodesPerEntry),
+    );
+  }
+
+  // ==================== 内部：请求 / 路径 ====================
+
+  /// 规则 / 流请求头 → Dio 请求头（UA / Referer；键名归一成标准头）。
+  static Map<String, String> _downloadHeaders(
+    VideoRule rule,
+    RuleStream stream,
+  ) {
+    final merged = <String, String>{
+      ...rule.headers.toRequestHeaders(),
+      ...stream.headers,
+    };
+    final out = <String, String>{};
+    for (final entry in merged.entries) {
+      final key = entry.key.trim();
+      final value = entry.value.trim();
+      if (key.isEmpty || value.isEmpty) continue;
+      final lower = key.toLowerCase();
+      if (lower == 'useragent' || lower == 'user-agent') {
+        out['User-Agent'] = value;
+      } else if (lower == 'referer' || lower == 'referrer') {
+        out['Referer'] = value;
+      } else {
+        out[key] = value;
+      }
+    }
+    return out;
+  }
+
+  static Uri _parseHttpUri(String raw) {
+    final uri = Uri.tryParse(raw.trim());
+    if (uri == null ||
+        !(uri.isScheme('http') || uri.isScheme('https'))) {
+      throw _RuleDownloadFailure('不支持的地址：$raw');
+    }
+    return uri;
+  }
+
+  static String _resolveHttp(String baseUrl, String raw) {
+    final text = raw.trim();
+    if (text.isEmpty) throw const _RuleDownloadFailure('播放列表里有空地址');
+    final base = Uri.tryParse(baseUrl);
+    if (base == null) throw _RuleDownloadFailure('播放列表地址非法：$baseUrl');
+    final resolved = base.resolve(text);
+    if (!(resolved.isScheme('http') || resolved.isScheme('https'))) {
+      throw _RuleDownloadFailure('不支持的地址：$text');
+    }
+    return resolved.toString();
+  }
+
+  static String _safeSegment(String raw) {
+    final cleaned = raw.trim().replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+    if (cleaned.isEmpty || cleaned == '.' || cleaned == '..') return 'rule';
+    return cleaned;
+  }
+
+  static String _describeDio(DioException e) {
+    final status = e.response?.statusCode;
+    if (status != null) return '服务器返回 HTTP $status';
+    switch (e.type) {
+      case DioExceptionType.connectionTimeout:
+      case DioExceptionType.sendTimeout:
+      case DioExceptionType.receiveTimeout:
+        return '请求超时';
+      default:
+        return '网络错误：${e.message ?? e.type.name}';
+    }
+  }
+
+}
+
+/// 解析 m3u8 属性列表（`METHOD=AES-128,URI="key.bin"`；引号内的逗号不切）。
+Map<String, String> _parseHlsAttributes(String raw) {
+  final out = <String, String>{};
+  final re = RegExp(r'([A-Za-z0-9-]+)=("[^"]*"|[^,]*)');
+  for (final m in re.allMatches(raw)) {
+    var value = (m.group(2) ?? '').trim();
+    if (value.length >= 2 &&
+        value.startsWith('"') &&
+        value.endsWith('"')) {
+      value = value.substring(1, value.length - 1);
+    }
+    out[(m.group(1) ?? '').toUpperCase()] = value;
+  }
+  return out;
+}
+
+/// HLS 并发下载的累计进度（多 worker 共享）。
+class _HlsProgress {
+  int received = 0;
+  int total = 0;
+  bool unknownTotal = false;
+}
+
+class _RuleDownloadCancelled implements Exception {
+  const _RuleDownloadCancelled();
+}
+
+class _RuleDownloadFailure implements Exception {
+  final String message;
+  const _RuleDownloadFailure(this.message);
+  @override
+  String toString() => message;
+}

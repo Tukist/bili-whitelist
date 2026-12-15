@@ -34,6 +34,7 @@ import '../services/keep_screen_on.dart';
 import '../services/last_episode_store.dart';
 import '../services/pip_service.dart';
 import '../services/realtime_transcriber.dart';
+import '../services/rule_download_service.dart';
 import '../services/rule_stream_resolver.dart';
 import '../services/share_service.dart';
 import '../services/stream_status_store.dart';
@@ -1593,6 +1594,10 @@ class PlayerPage extends StatefulWidget {
   @visibleForTesting
   final VideoRuleService? ruleService;
 
+  /// 规则源离线下载服务（**仅测试注入用**；生产用单例）。
+  @visibleForTesting
+  final RuleDownloadService? ruleDownloads;
+
   const PlayerPage({
     super.key,
     required this.video,
@@ -1606,6 +1611,7 @@ class PlayerPage extends StatefulWidget {
     this.localMedia,
     this.externalStream,
     this.ruleService,
+    this.ruleDownloads,
   });
 
   @override
@@ -1637,6 +1643,28 @@ class _PlayerPageState extends State<PlayerPage>
   /// 跨源匹配服务（生产用默认实现；见 [PlayerPage.ruleService]）。
   late final VideoRuleService _ruleService =
       widget.ruleService ?? VideoRuleService();
+
+  /// 规则源离线下载服务（生产用单例；测试注入替身）。
+  late final RuleDownloadService _ruleDownloads =
+      widget.ruleDownloads ?? RuleDownloadService.instance;
+
+  /// 当前集在「已下载」索引里的条目（null = 没下载）。
+  RuleDownloadEntry? _extDownloadEntry;
+
+  /// 正在下载当前集（挡连点 / 控制进度条）。
+  bool _extDownloading = false;
+
+  /// 用户点了取消（传给 downloadEpisode 的 isCancelled）。
+  bool _extDownloadCancel = false;
+
+  /// 当前**实际在播**的流地址 / 格式 / 请求头（切集 / 重嗅 / 跨源后都会更新）。
+  ///
+  /// 下载本集必须用这一份，而不是 `_ext.url`：`ExternalStream.url` 是进入播放页
+  /// 时那一集的地址，切集不会改它（`_switchExternalEpisode` 直接换 setDataSource
+  /// 的入参）；拿 `_ext.url` 会把第 1 集的流下载成第 2 集的文件。
+  String? _extPlayUrl;
+  String _extPlayFormat = 'progressive';
+  Map<String, String> _extPlayHeaders = const {};
 
   /// 是不是「外部流」播放（B 站相关能力整体收掉）。
   bool get _isExternalStream => _ext != null;
@@ -2988,6 +3016,8 @@ class _PlayerPageState extends State<PlayerPage>
       _extInitialPositionMs = explicitMs != null && explicitMs > 0
           ? explicitMs
           : (ext.positionMs > 0 ? ext.positionMs : 0);
+      // 读一次「已下载」索引（只读 prefs，不联网），源面板据此显示「已下载」
+      unawaited(_refreshExternalDownloadState());
       // 外部流不碰 B 站：登录横幅 / UP 主元数据都不该为它发请求
     } else {
       _checkLoginExpiry();
@@ -4006,6 +4036,9 @@ class _PlayerPageState extends State<PlayerPage>
         episode == null ? ext.title : '${ext.title} · ${episode.name}';
     debugPrint('[player_page] 外部流播放 ${ext.sourceName} '
         '${ext.roadName} #$_extEpisodeIndex format=$format url=$url');
+    _extPlayUrl = url;
+    _extPlayFormat = format;
+    _extPlayHeaders = headers;
     _setAudioOnlyPlayback(false);
     await player.setDataSource(
       url,
@@ -4079,7 +4112,9 @@ class _PlayerPageState extends State<PlayerPage>
       setState(() {
         _extEpisodeIndex = index;
         _extRecoverStage = 0;
+        _extDownloadEntry = null;
       });
+      unawaited(_refreshExternalDownloadState());
       await _playExternalStream(
         url: stream.url,
         audioUrl: ext.audioUrl,
@@ -4308,7 +4343,9 @@ class _PlayerPageState extends State<PlayerPage>
         _extRecoverStage = 0;
         _error = null;
         _completed = false;
+        _extDownloadEntry = null;
       });
+      unawaited(_refreshExternalDownloadState());
       await _playExternalStream(
         url: stream.url,
         format: _formatOf(stream),
@@ -4459,6 +4496,177 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
+  /// 当前线路的当前集（越界返回 null）。
+  RuleEpisodeRef? _currentExtEpisode(ExternalStream ext) {
+    if (_extEpisodeIndex < 0 || _extEpisodeIndex >= ext.episodes.length) {
+      return null;
+    }
+    return ext.episodes[_extEpisodeIndex];
+  }
+
+  /// 当前规则 id（规则没写 id 时按名字派生，与历史 / 下载索引同口径）。
+  String _extRuleId(ExternalStream ext) => ext.rule.id.trim().isNotEmpty
+      ? ext.rule.id.trim()
+      : videoRuleIdFor(ext.rule.name);
+
+  /// 当前集是否已经下载到本机。
+  bool _isCurrentEpisodeDownloaded() {
+    final ext = _ext;
+    final entry = _extDownloadEntry;
+    if (ext == null || entry == null) return false;
+    final episode = _currentExtEpisode(ext);
+    final url = (episode?.url ?? ext.episodeUrl).trim();
+    if (url.isEmpty) return false;
+    return entry.id == ruleDownloadEntryId(_extRuleId(ext), url);
+  }
+
+  /// 读一次「已下载」索引并更新当前集的下载态（只读 prefs，不联网）。
+  Future<void> _refreshExternalDownloadState() async {
+    final ext = _ext;
+    if (ext == null) return;
+    final episode = _currentExtEpisode(ext);
+    final url = (episode?.url ?? ext.episodeUrl).trim();
+    if (url.isEmpty) return;
+    final ruleId = _extRuleId(ext);
+    final id = ruleDownloadEntryId(ruleId, url);
+    RuleDownloadEntry? found;
+    try {
+      final list = await _ruleDownloads.getAll();
+      for (final entry in list) {
+        if (entry.id == id) {
+          found = entry;
+          break;
+        }
+      }
+    } catch (_) {
+      return;
+    }
+    if (!mounted) return;
+    // 防异步回来时已经切集 / 换源
+    final curExt = _ext;
+    if (curExt == null) return;
+    final curEpisode = _currentExtEpisode(curExt);
+    final curUrl = (curEpisode?.url ?? curExt.episodeUrl).trim();
+    if (curUrl != url || _extRuleId(curExt) != ruleId) return;
+    if (_extDownloadEntry?.id != found?.id) {
+      setState(() => _extDownloadEntry = found);
+    }
+  }
+
+  /// 下载当前集（源面板「下载本集」）：成功后 SnackBar「已下载：<集名>」。
+  ///
+  /// 进度用底部 SnackBar 展示（带「取消」）；服务层永不抛，失败也折成一句话。
+  Future<void> _startExternalDownload() async {
+    if (_extDownloading) return;
+    final ext = _ext;
+    if (ext == null) return;
+    if (_isCurrentEpisodeDownloaded()) {
+      AppSnack.show(context, '本集已下载');
+      return;
+    }
+    final playUrl = (_extPlayUrl ?? '').trim().isEmpty
+        ? ext.url.trim()
+        : _extPlayUrl!.trim();
+    if (playUrl.isEmpty) {
+      AppSnack.show(context, '没有可下载的流地址', kind: SnackKind.error);
+      return;
+    }
+    final episode = _currentExtEpisode(ext);
+    final fallbackName = (episode?.name ?? '').trim();
+    final episodeName = fallbackName.isEmpty ? ext.title : fallbackName;
+    final playFormat = _extPlayFormat;
+    final kind = playFormat == 'hls'
+        ? 'hls'
+        : (playFormat == 'progressive'
+            ? 'progressive'
+            : (guessRuleStreamKind(playUrl).isEmpty
+                ? 'progressive'
+                : guessRuleStreamKind(playUrl)));
+    final stream = RuleStream(
+      url: playUrl,
+      kind: kind,
+      headers: _extPlayHeaders.isEmpty ? ext.headers : _extPlayHeaders,
+    );
+    _extDownloading = true;
+    _extDownloadCancel = false;
+    final progress =
+        ValueNotifier<({int received, int? total})>((received: 0, total: null));
+    AppSnack.show(
+      context,
+      '下载中',
+      content: ValueListenableBuilder<({int received, int? total})>(
+        valueListenable: progress,
+        builder: (_, value, __) {
+          final total = value.total;
+          final pct = total != null && total > 0
+              ? (value.received * 100 ~/ total)
+              : null;
+          final label = pct == null
+              ? '下载中 ${fmtBytes(value.received)}'
+              : '下载中 $pct% · ${fmtBytes(value.received)}/${fmtBytes(total ?? 0)}';
+          return Row(
+            children: [
+              const SizedBox(
+                width: 16,
+                height: 16,
+                child:
+                    CircularProgressIndicator(strokeWidth: 2, color: kPlayerOn),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+              ),
+            ],
+          );
+        },
+      ),
+      action: SnackBarAction(
+        label: '取消',
+        onPressed: () => _extDownloadCancel = true,
+      ),
+      duration: const Duration(hours: 1),
+    );
+    RuleDownloadResult result;
+    try {
+      result = await _ruleDownloads.downloadEpisode(
+        rule: ext.rule,
+        stream: stream,
+        title: ext.title,
+        episodeName: episodeName,
+        episodeUrl: episode?.url ?? ext.episodeUrl,
+        episodeIndex: _extEpisodeIndex,
+        episodes: ext.episodes,
+        durationMs: _durationMs,
+        onProgress: (received, total) {
+          if (!mounted) return;
+          progress.value = (received: received, total: total);
+        },
+        isCancelled: () => _extDownloadCancel,
+      );
+    } catch (e) {
+      result = RuleDownloadResult.failure('$e');
+    }
+    _extDownloading = false;
+    if (mounted) {
+      ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
+      if (result.cancelled) {
+        AppSnack.show(context, '已取消下载');
+      } else if (result.ok && result.entry != null) {
+        final entry = result.entry!;
+        setState(() => _extDownloadEntry = entry);
+        final name = entry.episodeName.isEmpty ? episodeName : entry.episodeName;
+        AppSnack.show(context, '已下载：$name');
+      } else {
+        AppSnack.show(
+          context,
+          '下载失败：${result.error ?? '未知错误'}',
+          kind: SnackKind.error,
+        );
+      }
+    }
+    progress.dispose();
+  }
+
   /// 原生 kind → `setDataSource` 的 format。
   String _formatOf(RuleStream stream) {
     if (stream.isHls) return 'hls';
@@ -4473,10 +4681,14 @@ class _PlayerPageState extends State<PlayerPage>
         _ => '网络错误，站点可能打不开',
       };
 
-  /// 底栏「源 · 线路」：当前源 + 本线路集列表 + 重新解析本集。
+  /// 底栏「源 · 线路」：当前源 + 本线路集列表 + 重新解析本集 + 下载本集。
   Future<void> _showExternalSourceSheet() async {
     final ext = _ext;
     if (ext == null) return;
+    await _refreshExternalDownloadState();
+    if (!mounted) return;
+    final downloaded = _isCurrentEpisodeDownloaded();
+    final downloadedName = _extDownloadEntry?.episodeName ?? '';
     await showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
@@ -4574,6 +4786,27 @@ class _PlayerPageState extends State<PlayerPage>
                   onTap: () {
                     Navigator.of(sheetContext).pop();
                     unawaited(_showAlternativeSourcesSheet());
+                  },
+                ),
+                ListTile(
+                  key: const ValueKey('player-ext-download'),
+                  leading: Icon(
+                    downloaded
+                        ? Icons.check_circle_outline
+                        : Icons.download_outlined,
+                    size: 20,
+                  ),
+                  title: Text(downloaded ? '已下载' : '下载本集'),
+                  subtitle: Text(
+                    downloaded
+                        ? (downloadedName.isEmpty
+                            ? '本集已保存，可离线播放'
+                            : '$downloadedName 已保存，可离线播放')
+                        : '保存到本机，断网也能看',
+                  ),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    if (!downloaded) unawaited(_startExternalDownload());
                   },
                 ),
                 Padding(

@@ -29,15 +29,21 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../cache/download_manager.dart' show fmtBytes;
+import '../models/external_stream.dart';
 import '../models/video_rule.dart';
+import '../models/whitelist_video.dart';
 import '../services/file_import_service.dart';
+import '../services/rule_download_service.dart';
 import '../services/video_rule_bundle.dart';
 import '../services/video_rule_index_service.dart';
 import '../services/video_rule_store.dart';
 import '../theme/app_palette.dart';
 import '../theme/app_tokens.dart';
+import '../utils/relative_time.dart';
 import '../widgets/app_snack.dart';
 import '../widgets/app_state_view.dart';
+import 'player_page.dart';
 
 /// 一次 JSON 解析的结果（纯函数 [parseVideoRuleImport] 的返回值）。
 class VideoRuleImportResult {
@@ -205,11 +211,15 @@ class VideoRulePage extends StatefulWidget {
   /// 测试注入：远程索引服务（默认真 Dio；单测注入假适配器）。
   final VideoRuleIndexService? indexService;
 
+  /// 测试注入：规则源离线下载服务（默认单例）。
+  final RuleDownloadService? downloadService;
+
   const VideoRulePage({
     super.key,
     this.store,
     this.fileImport,
     this.indexService,
+    this.downloadService,
   });
 
   @override
@@ -233,10 +243,18 @@ class _VideoRulePageState extends State<VideoRulePage> {
   /// 上次同步失败的原因（v2.87.0；null = 没有失败记录）。
   ({String at, String message})? _lastError;
 
+  /// 顶部分段：0 = 规则，1 = 已下载（T 批）。
+  int _segment = 0;
+
+  /// 已下载列表（null = 还在读）。
+  List<RuleDownloadEntry>? _downloadEntries;
+
   VideoRuleStore get _store => widget.store ?? VideoRuleStore.instance;
   FileImportService get _file => widget.fileImport ?? const FileImportService();
   VideoRuleIndexService get _index =>
       widget.indexService ?? _defaultIndexService;
+  RuleDownloadService get _downloads =>
+      widget.downloadService ?? RuleDownloadService.instance;
 
   /// 页面自己造一份（每帧 new 一个 Dio 没必要，但也不要放全局单例：
   /// 单测注入的假适配器必须优先）。
@@ -254,13 +272,22 @@ class _VideoRulePageState extends State<VideoRulePage> {
     final savedUrl = await _index.loadSavedUrl();
     final lastSync = await _index.loadLastSync();
     final lastError = await _index.loadLastError();
+    final downloads = await _downloads.getAll();
     if (!mounted) return;
     setState(() {
       _rules = list;
       _savedIndexUrl = savedUrl;
       _lastSyncAt = lastSync?.at;
       _lastError = lastError;
+      _downloadEntries = downloads;
     });
+  }
+
+  /// 重新读一次「已下载」索引（切到已下载段 / 删除后）。
+  Future<void> _reloadDownloads() async {
+    final list = await _downloads.getAll();
+    if (!mounted) return;
+    setState(() => _downloadEntries = list);
   }
 
   // ==================== 一键同步（v2.87.0） ====================
@@ -556,6 +583,47 @@ class _VideoRulePageState extends State<VideoRulePage> {
   }
 
   Widget _body(BuildContext context) {
+    return Column(
+      children: [
+        _segmentSwitch(context),
+        Expanded(
+          child: _segment == 1 ? _downloadsBody(context) : _rulesBody(context),
+        ),
+      ],
+    );
+  }
+
+  /// 顶部分段切换：规则 / 已下载（与历史页「B 站历史 / 视频源」同款）。
+  Widget _segmentSwitch(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(kPagePadH, kSpace8, kPagePadH, 0),
+      child: SegmentedButton<int>(
+        key: const ValueKey('video-rule-segment'),
+        showSelectedIcon: false,
+        segments: const [
+          ButtonSegment(value: 0, label: Text('规则')),
+          ButtonSegment(value: 1, label: Text('已下载')),
+        ],
+        selected: {_segment},
+        onSelectionChanged: (set) {
+          final next = set.first;
+          if (next == _segment) return;
+          setState(() => _segment = next);
+          if (next == 1) unawaited(_reloadDownloads());
+        },
+        style: SegmentedButton.styleFrom(
+          selectedBackgroundColor: theme.colorScheme.secondaryContainer,
+          selectedForegroundColor: theme.colorScheme.onSecondaryContainer,
+          foregroundColor: theme.colorScheme.onSurfaceVariant,
+          textStyle: theme.textTheme.bodySmall,
+          visualDensity: VisualDensity.compact,
+        ),
+      ),
+    );
+  }
+
+  Widget _rulesBody(BuildContext context) {
     final rules = _rules;
     if (rules == null) {
       return const AppLoadingHero(title: '正在读取视频源…', seed: 'videorule');
@@ -614,6 +682,155 @@ class _VideoRulePageState extends State<VideoRulePage> {
         ),
       ],
     );
+  }
+
+  // ==================== 已下载（T 批） ====================
+
+  Widget _downloadsBody(BuildContext context) {
+    final entries = _downloadEntries;
+    if (entries == null) {
+      return const AppLoadingHero(title: '正在读取已下载…', seed: 'ruledownload');
+    }
+    if (entries.isEmpty) {
+      return const AppStateView(
+        kind: AppStateKind.empty,
+        title: '还没有下载',
+        subtitle: '在规则源播放页的「源 · 线路」面板里点「下载本集」，\n'
+            '下载完成后断网也能在这里播放。',
+        illustrationSeed: 'ruledownload',
+      );
+    }
+    return ListView.separated(
+      padding: const EdgeInsets.only(top: kSpace8, bottom: kSpace24),
+      itemCount: entries.length,
+      separatorBuilder: (_, __) => const Divider(height: 1, indent: kPagePadH),
+      itemBuilder: (context, i) => _downloadTile(context, entries[i]),
+    );
+  }
+
+  Widget _downloadTile(BuildContext context, RuleDownloadEntry entry) {
+    final palette = context.palette;
+    final title =
+        entry.workTitle.trim().isEmpty ? entry.ruleName : entry.workTitle;
+    final parts = <String>[
+      if (entry.episodeName.trim().isNotEmpty) entry.episodeName.trim(),
+      fmtBytes(entry.sizeBytes),
+      fmtRelativeTime(entry.savedAt),
+    ];
+    return ListTile(
+      key: ValueKey('rule-download-${entry.id}'),
+      leading: Container(
+        width: 56,
+        height: 40,
+        decoration: BoxDecoration(
+          color: palette.inkWash,
+          borderRadius: BorderRadius.circular(kRadiusSm),
+        ),
+        child: Icon(Icons.movie_outlined, color: palette.inkText, size: 22),
+      ),
+      title: Text(
+        title,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: kTypeTitleS.copyWith(color: kInkBlack),
+      ),
+      subtitle: Text(
+        parts.join(' · '),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: kTypeBodyS.copyWith(color: kInkGray50),
+      ),
+      onTap: () => _playDownload(entry),
+      trailing: IconButton(
+        key: ValueKey('rule-download-delete-${entry.id}'),
+        tooltip: '删除下载',
+        visualDensity: VisualDensity.compact,
+        onPressed: () => unawaited(_deleteDownload(entry)),
+        icon: Icon(Icons.delete_outline, color: palette.inkText),
+      ),
+    );
+  }
+
+  Future<void> _deleteDownload(RuleDownloadEntry entry) async {
+    final title = entry.workTitle.trim().isEmpty
+        ? entry.ruleName
+        : entry.workTitle;
+    final yes = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除这个下载？'),
+        content: Text(
+          '「$title」${entry.episodeName.trim().isEmpty ? '' : ' · ${entry.episodeName.trim()}'}'
+          ' 的本地离线文件会一起删除（释放 ${fmtBytes(entry.sizeBytes)}），不可恢复。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (yes != true || !mounted) return;
+    await _downloads.remove(entry.id);
+    if (!mounted) return;
+    await _reloadDownloads();
+    if (!mounted) return;
+    AppSnack.show(context, '已删除下载');
+  }
+
+  /// 点已下载条目：直接用本地 `file://` 打开播放页（不发嗅探请求）。
+  void _playDownload(RuleDownloadEntry entry) {
+    final stream = _downloads.localStreamOf(entry);
+    if (!stream.ok) {
+      AppSnack.show(context, '这个下载找不到了，请重新下载', kind: SnackKind.error);
+      return;
+    }
+    final rule = VideoRule(id: entry.ruleId, name: entry.ruleName, baseUrl: '');
+    final episodes = entry.episodes.isNotEmpty
+        ? entry.episodes
+        : [
+            RuleEpisodeRef(
+              name: entry.episodeName,
+              url: entry.filePath,
+            ),
+          ];
+    final index = (entry.episodeIndex >= 0 &&
+            entry.episodeIndex < episodes.length)
+        ? entry.episodeIndex
+        : 0;
+    final ext = ExternalStream(
+      url: stream.url,
+      format: stream.isHls ? 'hls' : 'progressive',
+      headers: stream.headers,
+      episodes: episodes,
+      episodeIndex: index,
+      sourceName: entry.ruleName,
+      title:
+          entry.workTitle.trim().isEmpty ? entry.ruleName : entry.workTitle,
+      roadName: '本地',
+      rule: rule,
+      episodeUrl: episodes[index].url,
+    );
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => PlayerPage(
+        video: WhitelistVideo(
+          bvid: 'local:${entry.id}',
+          cid: 0,
+          title: entry.workTitle,
+          cover: '',
+          duration: entry.durationMs ~/ 1000,
+          upName: entry.ruleName,
+          addedAt: entry.savedAt.toIso8601String(),
+        ),
+        externalStream: ext,
+        ruleDownloads: widget.downloadService,
+      ),
+    ));
   }
 
   /// 页面顶部那几行：内置包信息（O1）+ 本机/仓库条数 + 上次同步（O2）。

@@ -11,6 +11,7 @@
 // 环境与既有 player_* 测试同款：mock 播放器通道（setDataSource 立即
 // onPrepared）+ 假 HTTP（一旦发请求就失败）+ DownloadManager 内存替身 +
 // mock 嗅探通道（`bili_whitelist/rule_stream`）。
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -25,6 +26,8 @@ import 'package:bili_whitelist_app/models/external_stream.dart';
 import 'package:bili_whitelist_app/models/video_rule.dart';
 import 'package:bili_whitelist_app/models/whitelist_video.dart';
 import 'package:bili_whitelist_app/pages/player_page.dart';
+import 'package:bili_whitelist_app/services/rule_download_service.dart';
+import 'package:bili_whitelist_app/services/rule_stream_resolver.dart';
 import 'package:bili_whitelist_app/services/video_rule_history_store.dart';
 import 'package:bili_whitelist_app/services/video_rule_service.dart';
 
@@ -106,6 +109,88 @@ class _FakeAltService extends VideoRuleService {
     workTitles.add(workTitle);
     return matches;
   }
+}
+
+/// 假下载服务：不碰文件 / 网络，记录调用并立即返回成功（或按闸门等待）。
+class _FakeRuleDownloads extends RuleDownloadService {
+  _FakeRuleDownloads({this.gated = false});
+
+  final bool gated;
+  final List<RuleDownloadEntry> entries = [];
+  final List<String> episodeUrls = [];
+  final List<String> streamUrls = [];
+  bool? cancelledAtCall;
+  Completer<RuleDownloadResult>? gate;
+  int downloadCalls = 0;
+
+  @override
+  Future<List<RuleDownloadEntry>> getAll() async => List.of(entries);
+
+  @override
+  Future<void> remove(String id) async {
+    entries.removeWhere((e) => e.id == id);
+  }
+
+  @override
+  Future<RuleDownloadResult> downloadEpisode({
+    required VideoRule rule,
+    required RuleStream stream,
+    required String title,
+    String? episodeName,
+    String? episodeUrl,
+    int episodeIndex = 0,
+    List<RuleEpisodeRef> episodes = const [],
+    int durationMs = 0,
+    void Function(int received, int? total)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
+    downloadCalls++;
+    episodeUrls.add(episodeUrl ?? stream.url);
+    streamUrls.add(stream.url);
+    onProgress?.call(50, 100);
+    if (gated) {
+      gate ??= Completer<RuleDownloadResult>();
+      final result = await gate!.future;
+      cancelledAtCall = isCancelled?.call();
+      return result;
+    }
+    final entry = RuleDownloadEntry(
+      id: ruleDownloadEntryId(rule.id, episodeUrl ?? stream.url),
+      ruleId: rule.id,
+      ruleName: rule.name,
+      workTitle: title,
+      episodeName: episodeName ?? '',
+      episodeIndex: episodeIndex,
+      kind: stream.isHls ? 'hls' : 'progressive',
+      filePath:
+          '/tmp/rule_cache/${rule.id}/${ruleCacheEpisodeKey(episodeUrl ?? stream.url)}/video.mp4',
+      sizeBytes: 100,
+      durationMs: durationMs,
+      savedAt: DateTime(2026, 12, 15, 10),
+      episodes: episodes,
+    );
+    entries.add(entry);
+    return RuleDownloadResult.success(entry);
+  }
+}
+
+ExternalStream _localStream(RuleDownloadEntry entry) {
+  final stream = RuleDownloadService().localStreamOf(entry);
+  return ExternalStream(
+    url: stream.url,
+    format: stream.isHls ? 'hls' : 'progressive',
+    headers: stream.headers,
+    episodes: [
+      RuleEpisodeRef(name: entry.episodeName, url: entry.filePath),
+    ],
+    episodeIndex: 0,
+    sourceName: entry.ruleName,
+    title: entry.workTitle,
+    roadName: '本地',
+    rule: _rule(),
+    episodeUrl: entry.filePath,
+    timeoutMs: 5000,
+  );
 }
 
 ExternalStream _stream({int index = 0, int positionMs = 0}) => ExternalStream(
@@ -341,6 +426,8 @@ void main() {
     WidgetTester tester, {
     int index = 0,
     VideoRuleService? ruleService,
+    RuleDownloadService? downloads,
+    ExternalStream? externalStream,
     int positionMs = 0,
     int streamPositionMs = 0,
   }) async {
@@ -357,8 +444,10 @@ void main() {
       tester,
       PlayerPage(
         video: _video(),
-        externalStream: _stream(index: index, positionMs: streamPositionMs),
+        externalStream:
+            externalStream ?? _stream(index: index, positionMs: streamPositionMs),
         ruleService: ruleService,
+        ruleDownloads: downloads,
       ),
     );
     return (tester, rec, sniff, http);
@@ -667,6 +756,125 @@ void main() {
       expect(old, hasLength(1), reason: '切集前应把旧集写进历史');
       expect(old.single.positionMs, 33000);
       expect(old.single.episodeIndex, 0);
+    });
+  });
+
+  // ==================== T 批：规则源离线下载 ====================
+
+  group('规则源离线下载（T 批）', () {
+    testWidgets('源面板有「下载本集」：点下载完成后提示「已下载：第1集」，再开显示已下载',
+        (tester) async {
+      final fake = _FakeRuleDownloads();
+      final (_, _, sniff, http) = await mount(tester, downloads: fake);
+
+      await tester.tap(find.byKey(_kSourceButton));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.byKey(const ValueKey('player-ext-download')), findsOneWidget);
+      expect(find.text('下载本集'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('player-ext-download')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(fake.downloadCalls, 1);
+      expect(fake.episodeUrls, [_kEpisode1]);
+      expect(fake.streamUrls, [_kMedia1], reason: '下载用的就是当前正在播的流');
+      expect(find.text('已下载：第1集'), findsOneWidget);
+      expect(sniff.calls, 0, reason: '下载走播放页已掌握的直链，不重新嗅探');
+      expect(http.calls, 0);
+
+      // 再开源面板：入口文案变成「已下载」
+      await tester.tap(find.byKey(_kSourceButton));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('已下载'), findsOneWidget);
+      expect(find.text('下载本集'), findsNothing);
+    });
+
+    testWidgets('切到第 2 集后再下载：用第 2 集当前流（不是首集残留地址）',
+        (tester) async {
+      final fake = _FakeRuleDownloads();
+      await mount(tester, downloads: fake);
+
+      // 源面板 → 点第 3 集（index 2，对应媒体 ep3.mp4）
+      await tester.tap(find.byKey(_kSourceButton));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(_kEpisode3Item));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 300));
+
+      await tester.tap(find.byKey(_kSourceButton));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(const ValueKey('player-ext-download')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(fake.downloadCalls, 1);
+      expect(fake.episodeUrls, [_kEpisode3]);
+      expect(fake.streamUrls, [_kMedia3],
+          reason: '切集后下载必须用切过去的媒体地址');
+      expect(find.text('已下载：第3集'), findsOneWidget);
+    });
+
+    testWidgets('下载中显示进度与取消；点取消后提示已取消', (tester) async {
+      final fake = _FakeRuleDownloads(gated: true);
+      await mount(tester, downloads: fake);
+
+      await tester.tap(find.byKey(_kSourceButton));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(const ValueKey('player-ext-download')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.textContaining('下载中'), findsOneWidget);
+      expect(find.widgetWithText(SnackBarAction, '取消'), findsOneWidget);
+
+      await tester.tap(find.widgetWithText(SnackBarAction, '取消'));
+      await tester.pump();
+      fake.gate!.complete(RuleDownloadResult.cancelled());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(fake.cancelledAtCall, isTrue, reason: '取消按钮要透传到 isCancelled');
+      expect(find.text('已取消下载'), findsOneWidget);
+    });
+
+    testWidgets('本地已下载 hls：直接播 file://，format=hls，headers 空，不发嗅探',
+        (tester) async {
+      final entry = RuleDownloadEntry(
+        id: ruleDownloadEntryId(_rule().id, _kEpisode1),
+        ruleId: _rule().id,
+        ruleName: _kSource,
+        workTitle: _kTitle,
+        episodeName: '第1集',
+        episodeIndex: 0,
+        kind: 'hls',
+        filePath: '/tmp/rule_cache/${_rule().id}/abc/index.m3u8',
+        sizeBytes: 1024,
+        durationMs: 3000,
+        savedAt: DateTime(2026, 12, 15, 10),
+        episodes: const [RuleEpisodeRef(name: '第1集', url: _kEpisode1)],
+      );
+      final (_, rec, sniff, http) =
+          await mount(tester, externalStream: _localStream(entry));
+
+      expect(rec.dataSources, hasLength(1));
+      final args = rec.last!;
+      expect(args['videoUrl'], Uri.file(entry.filePath).toString());
+      expect(args['format'], 'hls');
+      final headers = args['headers'];
+      expect(headers == null || (headers as Map).isEmpty, isTrue,
+          reason: '本地文件不带防盗链头');
+      expect(sniff.calls, 0, reason: '本地播不该调用 RuleStreamResolver');
+      expect(http.calls, 0);
     });
   });
 }
