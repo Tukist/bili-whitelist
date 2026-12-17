@@ -25,6 +25,12 @@
 /// 健康结果是辅助信息，坏掉不该让管理页打不开。
 ///
 /// 检测是「批量打别人站点」的行为，[checkAll] 并发固定上限 2，可取消，永不抛。
+///
+/// ## 检查关键词（X 批）
+/// 默认 `test` 对某些站搜不到东西，所以关键词存在 prefs
+/// [kVideoRuleHealthKeywordKey]（`video_rules:health_keyword`）里可改：
+/// [loadKeyword] / [setKeyword]；[check] / [checkAll] 不传 `keyword` 时读它
+/// （显式传了就以传的为准；空串一律回落到默认 `test`）。
 library;
 
 import 'dart:async';
@@ -47,6 +53,9 @@ const int kVideoRuleHealthConcurrency = 2;
 
 /// 默认探测关键词（中性词：不偏任何题材）。
 const String kVideoRuleHealthDefaultKeyword = 'test';
+
+/// prefs key：检查用的关键词（X 批；没设 / 空串 / 读失败 → 默认 `test`）。
+const String kVideoRuleHealthKeywordKey = 'video_rules:health_keyword';
 
 /// 健康状态（UI 按这个上色）。
 enum VideoRuleHealthStatus {
@@ -233,6 +242,34 @@ class VideoRuleHealthService {
     return map[ruleId.trim()];
   }
 
+  // ==================== 检查关键词（X 批） ====================
+
+  /// 读检查用的关键词：prefs [kVideoRuleHealthKeywordKey] → 没设 / 空串 /
+  /// 读失败一律回默认 [kVideoRuleHealthDefaultKeyword]（`test`）。
+  Future<String> loadKeyword() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(kVideoRuleHealthKeywordKey)?.trim() ?? '';
+      return raw.isEmpty ? kVideoRuleHealthDefaultKeyword : raw;
+    } catch (_) {
+      return kVideoRuleHealthDefaultKeyword;
+    }
+  }
+
+  /// 保存检查用的关键词（去首尾空白；空串归一成默认值 `test`）。
+  /// 返回是否落盘成功（写失败不抛）。
+  Future<bool> setKeyword(String keyword) async {
+    final trimmed = keyword.trim();
+    final word =
+        trimmed.isEmpty ? kVideoRuleHealthDefaultKeyword : trimmed;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return await prefs.setString(kVideoRuleHealthKeywordKey, word);
+    } catch (_) {
+      return false;
+    }
+  }
+
   // ==================== 检查 ====================
 
   /// 对单条规则跑一次真实搜索并记录结果（**永不抛**）。
@@ -240,11 +277,17 @@ class VideoRuleHealthService {
   /// 停用的规则也会被检查（用户正是在判断「要不要删它 / 重新打开它」），
   /// 所以传进 `searchAll` 之前显式把 `enabled` 翻成 true（与书源健康检测同口径）。
   /// 结果只留状态 / 条数 / 一句原因 / 时间 —— **不存原始 HTML**。
+  ///
+  /// [keyword] 不传 = 读 prefs 里保存的关键词（[loadKeyword]，默认 `test`）；
+  /// 显式传了就以传的为准（空串回落到默认值）。
   Future<VideoRuleHealth> check(
     VideoRule rule, {
-    String keyword = kVideoRuleHealthDefaultKeyword,
+    String? keyword,
   }) async {
-    final word = keyword.trim().isEmpty ? kVideoRuleHealthDefaultKeyword : keyword.trim();
+    final rawKeyword = keyword ?? await loadKeyword();
+    final word = rawKeyword.trim().isEmpty
+        ? kVideoRuleHealthDefaultKeyword
+        : rawKeyword.trim();
     final id = rule.id.trim().isEmpty ? videoRuleIdFor(rule.name) : rule.id.trim();
     VideoRuleHealth health;
     try {
@@ -284,14 +327,20 @@ class VideoRuleHealthService {
   ///
   /// 返回**已完成**的那些（按入参顺序）；取消后没轮到的规则不返回、也不写盘 ——
   /// 它们还是上次的结果，用户能一眼看出「这次没检查到它」。
+  ///
+  /// [keyword] 不传 = 读 prefs 里保存的关键词（整批只读一次；默认 `test`）。
   Future<List<VideoRuleHealth>> checkAll(
     List<VideoRule> rules, {
-    String keyword = kVideoRuleHealthDefaultKeyword,
+    String? keyword,
     int concurrency = kVideoRuleHealthConcurrency,
     void Function(int done, int total)? onProgress,
     bool Function()? isCancelled,
   }) async {
     if (rules.isEmpty) return const [];
+    final rawKeyword = keyword ?? await loadKeyword();
+    final resolved = rawKeyword.trim().isEmpty
+        ? kVideoRuleHealthDefaultKeyword
+        : rawKeyword.trim();
     final limit = concurrency < 1 ? 1 : concurrency;
     final slots = List<VideoRuleHealth?>.filled(rules.length, null);
     var next = 0;
@@ -307,7 +356,7 @@ class VideoRuleHealthService {
           cancelled = true;
           return;
         }
-        slots[index] = await check(rules[index], keyword: keyword);
+        slots[index] = await check(rules[index], keyword: resolved);
         done++;
         onProgress?.call(done, rules.length);
       }

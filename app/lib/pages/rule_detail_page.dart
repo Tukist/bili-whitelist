@@ -9,6 +9,12 @@
 /// ## 「规则失效」与「网络错误」要分开说
 /// 抓到了页面但目录规则一条都没匹配到（站点改版 / 选择器写错）时，错误文案
 /// 是「这个源的规则可能已失效」，而不是让用户以为网络不好、反复点重试。
+///
+/// ## 批量下载（X 批）
+/// 长按任一集（或右上角「批量下载」）进选择模式 → 勾选多集 → 底部
+/// 「下载选中的 N 集」一次排进 [RuleDownloadQueue]。队列是服务层单例
+/// （[RuleDownloadQueue.instance]），入队后离开页面仍继续下；页面只挂监听，
+/// dispose 时摘掉，销毁后不会再 setState。选择模式下点集 = 切换勾选、不播放。
 library;
 
 import 'dart:async';
@@ -19,6 +25,7 @@ import 'package:flutter/material.dart';
 import '../models/external_stream.dart';
 import '../models/video_rule.dart';
 import '../models/whitelist_video.dart';
+import '../services/rule_download_service.dart';
 import '../services/video_rule_service.dart';
 import '../theme/app_palette.dart';
 import '../theme/app_tokens.dart';
@@ -62,6 +69,9 @@ class RuleDetailPage extends StatefulWidget {
   /// 测试注入：服务（默认 Dio + 真嗅探器）。
   final VideoRuleService? service;
 
+  /// 测试注入：批量下载队列（默认 [RuleDownloadQueue.instance] 单例）。
+  final RuleDownloadQueue? downloadQueue;
+
   const RuleDetailPage({
     super.key,
     required this.rule,
@@ -69,6 +79,7 @@ class RuleDetailPage extends StatefulWidget {
     this.source,
     this.seedTitle = '',
     this.service,
+    this.downloadQueue,
   });
 
   @override
@@ -88,6 +99,19 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
   /// 正在嗅探的集下标（-1 = 没有；挡连点，并在那一行显示进度）。
   int _resolvingIndex = -1;
 
+  /// 批量下载队列（默认服务层单例：离开页面后队列照常跑）。
+  RuleDownloadQueue get _queue =>
+      widget.downloadQueue ?? RuleDownloadQueue.instance;
+
+  /// 选择模式（长按集 / 右上角「批量下载」进入）；进入后点集不播放。
+  bool _selecting = false;
+
+  /// 已勾选的集下标（对应当前线路的集列表）。
+  final Set<int> _selected = {};
+
+  /// 队列最新状态快照（监听回调里更新）。
+  RuleDownloadQueueSnapshot _queueSnapshot = const RuleDownloadQueueSnapshot();
+
   VideoRuleService get _service => widget.service ?? VideoRuleService();
 
   String get _title {
@@ -100,7 +124,21 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
   @override
   void initState() {
     super.initState();
+    _queue.addListener(_onQueueChanged);
+    _queueSnapshot = _queue.snapshot;
     unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    // 页面销毁后队列继续跑，但不再回调这里（避免对已销毁 State setState）
+    _queue.removeListener(_onQueueChanged);
+    super.dispose();
+  }
+
+  void _onQueueChanged(RuleDownloadQueueSnapshot snapshot) {
+    if (!mounted) return;
+    setState(() => _queueSnapshot = snapshot);
   }
 
   Future<void> _load() async {
@@ -196,12 +234,118 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
     );
   }
 
+  // ==================== 批量下载（X 批） ====================
+
+  /// 进选择模式并选中这一集（长按 / 右上角按钮进入）。
+  void _enterSelecting([int? index]) {
+    setState(() {
+      _selecting = true;
+      if (index != null) {
+        _selected.add(index);
+      }
+    });
+  }
+
+  /// 退出选择模式并清空勾选。
+  void _exitSelecting() {
+    setState(() {
+      _selecting = false;
+      _selected.clear();
+    });
+  }
+
+  void _toggleSelected(int index) {
+    setState(() {
+      if (!_selected.remove(index)) _selected.add(index);
+    });
+  }
+
+  /// 全选 / 取消全选（对当前线路的全部集）。
+  void _toggleSelectAll() {
+    final road = _currentRoad;
+    if (road == null) return;
+    final total = road.episodes.length;
+    setState(() {
+      if (_selected.length >= total) {
+        _selected.clear();
+      } else {
+        _selected
+          ..clear()
+          ..addAll([for (var i = 0; i < total; i++) i]);
+      }
+    });
+  }
+
+  /// 长按某一集：非选择模式 = 进入选择模式并选中它；已在选择模式 = 切换勾选。
+  void _handleLongPress(int index) {
+    if (!_selecting) {
+      _enterSelecting(index);
+      return;
+    }
+    _toggleSelected(index);
+  }
+
+  /// 确认批量下载：把选中的集一次排进队列（队列是服务层单例，页面可离开）。
+  void _startBatchDownload() {
+    final road = _currentRoad;
+    if (road == null || _selected.isEmpty || _queue.isRunning) return;
+    final refs = [
+      for (final item in road.episodes) RuleEpisodeRef(name: item.name, url: item.url),
+    ];
+    final indices = _selected.toList()..sort();
+    final rule = widget.rule;
+    final title = _title;
+    setState(() {
+      _selecting = false;
+      _selected.clear();
+    });
+    unawaited(_queue.enqueueBatch(
+      rule: rule,
+      episodes: refs,
+      startIndex: 0,
+      endIndex: refs.length,
+      selectedIndices: indices,
+      workTitle: title,
+    ));
+  }
+
   // ==================== 构建 ====================
 
   @override
   Widget build(BuildContext context) {
+    final road = _currentRoad;
+    final total = road?.episodes.length ?? 0;
+    final allSelected = total > 0 && _selected.length >= total;
     return Scaffold(
-      appBar: AppBar(title: Text(_title)),
+      appBar: AppBar(
+        title: Text(_title),
+        leading: _selecting
+            ? IconButton(
+                key: const ValueKey('rule-select-exit'),
+                tooltip: '退出选择',
+                onPressed: _exitSelecting,
+                icon: const Icon(Icons.close),
+              )
+            : null,
+        actions: _selecting
+            ? [
+                TextButton(
+                  key: const ValueKey('rule-select-all'),
+                  onPressed: total == 0 ? null : _toggleSelectAll,
+                  child: Text(allSelected ? '取消全选' : '全选'),
+                ),
+              ]
+            : [
+                IconButton(
+                  key: const ValueKey('rule-batch-download'),
+                  tooltip: '批量下载',
+                  onPressed: (_roads.isEmpty || _loading)
+                      ? null
+                      : () => _enterSelecting(),
+                  icon: const Icon(Icons.download_for_offline_outlined),
+                ),
+              ],
+      ),
       body: _body(context),
     );
   }
@@ -255,7 +399,120 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
                 _episodeTile(context, road, start + i),
           ),
         ),
+        if (_selecting || _queueSnapshot.isRunning) _bottomBar(context),
       ],
+    );
+  }
+
+  /// 底部条：队列进度（当前集 + x/N + 取消）+ 选择模式的「下载选中的 N 集」。
+  Widget _bottomBar(BuildContext context) {
+    final theme = Theme.of(context);
+    return Container(
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest,
+        border: Border(
+          top: BorderSide(color: theme.dividerColor.withValues(alpha: 0.4)),
+        ),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (_queueSnapshot.isRunning) _queueBar(context),
+            if (_selecting) _selectionBar(context),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 队列进度条：当前集名 + done/total + 取消（队列在服务层，离开页面照样跑）。
+  Widget _queueBar(BuildContext context) {
+    final s = _queueSnapshot;
+    final palette = context.palette;
+    final title = s.workTitle.trim().isEmpty ? '' : '「${s.workTitle}」';
+    final label = s.currentName.trim().isEmpty
+        ? '正在下载$title… ${s.doneCount}/${s.total}'
+        : '正在下载$title${s.currentName} · ${s.doneCount}/${s.total}';
+    return Column(
+      key: const ValueKey('rule-queue-progress'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // 高度 2 是刻意的：细进度条，不挤压列表；该集总字节未知时走不确定态
+        LinearProgressIndicator(
+          key: const ValueKey('rule-queue-progress-bar'),
+          value: s.currentFraction,
+          minHeight: 2,
+          color: palette.accentDeep,
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(kPagePadH, kSpace4, kSpace4, kSpace4),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  label,
+                  key: const ValueKey('rule-queue-progress-text'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: kTypeBodyS.copyWith(color: kInkGray70),
+                ),
+              ),
+              TextButton(
+                key: const ValueKey('rule-queue-cancel'),
+                onPressed: s.cancelling ? null : _queue.cancel,
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  minimumSize: const Size(48, 32),
+                ),
+                child: Text(s.cancelling ? '正在取消…' : '取消'),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 选择模式操作条：已选 N 集 / 取消 / 下载选中的 N 集。
+  Widget _selectionBar(BuildContext context) {
+    final count = _selected.length;
+    final busy = _queueSnapshot.isRunning;
+    return Padding(
+      key: const ValueKey('rule-select-bar'),
+      padding: const EdgeInsets.fromLTRB(kPagePadH, kSpace4, kSpace8, kSpace4),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              '已选 $count 集',
+              key: const ValueKey('rule-select-count'),
+              style: kTypeBodyS.copyWith(color: kInkGray70),
+            ),
+          ),
+          TextButton(
+            key: const ValueKey('rule-select-cancel'),
+            onPressed: _exitSelecting,
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              minimumSize: const Size(48, 32),
+            ),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('rule-batch-confirm'),
+            onPressed: (count == 0 || busy) ? null : _startBatchDownload,
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              minimumSize: const Size(48, 32),
+            ),
+            child: Text('下载选中的 $count 集'),
+          ),
+        ],
+      ),
     );
   }
 
@@ -291,10 +548,13 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
                     key: ValueKey('rule-road-$i'),
                     label: Text('${roads[i].name} (${roads[i].episodes.length} 集)'),
                     selected: i == _roadIndex,
-                    // 切线路后分段回到第 1 段（W 批）
+                    // 切线路后分段回到第 1 段（W 批）；勾选按当前线路下标记，
+                    // 换线路就清掉（否则会误下另一条线路的同号集）
                     onSelected: (_) => setState(() {
                       _roadIndex = i;
                       _segmentIndex = 0;
+                      _selecting = false;
+                      _selected.clear();
                     }),
                   ),
                   if (i != roads.length - 1) const SizedBox(width: kSpace8),
@@ -337,34 +597,54 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
     final palette = context.palette;
     final episode = road.episodes[index];
     final resolving = _resolvingIndex == index;
+    final checked = _selected.contains(index);
     return ListTile(
       key: ValueKey('rule-episode-$index'),
       dense: true,
-      leading: SizedBox(
-        width: 32,
-        child: Text(
-          '${index + 1}',
-          textAlign: TextAlign.end,
-          style: kTypeNum.copyWith(color: kInkGray50),
-        ),
-      ),
+      // 选择模式：左侧复选框（点整行 = 切换勾选，不播放）
+      leading: _selecting
+          ? SizedBox(
+              width: 32,
+              child: Checkbox(
+                key: ValueKey('rule-episode-checkbox-$index'),
+                value: checked,
+                visualDensity: VisualDensity.compact,
+                materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                onChanged: (_) => _toggleSelected(index),
+              ),
+            )
+          : SizedBox(
+              width: 32,
+              child: Text(
+                '${index + 1}',
+                textAlign: TextAlign.end,
+                style: kTypeNum.copyWith(color: kInkGray50),
+              ),
+            ),
       title: Text(
         episode.name,
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: kTypeBody.copyWith(color: kInkBlack),
       ),
-      trailing: resolving
-          ? SizedBox(
-              width: 18,
-              height: 18,
-              child: CircularProgressIndicator(
-                strokeWidth: 2,
-                color: palette.accentDeep,
-              ),
-            )
-          : Icon(Icons.play_circle_outline, size: 20, color: palette.inkText),
-      onTap: resolving ? null : () => unawaited(_playEpisode(index)),
+      trailing: _selecting
+          ? (checked
+              ? Icon(Icons.check_circle, size: 20, color: palette.accentDeep)
+              : null)
+          : (resolving
+              ? SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: palette.accentDeep,
+                  ),
+                )
+              : Icon(Icons.play_circle_outline, size: 20, color: palette.inkText)),
+      onTap: _selecting
+          ? () => _toggleSelected(index)
+          : (resolving ? null : () => unawaited(_playEpisode(index))),
+      onLongPress: () => _handleLongPress(index),
     );
   }
 }

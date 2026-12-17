@@ -4,8 +4,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:bili_whitelist_app/models/external_stream.dart';
 import 'package:bili_whitelist_app/models/video_rule.dart';
 import 'package:bili_whitelist_app/pages/rule_detail_page.dart';
+import 'package:bili_whitelist_app/services/rule_download_service.dart';
 import 'package:bili_whitelist_app/services/rule_stream_resolver.dart';
 import 'package:bili_whitelist_app/services/video_rule_service.dart';
 
@@ -57,6 +59,7 @@ Future<void> _pump(
   required VideoRuleService service,
   VideoRule? rule,
   bool narrow = false,
+  RuleDownloadQueue? downloadQueue,
 }) async {
   tester.view.devicePixelRatio = 1.0;
   tester.view.physicalSize = Size(narrow ? 360 : 411, narrow ? 640 : 914);
@@ -67,10 +70,97 @@ Future<void> _pump(
       url: '/detail',
       seedTitle: '测试番剧',
       service: service,
+      downloadQueue: downloadQueue,
     ),
   ));
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 300));
+}
+
+/// 假下载队列（X 批）：记录入队的参数与 cancel 调用，可手动推状态快照。
+class _FakeQueue extends RuleDownloadQueue {
+  _FakeQueue()
+      : super(sniff: (rule, url) async => RuleStream.failure('timeout'));
+
+  final List<void Function(RuleDownloadQueueSnapshot)> listeners = [];
+  bool running = false;
+  int cancelCalls = 0;
+
+  /// 每次 enqueueBatch 的入参。
+  final List<
+      ({
+        VideoRule rule,
+        List<RuleEpisodeRef> episodes,
+        int startIndex,
+        int? endIndex,
+        List<int>? selectedIndices,
+        String? workTitle,
+      })> batches = [];
+
+  @override
+  bool get isRunning => running;
+
+  @override
+  void addListener(void Function(RuleDownloadQueueSnapshot) listener) {
+    if (!listeners.contains(listener)) listeners.add(listener);
+  }
+
+  @override
+  void removeListener(void Function(RuleDownloadQueueSnapshot) listener) {
+    listeners.remove(listener);
+  }
+
+  @override
+  void cancel() {
+    cancelCalls++;
+  }
+
+  @override
+  Future<RuleDownloadQueueSummary> enqueueBatch({
+    required VideoRule rule,
+    required List<RuleEpisodeRef> episodes,
+    int startIndex = 0,
+    int? endIndex,
+    List<int>? selectedIndices,
+    String? workTitle,
+  }) async {
+    batches.add((
+      rule: rule,
+      episodes: episodes,
+      startIndex: startIndex,
+      endIndex: endIndex,
+      selectedIndices: selectedIndices,
+      workTitle: workTitle,
+    ));
+    final count = selectedIndices?.length ?? episodes.length;
+    return RuleDownloadQueueSummary(total: count, succeeded: count);
+  }
+
+  /// 模拟队列广播一条状态快照。
+  void push(RuleDownloadQueueSnapshot snapshot) {
+    running = snapshot.isRunning;
+    for (final listener in List.of(listeners)) {
+      listener(snapshot);
+    }
+  }
+}
+
+/// 嗅探通道：计数 + 抛出 `NOT_FOUND`（不真起播放器）；返回计数器（单元素 list）。
+List<int> _mockSniffCount() {
+  final calls = <int>[0];
+  TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+      .setMockMethodCallHandler(
+    const MethodChannel('bili_whitelist/rule_stream'),
+    (call) async {
+      calls[0]++;
+      throw PlatformException(code: 'NOT_FOUND');
+    },
+  );
+  addTearDown(() => TestDefaultBinaryMessengerBinding.instance
+      .defaultBinaryMessenger
+      .setMockMethodCallHandler(
+          const MethodChannel('bili_whitelist/rule_stream'), null));
+  return calls;
 }
 
 void main() {
@@ -142,6 +232,194 @@ void main() {
       expect(ruleStreamFailureText('notFound'), contains('规则可能已失效'));
       expect(ruleStreamFailureText('network'), contains('网络错误'));
       expect(ruleStreamFailureText(null), contains('网络错误'));
+    });
+  });
+
+  // ==================== X 批：批量下载 ====================
+
+  group('批量下载（X 批）', () {
+    testWidgets('长按进选择模式 → 勾选多集 → 底部条入队；选择模式下点集不播放',
+        (tester) async {
+      final calls = _mockSniffCount();
+      final queue = _FakeQueue();
+      final service = VideoRuleService(
+        fetcher: _fetcher(),
+        resolver: RuleStreamResolver(
+          channel: const MethodChannel('bili_whitelist/rule_stream'),
+        ),
+      );
+      await _pump(tester, service: service, downloadQueue: queue, narrow: true);
+
+      // 长按第 1 集 → 进入选择模式并选中它
+      await tester.longPress(find.byKey(const ValueKey('rule-episode-0')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(find.byKey(const ValueKey('rule-select-bar')), findsOneWidget);
+      expect(find.byKey(const ValueKey('rule-episode-checkbox-0')), findsOneWidget);
+      expect(find.text('已选 1 集'), findsOneWidget);
+      expect(find.text('下载选中的 1 集'), findsOneWidget);
+      expect(find.byKey(const ValueKey('rule-select-exit')), findsOneWidget);
+
+      // 选择模式下点第 2 集 = 勾选（不播放、不嗅探）
+      await tester.tap(find.byKey(const ValueKey('rule-episode-1')));
+      await tester.pump();
+      expect(find.text('已选 2 集'), findsOneWidget);
+      expect(find.text('下载选中的 2 集'), findsOneWidget);
+      expect(calls[0], 0, reason: '选择模式下点集不播放');
+      expect(queue.batches, isEmpty);
+      expect(tester.takeException(), isNull, reason: '360dp 不溢出');
+
+      // 底部条确认 → 入队（选中第 1、2 集）
+      await tester.tap(find.byKey(const ValueKey('rule-batch-confirm')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(queue.batches, hasLength(1));
+      final batch = queue.batches.single;
+      expect(batch.rule.id, _rule().id);
+      expect(batch.episodes.map((e) => e.url).toList(), [
+        'http://127.0.0.1:8080/play/1',
+        'http://127.0.0.1:8080/play/2',
+      ]);
+      expect(batch.startIndex, 0);
+      expect(batch.endIndex, 2);
+      expect(batch.selectedIndices, [0, 1]);
+      expect(batch.workTitle, '测试番剧');
+      // 入队后退出选择模式
+      expect(find.byKey(const ValueKey('rule-select-bar')), findsNothing);
+      expect(calls[0], 0);
+    });
+
+    testWidgets('右上角「批量下载」进入；全选 / 取消全选；退出后点集恢复播放',
+        (tester) async {
+      final calls = _mockSniffCount();
+      final queue = _FakeQueue();
+      final service = VideoRuleService(
+        fetcher: _fetcher(),
+        resolver: RuleStreamResolver(
+          channel: const MethodChannel('bili_whitelist/rule_stream'),
+        ),
+      );
+      await _pump(tester, service: service, downloadQueue: queue);
+
+      await tester.tap(find.byKey(const ValueKey('rule-batch-download')));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('rule-select-bar')), findsOneWidget);
+      expect(find.text('已选 0 集'), findsOneWidget);
+      final confirm = tester.widget<FilledButton>(
+        find.byKey(const ValueKey('rule-batch-confirm')),
+      );
+      expect(confirm.onPressed, isNull, reason: '没勾任何集时不能入队');
+
+      await tester.tap(find.byKey(const ValueKey('rule-select-all')));
+      await tester.pump();
+      expect(find.text('已选 2 集'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('rule-select-all')));
+      await tester.pump();
+      expect(find.text('已选 0 集'), findsOneWidget);
+      expect(find.text('全选'), findsOneWidget);
+
+      // 退出选择模式
+      await tester.tap(find.byKey(const ValueKey('rule-select-exit')));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('rule-select-bar')), findsNothing);
+
+      // 退出后点集恢复播放（走嗅探 → 这里是假通道的 NOT_FOUND）
+      await tester.tap(find.byKey(const ValueKey('rule-episode-0')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(calls[0], 1);
+      expect(find.textContaining('取不到可播放的流'), findsOneWidget);
+    });
+
+    testWidgets('队列进度条：显示当前集与 x/N，取消调 queue.cancel；销毁后不再回调',
+        (tester) async {
+      final queue = _FakeQueue();
+      final service = VideoRuleService(fetcher: _fetcher());
+      await _pump(tester, service: service, downloadQueue: queue);
+      expect(find.byKey(const ValueKey('rule-queue-progress')), findsNothing);
+
+      queue.push(const RuleDownloadQueueSnapshot(
+        isRunning: true,
+        ruleId: 'rule_1',
+        workTitle: '测试番剧',
+        total: 3,
+        doneCount: 1,
+        succeeded: 1,
+        currentPosition: 2,
+        currentIndex: 1,
+        currentName: '第2集',
+        receivedBytes: 50,
+        totalBytes: 100,
+      ));
+      await tester.pump();
+
+      expect(find.byKey(const ValueKey('rule-queue-progress')), findsOneWidget);
+      expect(
+        find.text('正在下载「测试番剧」第2集 · 1/3'),
+        findsOneWidget,
+      );
+      final bar = tester.widget<LinearProgressIndicator>(
+        find.byKey(const ValueKey('rule-queue-progress-bar')),
+      );
+      expect(bar.value, 0.5, reason: '该集字节进度 50/100');
+
+      await tester.tap(find.byKey(const ValueKey('rule-queue-cancel')));
+      await tester.pump();
+      expect(queue.cancelCalls, 1);
+
+      // 已点取消：按钮禁用并显示「正在取消…」
+      queue.push(const RuleDownloadQueueSnapshot(
+        isRunning: true,
+        ruleId: 'rule_1',
+        workTitle: '测试番剧',
+        total: 3,
+        doneCount: 1,
+        currentPosition: 2,
+        currentIndex: 1,
+        currentName: '第2集',
+        receivedBytes: 50,
+        totalBytes: 100,
+        cancelling: true,
+      ));
+      await tester.pump();
+      expect(find.text('正在取消…'), findsOneWidget);
+      final cancelButton = tester.widget<TextButton>(
+        find.byKey(const ValueKey('rule-queue-cancel')),
+      );
+      expect(cancelButton.onPressed, isNull);
+
+      // 队列结束：进度条消失
+      queue.push(const RuleDownloadQueueSnapshot(
+        ruleId: 'rule_1',
+        workTitle: '测试番剧',
+        total: 3,
+        doneCount: 3,
+        succeeded: 2,
+        failed: 1,
+      ));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('rule-queue-progress')), findsNothing);
+
+      // 页面销毁后监听摘掉：再推快照不会对已销毁 State setState
+      queue.push(const RuleDownloadQueueSnapshot(
+        isRunning: true,
+        ruleId: 'rule_1',
+        workTitle: '测试番剧',
+        total: 1,
+        currentPosition: 1,
+        currentName: '第1集',
+      ));
+      await tester.pump();
+      expect(queue.listeners, isNotEmpty);
+      await tester.pumpWidget(const MaterialApp(home: SizedBox()));
+      await tester.pump();
+      expect(queue.listeners, isEmpty, reason: 'dispose 时摘掉监听');
+      queue.push(const RuleDownloadQueueSnapshot());
+      await tester.pump();
+      expect(tester.takeException(), isNull);
     });
   });
 }

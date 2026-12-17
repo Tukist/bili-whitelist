@@ -583,8 +583,12 @@ class _SeekDrag {
       await _tester.pump();
       _pos += step;
     }
-    // 帧请求是异步的：放行真实异步 + 多跑两帧让结果落进树里
-    await _settleFrames(_tester);
+    // 帧请求是异步的：放行真实异步 + 多跑两帧让结果落进树里。
+    // 缩略图解码走 dart:ui 的真实事件循环，并行跑全量测试时可能晚到 →
+    // 轮询等缩略图落地再返回（与 `_VideoSwipe.by` 同一套做法，见
+    // `_settleFrames` 的说明；降级用例永远不会有缩略图，最多多等 10 轮，
+    // 断言强度不变）。
+    await _settleFrames(_tester, until: find.byKey(_kThumb), maxRounds: 10);
   }
 
   Future<void> up() async {

@@ -4,6 +4,7 @@
 // method channel（与 book_source_page_test 同一套写法）。
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -16,6 +17,7 @@ import 'package:bili_whitelist_app/models/video_rule.dart';
 import 'package:bili_whitelist_app/pages/video_rule_page.dart';
 import 'package:bili_whitelist_app/services/file_import_service.dart';
 import 'package:bili_whitelist_app/services/rule_download_service.dart';
+import 'package:bili_whitelist_app/services/share_service.dart';
 import 'package:bili_whitelist_app/services/video_rule_health_service.dart';
 import 'package:bili_whitelist_app/services/video_rule_index_core.dart';
 import 'package:bili_whitelist_app/services/video_rule_index_service.dart';
@@ -68,6 +70,7 @@ Future<void> _pump(
   VideoRuleIndexService? indexService,
   RuleDownloadService? downloadService,
   VideoRuleHealthService? healthService,
+  Directory? exportDir,
 }) async {
   tester.view.devicePixelRatio = 1.0;
   tester.view.physicalSize = Size(narrow ? 360 : 411, narrow ? 640 : 914);
@@ -77,6 +80,7 @@ Future<void> _pump(
       indexService: indexService,
       downloadService: downloadService,
       healthService: healthService,
+      exportDir: exportDir,
     ),
   ));
   await tester.pump();
@@ -95,6 +99,10 @@ class _FakeHealthService extends VideoRuleHealthService {
   final List<String> checkAllIds = [];
   bool Function()? lastIsCancelled;
 
+  /// 最近一次 check / checkAll 实际传进来的 keyword（X 批关键词测试用）。
+  String? lastCheckKeyword;
+  String? lastCheckAllKeyword;
+
   @override
   Future<Map<String, VideoRuleHealth>> loadAll() async => Map.of(map);
 
@@ -104,15 +112,17 @@ class _FakeHealthService extends VideoRuleHealthService {
   @override
   Future<VideoRuleHealth> check(
     VideoRule rule, {
-    String keyword = kVideoRuleHealthDefaultKeyword,
+    String? keyword,
   }) async {
     checkCalls++;
     checkedIds.add(rule.id);
+    lastCheckKeyword = keyword;
+    final word = keyword ?? await loadKeyword();
     final health = VideoRuleHealth(
       ruleId: rule.id,
       status: VideoRuleHealthStatus.ok,
       count: 5,
-      message: '搜到 5 条（关键词「$keyword」）',
+      message: '搜到 5 条（关键词「$word」）',
       at: DateTime(2026, 12, 15, 10),
     );
     map[rule.id] = health;
@@ -122,7 +132,7 @@ class _FakeHealthService extends VideoRuleHealthService {
   @override
   Future<List<VideoRuleHealth>> checkAll(
     List<VideoRule> rules, {
-    String keyword = kVideoRuleHealthDefaultKeyword,
+    String? keyword,
     int concurrency = kVideoRuleHealthConcurrency,
     void Function(int done, int total)? onProgress,
     bool Function()? isCancelled,
@@ -131,6 +141,8 @@ class _FakeHealthService extends VideoRuleHealthService {
       ..clear()
       ..addAll(rules.map((r) => r.id));
     lastIsCancelled = isCancelled;
+    lastCheckAllKeyword = keyword;
+    final word = keyword ?? await loadKeyword();
     if (gate != null) await gate!.future;
     final out = <VideoRuleHealth>[];
     for (var i = 0; i < rules.length; i++) {
@@ -141,7 +153,7 @@ class _FakeHealthService extends VideoRuleHealthService {
             ? VideoRuleHealthStatus.ok
             : VideoRuleHealthStatus.noResult,
         count: first ? 3 : 0,
-        message: first ? '搜到 3 条（关键词「$keyword」）' : '规则没匹配到结果',
+        message: first ? '搜到 3 条（关键词「$word」）' : '规则没匹配到结果',
         at: DateTime(2026, 12, 15, 10),
       );
       map[rules[i].id] = health;
@@ -1170,6 +1182,277 @@ void main() {
       final stored = await VideoRuleStore().getAll();
       expect(stored.map((r) => r.id).toSet(), {rule.id, 'rule_new_id'});
       expect(find.textContaining('已保存为新规则「新源」'), findsOneWidget);
+    });
+  });
+
+  // ==================== X 批：检查关键词 / 导出规则 ====================
+
+  group('检查关键词（X 批）', () {
+    testWidgets('顶部显示当前关键词；弹框改名保存进 prefs，检查全部传入新关键词',
+        (tester) async {
+      final rule = parseVideoRule(_ruleJson(name: '关键词源'));
+      SharedPreferences.setMockInitialValues({
+        VideoRuleStore.storageKey: jsonEncode([rule.toJson()]),
+      });
+      final fake = _FakeHealthService();
+      await _pump(tester, healthService: fake, narrow: true);
+
+      expect(find.text('检查关键词：「test」（点此修改）'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('video-rule-health-keyword')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(find.text('检查用的关键词'), findsOneWidget);
+      final field =
+          find.byKey(const ValueKey('video-rule-health-keyword-input'));
+      expect(tester.widget<TextField>(field).controller!.text, 'test',
+          reason: '预填当前值');
+
+      await tester.enterText(field, '火影');
+      await tester.tap(find.byKey(const ValueKey('video-rule-health-keyword-save')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(kVideoRuleHealthKeywordKey), '火影');
+      expect(find.text('检查关键词：「火影」（点此修改）'), findsOneWidget);
+      expect(find.textContaining('检查关键词已保存'), findsOneWidget);
+
+      // 之后的检查全部用新关键词
+      await tester.tap(find.byKey(const ValueKey('video-rule-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('检查全部规则'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(fake.lastCheckAllKeyword, '火影');
+
+      // 单条检查同样带新关键词
+      await tester.tap(find.byKey(ValueKey('video-rule-row-menu-${rule.id}')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('检查这个源'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(fake.lastCheckKeyword, '火影');
+      expect(tester.takeException(), isNull, reason: '360dp 不溢出');
+    });
+
+    testWidgets('取消弹框：关键词不变，prefs 不写', (tester) async {
+      await _pump(tester);
+      expect(find.text('检查关键词：「test」（点此修改）'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('video-rule-health-keyword')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.enterText(
+        find.byKey(const ValueKey('video-rule-health-keyword-input')),
+        '不要保存',
+      );
+      await tester.tap(find.byKey(const ValueKey('video-rule-health-keyword-cancel')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(kVideoRuleHealthKeywordKey), isNull);
+      expect(find.text('检查关键词：「test」（点此修改）'), findsOneWidget);
+    });
+
+    testWidgets('已存过关键词：进页面就显示保存的那份', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        kVideoRuleHealthKeywordKey: '进击',
+      });
+      await _pump(tester);
+      expect(find.text('检查关键词：「进击」（点此修改）'), findsOneWidget);
+    });
+  });
+
+  group('导出规则（X 批）', () {
+    test('纯函数：导出 JSON 是合法数组、字段完整、不含凭据类字段；文件名带时间',
+        () {
+      final rules = [
+        parseVideoRule(_ruleJson(name: '导出A')),
+        parseVideoRule(
+          _ruleJson(name: '导出B', baseUrl: 'https://b.example/'),
+        ),
+      ];
+      final text = videoRuleExportJson(rules);
+      final decoded = jsonDecode(text) as List;
+      expect(decoded, hasLength(2));
+      expect(decoded.map((e) => (e as Map)['name']).toSet(), {'导出A', '导出B'});
+      expect((decoded.first as Map)['baseUrl'], 'http://127.0.0.1:8080/');
+      expect((decoded.first as Map).containsKey('headers'), isTrue);
+
+      // 规则本就没有凭据：导出文本里不该出现这些词
+      final lower = text.toLowerCase();
+      for (final word in [
+        'cookie',
+        'token',
+        'secret',
+        'password',
+        'sessdata',
+        'authorization',
+      ]) {
+        expect(lower.contains(word), isFalse, reason: '导出不该含 $word');
+      }
+
+      expect(
+        videoRuleExportFileName(DateTime(2026, 12, 17, 5, 6, 7)),
+        'amoTV-rules-20261217-050607.json',
+      );
+    });
+
+    testWidgets('空列表点导出：提示一句，不写文件也不调分享通道', (tester) async {
+      var shareCalls = 0;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel(kShareChannel),
+        (call) async {
+          shareCalls++;
+          return true;
+        },
+      );
+      addTearDown(() => tester.binding.defaultBinaryMessenger
+          .setMockMethodCallHandler(const MethodChannel(kShareChannel), null));
+      // widget 测试的 fake-async 时钟推不动真实 IO → 用同步 API 建临时目录
+      final dir = Directory.systemTemp.createTempSync('rule_export_empty_');
+      addTearDown(() {
+        try {
+          if (dir.existsSync()) dir.deleteSync(recursive: true);
+        } catch (_) {
+          // 清理失败忽略
+        }
+      });
+      await _pump(tester, exportDir: dir);
+
+      await tester.tap(find.byKey(const ValueKey('video-rule-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('导出规则'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.text('还没有视频规则可导出'), findsOneWidget);
+      expect(shareCalls, 0);
+      expect(dir.existsSync() && dir.listSync().isNotEmpty, isFalse,
+          reason: '空列表不生成文件');
+    });
+
+    testWidgets('有规则点导出：写合法 JSON 数组文件并调 shareFile', (tester) async {
+      final a = parseVideoRule(_ruleJson(name: '导出源A'));
+      final b = parseVideoRule(
+        _ruleJson(name: '导出源B', baseUrl: 'https://b.example/'),
+      );
+      SharedPreferences.setMockInitialValues({
+        VideoRuleStore.storageKey: jsonEncode([a.toJson(), b.toJson()]),
+      });
+      final calls = <MethodCall>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel(kShareChannel),
+        (call) async {
+          calls.add(call);
+          return true;
+        },
+      );
+      addTearDown(() => tester.binding.defaultBinaryMessenger
+          .setMockMethodCallHandler(const MethodChannel(kShareChannel), null));
+      final dir = Directory.systemTemp.createTempSync('rule_export_');
+      addTearDown(() {
+        try {
+          if (dir.existsSync()) dir.deleteSync(recursive: true);
+        } catch (_) {
+          // 清理失败忽略
+        }
+      });
+      await _pump(tester, exportDir: dir);
+
+      await tester.tap(find.byKey(const ValueKey('video-rule-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('导出规则'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(calls, hasLength(1), reason: '一次点击只该有一次分享调用');
+      expect(calls.single.method, 'shareFile');
+      final args = calls.single.arguments as Map<Object?, Object?>;
+      expect(args['mimeType'], 'application/json');
+      expect('${args['subject']}', contains('规则'));
+      final path = '${args['path']}';
+      expect(path, endsWith('.json'));
+      final file = File(path);
+      expect(file.existsSync(), isTrue, reason: '先写文件再分享');
+      final decoded = jsonDecode(file.readAsStringSync()) as List;
+      expect(decoded, hasLength(2));
+      expect(decoded.map((e) => (e as Map)['name']).toSet(), {'导出源A', '导出源B'});
+      expect(file.readAsStringSync(), contains('"baseUrl"'));
+    });
+
+    testWidgets('分享失败：SnackBar 给可读原因，不崩', (tester) async {
+      final a = parseVideoRule(_ruleJson(name: '导出源'));
+      SharedPreferences.setMockInitialValues({
+        VideoRuleStore.storageKey: jsonEncode([a.toJson()]),
+      });
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        const MethodChannel(kShareChannel),
+        (call) async => false,
+      );
+      addTearDown(() => tester.binding.defaultBinaryMessenger
+          .setMockMethodCallHandler(const MethodChannel(kShareChannel), null));
+      final dir = Directory.systemTemp.createTempSync('rule_export_fail_');
+      addTearDown(() {
+        try {
+          if (dir.existsSync()) dir.deleteSync(recursive: true);
+        } catch (_) {
+          // 清理失败忽略
+        }
+      });
+      await _pump(tester, exportDir: dir);
+
+      await tester.tap(find.byKey(const ValueKey('video-rule-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('导出规则'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(find.textContaining('分享失败'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('从文件导入（X 批）：数组 / 单对象都支持', () {
+    testWidgets('文件里是数组：导入 2 条', (tester) async {
+      _mockFilePicker({
+        'name': 'rules.json',
+        'content': jsonEncode([
+          _ruleJson(name: '文件数组源A'),
+          _ruleJson(name: '文件数组源B', baseUrl: 'https://b.example/'),
+        ]),
+        'sizeBytes': 200,
+      });
+      await _pump(tester);
+
+      await tester.tap(find.byKey(const ValueKey('video-rule-import-file')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      final rules = await VideoRuleStore().getAll();
+      expect(rules.map((r) => r.name).toSet(), {'文件数组源A', '文件数组源B'});
+      expect(find.textContaining('已导入 2 个规则'), findsOneWidget);
+    });
+
+    testWidgets('文件里是单个对象：导入 1 条', (tester) async {
+      _mockFilePicker({
+        'name': 'one.json',
+        'content': jsonEncode(_ruleJson(name: '文件单对象源')),
+        'sizeBytes': 100,
+      });
+      await _pump(tester);
+
+      await tester.tap(find.byKey(const ValueKey('video-rule-import-file')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      final rules = await VideoRuleStore().getAll();
+      expect(rules.single.name, '文件单对象源');
+      expect(find.textContaining('已导入 1 个规则'), findsOneWidget);
     });
   });
 }

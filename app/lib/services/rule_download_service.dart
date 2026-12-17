@@ -19,6 +19,12 @@
 ///   [kRuleDownloadMaxSegments]（5000）；
 /// - 单测注入 [dio] / [rootDir]（`flutter test` 没有 path_provider）。
 ///
+/// ## 批量下载队列（X 批）
+/// [RuleDownloadQueue]：全局单例（[RuleDownloadQueue.instance]），把一批集
+/// **串行**排进队列（嗅探 → 下载 → 下一集），已下载的自动跳过、单集失败不
+/// 阻塞后续、可 [RuleDownloadQueue.cancel]；嗅探函数由调用方注入（单测给假
+/// 实现），队列本身不 new 嗅探器。状态用 [RuleDownloadQueueSnapshot] 广播。
+///
 /// ## 纯函数（可单测，不碰网络 / 文件）
 /// [ruleCacheEpisodeKey] / [parseHlsPlaylist] / [rewriteM3u8Local]。
 library;
@@ -35,6 +41,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/external_stream.dart';
 import '../models/video_rule.dart';
 import 'rule_stream_resolver.dart';
+import 'video_rule_service.dart';
 
 /// 单集大小上限：4GB（超大文件直接拒绝，避免写爆存储）。
 const int kRuleDownloadMaxBytes = 4 * 1024 * 1024 * 1024;
@@ -1057,6 +1064,407 @@ class RuleDownloadService {
     }
   }
 
+}
+
+// ==================== 批量下载队列（X 批） ====================
+
+/// 嗅探一集的可播放流（由调用方注入：队列本身不 new 嗅探器，便于单测）。
+typedef RuleStreamSniffFn = Future<RuleStream> Function(
+  VideoRule rule,
+  String episodeUrl,
+);
+
+/// 线上嗅探实现：懒建一份 [VideoRuleService]（避免一 import 就 new Dio）。
+VideoRuleService? _liveRuleService;
+
+Future<RuleStream> liveRuleSniff(VideoRule rule, String episodeUrl) {
+  final service = _liveRuleService ??= VideoRuleService();
+  return service.resolveStream(rule, episodeUrl);
+}
+
+/// 下载队列的对外状态快照（不可变；每次变化推给监听者）。
+class RuleDownloadQueueSnapshot {
+  /// 队列是否在跑。
+  final bool isRunning;
+
+  /// 当前这批所属的规则 id / 作品名（没在跑时是上一批的）。
+  final String ruleId;
+  final String workTitle;
+
+  /// 这批要下多少集。
+  final int total;
+
+  /// 已处理完多少集（成功 + 已下载跳过 + 失败）。
+  final int doneCount;
+
+  /// 成功 / 已下载跳过 / 失败的集数。
+  final int succeeded;
+  final int skipped;
+  final int failed;
+
+  /// 当前第几集（1 基；没有当前集 = 0）。
+  final int currentPosition;
+
+  /// 当前集在 `episodes` 里的下标（-1 = 没有）。
+  final int currentIndex;
+
+  /// 当前集名字（空 = 没有）。
+  final String currentName;
+
+  /// 当前集已收字节 / 该集总字节（总字节未知为 null）。
+  final int receivedBytes;
+  final int? totalBytes;
+
+  /// 用户是否已点取消（当前集收尾后停下）。
+  final bool cancelling;
+
+  const RuleDownloadQueueSnapshot({
+    this.isRunning = false,
+    this.ruleId = '',
+    this.workTitle = '',
+    this.total = 0,
+    this.doneCount = 0,
+    this.succeeded = 0,
+    this.skipped = 0,
+    this.failed = 0,
+    this.currentPosition = 0,
+    this.currentIndex = -1,
+    this.currentName = '',
+    this.receivedBytes = 0,
+    this.totalBytes,
+    this.cancelling = false,
+  });
+
+  /// 当前集字节进度（0~1；总字节未知返回 null）。
+  double? get currentFraction {
+    final total = totalBytes;
+    if (total == null || total <= 0) return null;
+    final value = receivedBytes / total;
+    return value < 0 ? 0 : (value > 1 ? 1 : value);
+  }
+
+  @override
+  String toString() => 'RuleDownloadQueueSnapshot(running=$isRunning, '
+      '$doneCount/$total, ok=$succeeded, skip=$skipped, fail=$failed)';
+}
+
+/// 一批入队任务跑完后的汇总。
+class RuleDownloadQueueSummary {
+  /// 队列已有任务在跑，本次没排进去。
+  final bool busy;
+
+  /// 是否被取消（取消时后面没轮到的集不处理）。
+  final bool cancelled;
+
+  final int total;
+  final int succeeded;
+  final int skipped;
+  final int failed;
+
+  const RuleDownloadQueueSummary({
+    this.busy = false,
+    this.cancelled = false,
+    this.total = 0,
+    this.succeeded = 0,
+    this.skipped = 0,
+    this.failed = 0,
+  });
+
+  /// 没成功也没跳过的集数（取消后剩下的也算在这里）。
+  int get unfinished {
+    final n = total - succeeded - skipped - failed;
+    return n < 0 ? 0 : n;
+  }
+
+  @override
+  String toString() => 'RuleDownloadQueueSummary(busy=$busy, '
+      'ok=$succeeded, skip=$skipped, fail=$failed, total=$total)';
+}
+
+/// 规则源批量下载队列（X 批）。
+///
+/// - **全局单例** [RuleDownloadQueue.instance]：入队后不绑定页面 State，
+///   离开详情页仍继续下；页面只挂监听读 [snapshot]。
+/// - **串行**：一集一集来（嗅探 → 下载 → 下一集），不并发抢带宽；
+/// - **已下载跳过**：按 `ruleDownloadEntryId(ruleId, episodeUrl)` 对比索引；
+/// - **单集失败不阻塞后续**：失败计数 +1 继续下一集；
+/// - [cancel]：给当前集传 `isCancelled`（下载服务自己清理 `.tmp`），剩下的集
+///   直接不处理（它们本来也还没建临时文件）。
+/// - **永不抛**：嗅探 / 下载的异常都折成失败计数（下载服务本身也不抛）。
+class RuleDownloadQueue {
+  RuleDownloadQueue({
+    RuleDownloadService? downloads,
+    RuleStreamSniffFn? sniff,
+    void Function(RuleDownloadQueueSnapshot)? onChanged,
+  })  : _downloads = downloads ?? RuleDownloadService.instance,
+        _sniff = sniff ?? liveRuleSniff,
+        _onChanged = onChanged;
+
+  /// 全局单例（详情页直接用；测试注入自己的实例）。
+  static final RuleDownloadQueue instance = RuleDownloadQueue();
+
+  final RuleDownloadService _downloads;
+  final RuleStreamSniffFn _sniff;
+  final void Function(RuleDownloadQueueSnapshot)? _onChanged;
+
+  final List<void Function(RuleDownloadQueueSnapshot)> _listeners = [];
+
+  RuleDownloadQueueSnapshot _snapshot = const RuleDownloadQueueSnapshot();
+  bool _busy = false;
+  bool _cancelRequested = false;
+  RuleEpisodeRef? _current;
+
+  // 内部可变的进度字段（每次变化 [_publish] 成不可变快照）
+  String _ruleId = '';
+  String _workTitle = '';
+  int _total = 0;
+  int _done = 0;
+  int _succeeded = 0;
+  int _skipped = 0;
+  int _failed = 0;
+  int _position = 0;
+  int _currentIndex = -1;
+  String _currentName = '';
+  int _received = 0;
+  int? _totalBytes;
+
+  /// 队列是否在跑。
+  bool get isRunning => _busy;
+
+  /// 当前正在下的那一集（不在跑时 null）。
+  RuleEpisodeRef? get current => _current;
+
+  /// 已处理完的集数（成功 + 跳过 + 失败）。
+  int get doneCount => _snapshot.doneCount;
+
+  /// 这批要下多少集。
+  int get total => _snapshot.total;
+
+  /// 失败的集数。
+  int get failed => _snapshot.failed;
+
+  /// 最新状态快照（UI 直接读它）。
+  RuleDownloadQueueSnapshot get snapshot => _snapshot;
+
+  /// 挂一个状态监听（同一函数重复挂只生效一次）。
+  void addListener(void Function(RuleDownloadQueueSnapshot) listener) {
+    if (!_listeners.contains(listener)) _listeners.add(listener);
+  }
+
+  /// 摘掉监听（页面 dispose 时调用，之后不会再被回调）。
+  void removeListener(void Function(RuleDownloadQueueSnapshot) listener) {
+    _listeners.remove(listener);
+  }
+
+  /// 取消当前的批量下载：当前集会被中断并清掉临时目录，剩下的集不再处理。
+  void cancel() {
+    _cancelRequested = true;
+    if (_busy) _publish();
+  }
+
+  /// 把一批集排进队列（**调用方 await 它 = 等这批跑完**；页面用
+  /// `unawaited` + 监听即可，离开页面不影响队列）。
+  ///
+  /// - `episodes` 是整条线路的集列表；默认下 `[startIndex, endIndex)` 这段
+  ///   连续区间；给了 [selectedIndices] 时按它挑（去重、排序、越界丢掉），
+  ///   忽略 `startIndex` / `endIndex`（详情页勾选的是任意多集）；
+  /// - [workTitle] 作品名（缺省用规则名）；
+  /// - 队列已在跑 → 返回 `busy: true`，不排队、不打断当前这批。
+  Future<RuleDownloadQueueSummary> enqueueBatch({
+    required VideoRule rule,
+    required List<RuleEpisodeRef> episodes,
+    int startIndex = 0,
+    int? endIndex,
+    List<int>? selectedIndices,
+    String? workTitle,
+  }) async {
+    if (_busy) return const RuleDownloadQueueSummary(busy: true);
+    final picked = _pickIndices(
+      episodes.length,
+      startIndex: startIndex,
+      endIndex: endIndex,
+      selectedIndices: selectedIndices,
+    );
+    if (picked.isEmpty) return const RuleDownloadQueueSummary();
+    final ruleId = rule.id.trim().isNotEmpty
+        ? rule.id.trim()
+        : videoRuleIdFor(rule.name);
+    final title = (workTitle ?? '').trim().isNotEmpty
+        ? workTitle!.trim()
+        : (rule.name.trim().isEmpty ? ruleId : rule.name.trim());
+
+    _busy = true;
+    _cancelRequested = false;
+    _current = null;
+    _ruleId = ruleId;
+    _workTitle = title;
+    _total = picked.length;
+    _done = 0;
+    _succeeded = 0;
+    _skipped = 0;
+    _failed = 0;
+    _position = 0;
+    _currentIndex = -1;
+    _currentName = '';
+    _received = 0;
+    _totalBytes = null;
+    _publish();
+
+    var cancelled = false;
+    try {
+      // 已下载的跳过：读一次索引（后面每集成功都往本地集合里加，不再重读）
+      final existing = <String>{};
+      try {
+        for (final e in await _downloads.getAll()) {
+          existing.add(e.id);
+        }
+      } catch (_) {
+        // 索引读不出来就当没有已下载的（最坏重下一遍，不挡批量下载）
+      }
+      for (var pos = 0; pos < picked.length; pos++) {
+        if (_cancelRequested) {
+          cancelled = true;
+          break;
+        }
+        final index = picked[pos];
+        final episode = episodes[index];
+        final entryId = ruleDownloadEntryId(ruleId, episode.url);
+        if (existing.contains(entryId)) {
+          _skipped++;
+          _done++;
+          _publish();
+          continue;
+        }
+        _current = episode;
+        _position = pos + 1;
+        _currentIndex = index;
+        _currentName = episode.name;
+        _received = 0;
+        _totalBytes = null;
+        _publish();
+
+        RuleStream stream;
+        try {
+          stream = await _sniff(rule, episode.url);
+        } catch (_) {
+          stream = RuleStream.failure('network');
+        }
+        if (_cancelRequested) {
+          cancelled = true;
+          break;
+        }
+        if (!stream.ok) {
+          // 嗅探失败：这一集算失败，下一集照常继续
+          _failed++;
+          _done++;
+          _publish();
+          continue;
+        }
+        RuleDownloadResult result;
+        try {
+          result = await _downloads.downloadEpisode(
+            rule: rule,
+            stream: stream,
+            title: title,
+            episodeName: episode.name,
+            episodeUrl: episode.url,
+            episodeIndex: index,
+            episodes: episodes,
+            onProgress: (received, total) {
+              _received = received;
+              _totalBytes = total;
+              _publish();
+            },
+            isCancelled: () => _cancelRequested,
+          );
+        } catch (_) {
+          // downloadEpisode 契约上永不抛；真抛了也只算这一集失败，不打断队列
+          result = RuleDownloadResult.failure('下载失败');
+        }
+        if (result.ok) {
+          _succeeded++;
+          _done++;
+          existing.add(entryId);
+        } else if (result.cancelled) {
+          cancelled = true;
+          break;
+        } else {
+          // 下载失败：不阻塞后续集
+          _failed++;
+          _done++;
+        }
+        _publish();
+      }
+    } finally {
+      _busy = false;
+      _cancelRequested = false;
+      _current = null;
+      _position = 0;
+      _currentIndex = -1;
+      _currentName = '';
+      _received = 0;
+      _totalBytes = null;
+      _publish();
+    }
+    return RuleDownloadQueueSummary(
+      cancelled: cancelled,
+      total: picked.length,
+      succeeded: _succeeded,
+      skipped: _skipped,
+      failed: _failed,
+    );
+  }
+
+  /// 算出要下的集下标（连续的 [startIndex, endIndex) 或显式 [selectedIndices]）。
+  static List<int> _pickIndices(
+    int length, {
+    int startIndex = 0,
+    int? endIndex,
+    List<int>? selectedIndices,
+  }) {
+    if (selectedIndices != null) {
+      final seen = <int>{};
+      final out = <int>[];
+      for (final raw in selectedIndices) {
+        if (raw < 0 || raw >= length) continue;
+        if (seen.add(raw)) out.add(raw);
+      }
+      out.sort();
+      return out;
+    }
+    final from = startIndex < 0 ? 0 : (startIndex > length ? length : startIndex);
+    final rawEnd = endIndex ?? length;
+    final to = rawEnd < from ? from : (rawEnd > length ? length : rawEnd);
+    return [for (var i = from; i < to; i++) i];
+  }
+
+  void _publish() {
+    _snapshot = RuleDownloadQueueSnapshot(
+      isRunning: _busy,
+      ruleId: _ruleId,
+      workTitle: _workTitle,
+      total: _total,
+      doneCount: _done,
+      succeeded: _succeeded,
+      skipped: _skipped,
+      failed: _failed,
+      currentPosition: _position,
+      currentIndex: _currentIndex,
+      currentName: _currentName,
+      receivedBytes: _received,
+      totalBytes: _totalBytes,
+      cancelling: _cancelRequested,
+    );
+    final snap = _snapshot;
+    _onChanged?.call(snap);
+    for (final listener in List.of(_listeners)) {
+      try {
+        listener(snap);
+      } catch (_) {
+        // 监听者抛异常不该打断下载
+      }
+    }
+  }
 }
 
 /// 解析 m3u8 属性列表（`METHOD=AES-128,URI="key.bin"`；引号内的逗号不切）。

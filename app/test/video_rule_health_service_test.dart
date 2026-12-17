@@ -320,4 +320,81 @@ void main() {
       expect(await service.loadAll(), isEmpty);
     });
   });
+
+  // ==================== X 批：检查关键词可配置 ====================
+
+  group('检查关键词（X 批）', () {
+    test('默认 test；setKeyword 写 prefs 可读回；空串归一成 test', () async {
+      final service = VideoRuleHealthService(
+        service: _FakeRuleService((r, kw) async =>
+            _group(r, RuleSearchStatus.ok, items: 1)),
+      );
+      expect(await service.loadKeyword(), kVideoRuleHealthDefaultKeyword);
+      expect(await service.loadKeyword(), 'test');
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(kVideoRuleHealthKeywordKey), isNull);
+
+      expect(await service.setKeyword('  进击的巨人 '), isTrue);
+      expect(await service.loadKeyword(), '进击的巨人');
+      expect(prefs.getString(kVideoRuleHealthKeywordKey), '进击的巨人');
+
+      // 空 / 全空白 → 归一成默认值并写回
+      expect(await service.setKeyword('   '), isTrue);
+      expect(await service.loadKeyword(), 'test');
+      expect(prefs.getString(kVideoRuleHealthKeywordKey), 'test');
+    });
+
+    test('prefs 里是空白串：loadKeyword 回落默认 test', () async {
+      SharedPreferences.setMockInitialValues({
+        kVideoRuleHealthKeywordKey: '   ',
+      });
+      final service = VideoRuleHealthService(
+        service: _FakeRuleService((r, kw) async =>
+            _group(r, RuleSearchStatus.ok, items: 1)),
+      );
+      expect(await service.loadKeyword(), 'test');
+    });
+
+    test('check：不传 keyword 用 prefs 里保存的；显式传参优先；空串回落 test',
+        () async {
+      SharedPreferences.setMockInitialValues({
+        kVideoRuleHealthKeywordKey: '火影',
+      });
+      final fake = _FakeRuleService((r, kw) async =>
+          _group(r, RuleSearchStatus.ok, items: 2));
+      final service = VideoRuleHealthService(service: fake);
+      final rule = _rule('源', id: 'r');
+
+      final byStored = await service.check(rule);
+      expect(fake.keywords.last, '火影');
+      expect(byStored.message, contains('关键词「火影」'));
+
+      await service.check(rule, keyword: '海贼');
+      expect(fake.keywords.last, '海贼', reason: '显式传的优先');
+
+      await service.check(rule, keyword: '   ');
+      expect(fake.keywords.last, 'test', reason: '显式空串回落默认值');
+    });
+
+    test('checkAll：不传 keyword 整批用保存的；显式传参覆盖整批', () async {
+      SharedPreferences.setMockInitialValues({
+        kVideoRuleHealthKeywordKey: '进击',
+      });
+      final rules = [_rule('甲', id: 'a'), _rule('乙', id: 'b')];
+      final fake = _FakeRuleService((r, kw) async =>
+          _group(r, RuleSearchStatus.ok, items: 1));
+      final service = VideoRuleHealthService(service: fake);
+
+      final results = await service.checkAll(rules);
+      expect(fake.keywords, ['进击', '进击']);
+      expect(
+        results.map((h) => h.message).every((m) => m.contains('关键词「进击」')),
+        isTrue,
+      );
+
+      fake.keywords.clear();
+      await service.checkAll(rules, keyword: '自定义');
+      expect(fake.keywords, ['自定义', '自定义']);
+    });
+  });
 }

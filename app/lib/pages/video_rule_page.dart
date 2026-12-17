@@ -21,13 +21,25 @@
 ///   （用户手动停用的源不会因为重新导入又自己打开）；
 /// - 缺 name / baseUrl 的条目跳过并给出原因；坏 JSON 直接说「不是有效的 JSON」；
 /// - 数量上限由 [VideoRuleStore.maxRules] 把关，超限整次写入失败（不静默截断）。
+///
+/// ## 导出规则（X 批）
+/// ⋮ →「导出规则」：全部规则 `toJson()` 数组写进
+/// `<应用支持目录>/rule_export/amoTV-rules-<时间>.json` 再走
+/// `ShareService.shareFile`（系统分享）。规则里没有账号 / cookie / token
+/// 之类凭据（只有 URL / 选择器 / headers 的 UA、Referer），导出不做额外脱敏。
+///
+/// ## 检查关键词（X 批）
+/// 顶部一行「检查关键词：「…」（点此修改）」→ 弹框预填当前值 → 保存写 prefs
+/// `video_rules:health_keyword`；单条检查 / 检查全部都读它（默认 `test`）。
 library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../cache/download_manager.dart' show fmtBytes;
 import '../models/external_stream.dart';
@@ -35,6 +47,7 @@ import '../models/video_rule.dart';
 import '../models/whitelist_video.dart';
 import '../services/file_import_service.dart';
 import '../services/rule_download_service.dart';
+import '../services/share_service.dart';
 import '../services/video_rule_bundle.dart';
 import '../services/video_rule_health_service.dart';
 import '../services/video_rule_index_service.dart';
@@ -212,6 +225,48 @@ String videoRuleTileSubtitle(VideoRule rule) {
   return '${rule.baseUrl} · ${tags.join(' / ')}';
 }
 
+/// 导出规则用文件名：`amoTV-rules-YYYYMMDD-HHmmss.json`（X 批）。
+String videoRuleExportFileName(DateTime at) {
+  String two(int n) => n.toString().padLeft(2, '0');
+  return 'amoTV-rules-${at.year}${two(at.month)}${two(at.day)}-'
+      '${two(at.hour)}${two(at.minute)}${two(at.second)}.json';
+}
+
+/// 导出文件内容：规则 `toJson()` 的**数组**（格式化 JSON）。
+///
+/// 规则模型里只有 URL / 选择器 / 播放参数与 headers 的 UA、Referer ——
+/// 没有账号、cookie、token 之类凭据（规则本来就不存这些），导出不做额外
+/// 脱敏，也不附带任何本机数据。
+String videoRuleExportJson(List<VideoRule> rules) =>
+    const JsonEncoder.withIndent('  ').convert([
+      for (final rule in rules) rule.toJson(),
+    ]);
+
+/// 把规则写成导出文件，返回文件路径；失败返回 null（**永不抛**）。
+///
+/// 目录：`<应用支持目录>/rule_export/`（与备份同口径：FileProvider 只映射
+/// `getFilesDir()`，不能写缓存目录，否则 `ShareService.shareFile` 起不来）。
+Future<String?> writeVideoRuleExportFile(
+  List<VideoRule> rules, {
+  Directory? root,
+  DateTime? now,
+}) async {
+  try {
+    final base = root ??
+        await getApplicationSupportDirectory()
+            .timeout(const Duration(seconds: 2));
+    final dir = Directory('${base.path}/rule_export');
+    if (!dir.existsSync()) dir.createSync(recursive: true);
+    final file = File(
+      '${dir.path}/${videoRuleExportFileName(now ?? DateTime.now())}',
+    );
+    file.writeAsStringSync(videoRuleExportJson(rules), flush: true);
+    return file.path;
+  } catch (_) {
+    return null;
+  }
+}
+
 /// 视频源管理页。
 class VideoRulePage extends StatefulWidget {
   /// 测试注入：规则存储（默认 [VideoRuleStore.instance]）。
@@ -229,6 +284,9 @@ class VideoRulePage extends StatefulWidget {
   /// 测试注入：规则健康检查服务（默认新建一份，只读 prefs / 检查时走搜索服务）。
   final VideoRuleHealthService? healthService;
 
+  /// 测试注入：导出规则写到哪个目录（null → `<应用支持目录>/rule_export/`）。
+  final Directory? exportDir;
+
   const VideoRulePage({
     super.key,
     this.store,
@@ -236,6 +294,7 @@ class VideoRulePage extends StatefulWidget {
     this.indexService,
     this.downloadService,
     this.healthService,
+    this.exportDir,
   });
 
   @override
@@ -277,6 +336,12 @@ class _VideoRulePageState extends State<VideoRulePage> {
   /// 正在单条检查的规则 id（null = 没有）。
   String? _checkingRuleId;
 
+  /// 检查用的关键词（X 批；读自 prefs，默认 `test`）。
+  String _healthKeyword = kVideoRuleHealthDefaultKeyword;
+
+  /// 「导出规则」是否在跑（写文件 + 调系统分享）。
+  bool _exporting = false;
+
   VideoRuleStore get _store => widget.store ?? VideoRuleStore.instance;
   FileImportService get _file => widget.fileImport ?? const FileImportService();
   VideoRuleIndexService get _index =>
@@ -306,6 +371,7 @@ class _VideoRulePageState extends State<VideoRulePage> {
     final lastError = await _index.loadLastError();
     final downloads = await _downloads.getAll();
     final health = await _healthService.loadAll();
+    final healthKeyword = await _healthService.loadKeyword();
     if (!mounted) return;
     setState(() {
       _rules = list;
@@ -314,6 +380,7 @@ class _VideoRulePageState extends State<VideoRulePage> {
       _lastError = lastError;
       _downloadEntries = downloads;
       _health = health;
+      _healthKeyword = healthKeyword;
     });
   }
 
@@ -550,7 +617,7 @@ class _VideoRulePageState extends State<VideoRulePage> {
     setState(() => _checkingRuleId = rule.id);
     VideoRuleHealth health;
     try {
-      health = await _healthService.check(rule);
+      health = await _healthService.check(rule, keyword: _healthKeyword);
     } catch (e) {
       health = VideoRuleHealth(
         ruleId: rule.id,
@@ -585,6 +652,7 @@ class _VideoRulePageState extends State<VideoRulePage> {
     try {
       results = await _healthService.checkAll(
         rules,
+        keyword: _healthKeyword,
         onProgress: (done, total) {
           if (mounted) {
             setState(() {
@@ -614,6 +682,65 @@ class _VideoRulePageState extends State<VideoRulePage> {
         ? '（已取消，检查了 ${results.length} / ${rules.length} 个）'
         : '';
     AppSnack.show(context, '检查完成：$body$tail');
+  }
+
+  /// 改检查用的关键词（X 批）：弹框预填当前值，保存即记住（写 prefs）。
+  ///
+  /// 默认关键词 `test` 对某些站搜不到东西，所以允许换成站点上常见的词；
+  /// 之后的单条检查 / 检查全部都会用它。
+  Future<void> _editHealthKeyword() async {
+    if (_importing || _syncing || _checkingAll) return;
+    final input = await showDialog<String>(
+      context: context,
+      builder: (_) => _HealthKeywordDialog(initial: _healthKeyword),
+    );
+    if (!mounted || input == null) return;
+    final ok = await _healthService.setKeyword(input);
+    if (!mounted) return;
+    final saved = await _healthService.loadKeyword();
+    if (!mounted) return;
+    setState(() => _healthKeyword = saved);
+    if (!ok) {
+      AppSnack.show(context, '保存失败：关键词没写进去', kind: SnackKind.error);
+      return;
+    }
+    AppSnack.show(context, '检查关键词已保存：「$saved」');
+  }
+
+  // ==================== 导出规则（X 批） ====================
+
+  /// ⋮ →「导出规则」：全部规则 `toJson()` 数组写 JSON 文件 → 系统分享。
+  ///
+  /// 与「导出日志 / 导出备份」同口径：**先写文件再分享**；没有规则时给
+  /// 一句提示，不调分享通道；分享成功不弹提示（系统面板本身就是反馈）。
+  Future<void> _exportRules() async {
+    if (_exporting || _importing || _syncing) return;
+    final rules = _rules ?? await _store.getAll();
+    if (!mounted) return;
+    if (rules.isEmpty) {
+      AppSnack.show(context, '还没有视频规则可导出');
+      return;
+    }
+    setState(() => _exporting = true);
+    try {
+      final path = await writeVideoRuleExportFile(rules, root: widget.exportDir);
+      if (!mounted) return;
+      if (path == null) {
+        AppSnack.show(context, '导出失败：写不了导出文件', kind: SnackKind.error);
+        return;
+      }
+      final result = await ShareService.shareFile(
+        path: path,
+        mimeType: 'application/json',
+        subject: 'amoTV 视频规则',
+      );
+      if (!mounted) return;
+      if (!result.ok) {
+        AppSnack.show(context, result.message, kind: SnackKind.error);
+      }
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
   }
 
   // ==================== 编辑 JSON（V 批） ====================
@@ -719,10 +846,11 @@ class _VideoRulePageState extends State<VideoRulePage> {
           PopupMenuButton<String>(
             key: const ValueKey('video-rule-menu'),
             tooltip: '更多',
-            enabled: !_importing && !_syncing && !_checkingAll,
+            enabled: !_importing && !_syncing && !_checkingAll && !_exporting,
             onSelected: (value) {
               if (value == 'index') unawaited(_updateFromIndex());
               if (value == 'check_all') unawaited(_checkAllRules());
+              if (value == 'export') unawaited(_exportRules());
             },
             itemBuilder: (_) => const [
               PopupMenuItem(
@@ -732,6 +860,10 @@ class _VideoRulePageState extends State<VideoRulePage> {
               PopupMenuItem(
                 value: 'check_all',
                 child: Text('检查全部规则'),
+              ),
+              PopupMenuItem(
+                value: 'export',
+                child: Text('导出规则'),
               ),
             ],
           ),
@@ -1027,6 +1159,21 @@ class _VideoRulePageState extends State<VideoRulePage> {
             '清空地址后不再联网。',
             key: const ValueKey('video-rule-auto-sync-hint'),
             style: kTypeBodyS.copyWith(color: kInkGray50),
+          ),
+          // 检查用的关键词（X 批）：点一下改，保存即记住
+          InkWell(
+            key: const ValueKey('video-rule-health-keyword'),
+            onTap: (_importing || _syncing || _checkingAll)
+                ? null
+                : () => unawaited(_editHealthKeyword()),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 2),
+              child: Text(
+                '检查关键词：「$_healthKeyword」（点此修改）',
+                key: const ValueKey('video-rule-health-keyword-text'),
+                style: kTypeBodyS.copyWith(color: kInkGray50),
+              ),
+            ),
           ),
           if (_syncing) ...[
             const SizedBox(height: kSpace4),
@@ -1450,6 +1597,71 @@ class _RuleEditDialogState extends State<_RuleEditDialog> {
         FilledButton(
           key: const ValueKey('video-rule-edit-save'),
           onPressed: _save,
+          child: const Text('保存'),
+        ),
+      ],
+    );
+  }
+}
+
+/// 「检查用的关键词」输入框（X 批）。
+///
+/// 为什么单独一个 StatefulWidget：与 `_IndexUrlDialog` 同一条理由 ——
+/// `TextEditingController` 必须活到弹层退场动画结束，不能在外面提前 dispose。
+class _HealthKeywordDialog extends StatefulWidget {
+  /// 预填的当前关键词。
+  final String initial;
+
+  const _HealthKeywordDialog({required this.initial});
+
+  @override
+  State<_HealthKeywordDialog> createState() => _HealthKeywordDialogState();
+}
+
+class _HealthKeywordDialogState extends State<_HealthKeywordDialog> {
+  late final TextEditingController _controller =
+      TextEditingController(text: widget.initial);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('检查用的关键词'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '检查规则时用这个关键词搜一次（默认 test）。某些站搜不到 test，'
+            '可以换成站点上常见的词。留空恢复默认。',
+            style: kTypeBodyS.copyWith(color: kInkGray50),
+          ),
+          const SizedBox(height: kSpace12),
+          TextField(
+            key: const ValueKey('video-rule-health-keyword-input'),
+            controller: _controller,
+            autofocus: true,
+            decoration: const InputDecoration(
+              hintText: kVideoRuleHealthDefaultKeyword,
+              isDense: true,
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          key: const ValueKey('video-rule-health-keyword-cancel'),
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const ValueKey('video-rule-health-keyword-save'),
+          onPressed: () => Navigator.of(context).pop(_controller.text),
           child: const Text('保存'),
         ),
       ],
