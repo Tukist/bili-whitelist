@@ -15,8 +15,10 @@
 ///
 /// ## 纯函数（可单测，不碰通道）
 /// [parseRuleStreamResponse] 是「原生返回 map → RuleStream」的唯一实现；
-/// [ruleStreamErrorCode] 是错误码映射的唯一实现；
-/// [guessRuleStreamKind] 在原生没给 kind 时按 URL 扩展名兜底。
+/// [parseRuleStreamCandidates] / [selectRuleStreamCandidate] 负责候选解析
+/// （url 去重）与按 `play.prefer` 选流（Y 批）；[ruleStreamErrorCode] 是错误码
+/// 映射的唯一实现；[guessRuleStreamKind] / [resolveRuleStreamKind] 在原生没给
+/// kind 时按 URL 扩展名兜底。
 library;
 
 import 'dart:async';
@@ -108,21 +110,22 @@ String guessRuleStreamKind(String url) {
   return '';
 }
 
-/// 原生 `sniff` 的返回 map → [RuleStream]。
-///
-/// 返回不是 Map / 没有 `url` → `notFound`（页面打开了但没抓到流，与
-/// 「站点打不开」是两回事）。`kind` 不认识时按 URL 兜底，再不行当
+/// 嗅探命中的一条候选流（原生 `candidates` 里的一项）。
+class RuleStreamCandidate {
+  final String url;
+
+  /// `hls` / `progressive` / `hlsLocal`（已归一：不认识的原生值按 URL 兜底）。
+  final String kind;
+
+  const RuleStreamCandidate({required this.url, required this.kind});
+
+  @override
+  String toString() => 'RuleStreamCandidate($kind, $url)';
+}
+
+/// 单个候选的 kind 归一：原生认识的直接用，否则按 URL 兜底，再不行当
 /// `progressive`（交给 ExoPlayer 的单文件解析器，比猜 HLS 更可能直接播）。
-RuleStream parseRuleStreamResponse(
-  Object? raw, {
-  Map<String, String> headers = const {},
-}) {
-  if (raw is! Map) return RuleStream.failure('notFound');
-  final url = raw['url'];
-  if (url is! String || url.trim().isEmpty) {
-    return RuleStream.failure('notFound');
-  }
-  final nativeKind = raw['kind'];
+String resolveRuleStreamKind(String url, Object? nativeKind) {
   var kind = '';
   if (nativeKind is String) {
     final k = nativeKind.trim();
@@ -130,7 +133,86 @@ RuleStream parseRuleStreamResponse(
   }
   if (kind.isEmpty) kind = guessRuleStreamKind(url);
   if (kind.isEmpty) kind = 'progressive';
-  return RuleStream(url: url.trim(), kind: kind, headers: headers);
+  return kind;
+}
+
+/// 原生 `sniff` 的返回 map → 候选列表（按 url 去重保序）。
+///
+/// 两种格式都认：
+/// - 新格式 `{candidates: [{url, kind}], url, kind?}`：取 `candidates`；
+/// - 旧格式 `{url, kind?}`（无 `candidates`）：把顶层 `url/kind` 当唯一候选。
+///
+/// 顶层 `url` 即使在新格式里也补进候选（按 url 去重，已在候选里的不重复）；
+/// 空串 / 非 Map 项跳过。没有可用候选返回空列表。
+List<RuleStreamCandidate> parseRuleStreamCandidates(Object? raw) {
+  if (raw is! Map) return const [];
+  final out = <RuleStreamCandidate>[];
+  final seen = <String>{};
+  void add(Object? rawUrl, Object? rawKind) {
+    if (rawUrl is! String) return;
+    final url = rawUrl.trim();
+    if (url.isEmpty) return;
+    if (!seen.add(url)) return;
+    out.add(RuleStreamCandidate(url: url, kind: resolveRuleStreamKind(url, rawKind)));
+  }
+
+  final rawCandidates = raw['candidates'];
+  if (rawCandidates is List) {
+    for (final item in rawCandidates) {
+      if (item is! Map) continue;
+      add(item['url'], item['kind']);
+    }
+  }
+  add(raw['url'], raw['kind']);
+  return out;
+}
+
+/// 纯函数：按 `play.prefer` 顺序从候选里挑一条。
+///
+/// 匹配口径：
+/// - `hls` → 候选 `kind == 'hls'`；
+/// - `mp4` / `progressive` → 候选 `kind == 'progressive'`；
+/// - `hlsLocal`（或 `hlslocal`）→ 候选 `kind == 'hlsLocal'`；
+/// - prefer 为空 / 一项都匹配不上 → 第一条候选；候选为空 → null。
+///
+/// 大小写不敏感（`normalizeVideoRule` 已经把 prefer 归一，这里再兜一层）。
+RuleStreamCandidate? selectRuleStreamCandidate(
+  List<RuleStreamCandidate> candidates,
+  List<String> prefer,
+) {
+  if (candidates.isEmpty) return null;
+  for (final raw in prefer) {
+    final token = raw.trim().toLowerCase();
+    String? wanted;
+    if (token == 'hls') {
+      wanted = 'hls';
+    } else if (token == 'mp4' || token == 'progressive') {
+      wanted = 'progressive';
+    } else if (token == 'hlslocal') {
+      wanted = 'hlsLocal';
+    }
+    if (wanted == null) continue;
+    for (final candidate in candidates) {
+      if (candidate.kind == wanted) return candidate;
+    }
+  }
+  return candidates.first;
+}
+
+/// 原生 `sniff` 的返回 map → [RuleStream]（按 [prefer] 选流）。
+///
+/// 返回不是 Map / 没有任何可用候选 → `notFound`（页面打开了但没抓到流，与
+/// 「站点打不开」是两回事）。候选先按 url 去重，再按 [prefer] 顺序挑；
+/// [prefer] 为空 / 都不匹配时取第一条候选。`kind` 不认识时按 URL 兜底。
+RuleStream parseRuleStreamResponse(
+  Object? raw, {
+  Map<String, String> headers = const {},
+  List<String> prefer = const [],
+}) {
+  final candidates = parseRuleStreamCandidates(raw);
+  if (candidates.isEmpty) return RuleStream.failure('notFound');
+  final picked = selectRuleStreamCandidate(candidates, prefer)!;
+  return RuleStream(url: picked.url, kind: picked.kind, headers: headers);
 }
 
 /// 规则里的 UA / Referer → 原生请求头表（空值不传，键名 `userAgent` / `referer`）。
@@ -149,6 +231,9 @@ class RuleStreamResolver {
   ///
   /// [timeoutMs] 会 clamp 到 1000–60000（与原生一致）；Dart 侧再额外多等
   /// 2 秒作为「原生没回调」的兜底，避免 WebView 卡死时调用方永远 await。
+  ///
+  /// 规则的 `play.prefer` 原样传给原生（原生收集多个候选后回调），回来后再由
+  /// [parseRuleStreamResponse] 按同一份 prefer 选流（Y 批）。
   Future<RuleStream> resolve({
     required VideoRule rule,
     required String episodeUrl,
@@ -157,6 +242,7 @@ class RuleStreamResolver {
     final target = episodeUrl.trim();
     if (target.isEmpty) return RuleStream.failure('notFound');
     final headers = ruleStreamHeaders(rule);
+    final prefer = rule.play.prefer;
     final timeout = timeoutMs.clamp(1000, 60000);
     try {
       final raw = await _channel
@@ -164,9 +250,10 @@ class RuleStreamResolver {
             'url': target,
             'headers': headers,
             'timeoutMs': timeout,
+            'prefer': prefer,
           })
           .timeout(Duration(milliseconds: timeout + 2000));
-      return parseRuleStreamResponse(raw, headers: headers);
+      return parseRuleStreamResponse(raw, headers: headers, prefer: prefer);
     } on TimeoutException {
       return RuleStream.failure('timeout');
     } on PlatformException catch (e) {

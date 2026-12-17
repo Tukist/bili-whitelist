@@ -270,4 +270,118 @@ void main() {
     expect(parseRuleStreamResponse({}).error, 'notFound');
     expect(parseRuleStreamResponse('junk').error, 'notFound');
   });
+
+  // ==================== Y 批：多候选 + play.prefer 选流 ====================
+
+  test('新格式 candidates：按 prefer 选 hls（即使 mp4 排在前）', () {
+    final raw = {
+      'candidates': [
+        {'url': 'https://cdn.example/v.mp4', 'kind': 'progressive'},
+        {'url': 'https://cdn.example/v.m3u8', 'kind': 'hls'},
+      ],
+      'url': 'https://cdn.example/v.mp4',
+      'kind': 'progressive',
+    };
+    final hlsFirst = parseRuleStreamResponse(raw, prefer: ['hls', 'mp4']);
+    expect(hlsFirst.url, 'https://cdn.example/v.m3u8');
+    expect(hlsFirst.kind, 'hls');
+    expect(hlsFirst.isHls, isTrue);
+
+    final mp4First = parseRuleStreamResponse(raw, prefer: ['mp4', 'hls']);
+    expect(mp4First.url, 'https://cdn.example/v.mp4');
+    expect(mp4First.kind, 'progressive');
+
+    // prefer 为空 → 第一条候选
+    final none = parseRuleStreamResponse(raw);
+    expect(none.url, 'https://cdn.example/v.mp4');
+    // 都不匹配 → 回退第一条
+    final miss = parseRuleStreamResponse(raw, prefer: ['hlsLocal']);
+    expect(miss.url, 'https://cdn.example/v.mp4');
+  });
+
+  test('旧格式（无 candidates）仍能解析，prefer 不影响唯一候选', () {
+    final raw = {'url': 'https://cdn.example/legacy.m3u8', 'kind': 'hls'};
+    expect(parseRuleStreamResponse(raw).url, 'https://cdn.example/legacy.m3u8');
+    final preferred = parseRuleStreamResponse(raw, prefer: ['mp4', 'hls']);
+    expect(preferred.url, 'https://cdn.example/legacy.m3u8');
+    expect(preferred.kind, 'hls');
+  });
+
+  test('候选按 url 去重保序；顶层旧 url 不会重复', () {
+    final raw = {
+      'candidates': [
+        {'url': 'https://a.example/1.mp4', 'kind': 'progressive'},
+        {'url': ' https://a.example/1.mp4 ', 'kind': 'progressive'},
+        {'url': 'https://a.example/2.m3u8', 'kind': 'hls'},
+        {'url': 'https://a.example/2.m3u8', 'kind': 'hls'},
+      ],
+      'url': 'https://a.example/1.mp4',
+      'kind': 'progressive',
+    };
+    final candidates = parseRuleStreamCandidates(raw);
+    expect(candidates.map((c) => c.url).toList(), [
+      'https://a.example/1.mp4',
+      'https://a.example/2.m3u8',
+    ]);
+    final picked = parseRuleStreamResponse(raw, prefer: ['hls']);
+    expect(picked.url, 'https://a.example/2.m3u8');
+  });
+
+  test('候选 kind 不认识时按 URL 兜底；只有 candidates 没有顶层 url 也能解析', () {
+    final raw = {
+      'candidates': [
+        {'url': 'https://a.example/x.mp4', 'kind': 'weird'},
+        {'url': 'https://a.example/y.m3u8'},
+      ],
+    };
+    final candidates = parseRuleStreamCandidates(raw);
+    expect(candidates[0].kind, 'progressive');
+    expect(candidates[1].kind, 'hls');
+    expect(parseRuleStreamResponse(raw, prefer: ['hls']).kind, 'hls');
+    expect(parseRuleStreamResponse({'candidates': []}).error, 'notFound');
+    expect(parseRuleStreamResponse({'candidates': 'x'}).error, 'notFound');
+  });
+
+  test('selectRuleStreamCandidate：prefer 顺序 / mp4 等价 progressive / hlsLocal', () {
+    const candidates = [
+      RuleStreamCandidate(url: 'p', kind: 'progressive'),
+      RuleStreamCandidate(url: 'l', kind: 'hlsLocal'),
+      RuleStreamCandidate(url: 'h', kind: 'hls'),
+    ];
+    expect(selectRuleStreamCandidate(candidates, ['hls', 'mp4'])?.url, 'h');
+    expect(selectRuleStreamCandidate(candidates, ['mp4'])?.url, 'p');
+    expect(selectRuleStreamCandidate(candidates, ['progressive'])?.url, 'p');
+    expect(selectRuleStreamCandidate(candidates, ['hlsLocal'])?.url, 'l');
+    expect(selectRuleStreamCandidate(candidates, const [])?.url, 'p');
+    expect(selectRuleStreamCandidate(candidates, ['HLs'])?.url, 'h');
+    expect(selectRuleStreamCandidate(const [], ['hls']), isNull);
+
+    expect(resolveRuleStreamKind('https://a/x.mp4', 'weird'), 'progressive');
+    expect(resolveRuleStreamKind('https://a/x.m3u8', null), 'hls');
+    expect(resolveRuleStreamKind('https://a/x', null), 'progressive');
+  });
+
+  test('resolve 把 rule.play.prefer 原样传给原生，回来也按它选', () async {
+    responder = (call) async => {
+          'candidates': [
+            {'url': 'https://cdn.example/a.mp4', 'kind': 'progressive'},
+            {'url': 'https://cdn.example/a.m3u8', 'kind': 'hls'},
+          ],
+        };
+    final rule = parseVideoRule({
+      'name': '测试源',
+      'baseUrl': 'https://demo.example/',
+      'play': {
+        'prefer': ['mp4', 'hls'],
+      },
+    });
+    final stream = await RuleStreamResolver().resolve(
+      rule: rule,
+      episodeUrl: 'https://demo.example/play/15',
+      timeoutMs: 5000,
+    );
+    final args = calls.last.arguments as Map;
+    expect(args['prefer'], ['mp4', 'hls']);
+    expect(stream.url, 'https://cdn.example/a.mp4', reason: 'prefer 传下去也按它选');
+  });
 }

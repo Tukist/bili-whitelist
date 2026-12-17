@@ -1,8 +1,11 @@
 // 视频详情 / 选集页（N2）：线路 chips / 切线路 / 规则失效与网络错误分开 /
 // 点集嗅探失败给可读提示 / 360dp 不溢出。
+import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:bili_whitelist_app/models/external_stream.dart';
 import 'package:bili_whitelist_app/models/video_rule.dart';
@@ -86,6 +89,9 @@ class _FakeQueue extends RuleDownloadQueue {
   bool running = false;
   int cancelCalls = 0;
 
+  /// Y 批：retryFailed 调用计数钩子。
+  void Function()? onRetryFailed;
+
   /// 每次 enqueueBatch 的入参。
   final List<
       ({
@@ -113,6 +119,12 @@ class _FakeQueue extends RuleDownloadQueue {
   @override
   void cancel() {
     cancelCalls++;
+  }
+
+  @override
+  Future<RuleDownloadQueueSummary> retryFailed() async {
+    onRetryFailed?.call();
+    return const RuleDownloadQueueSummary(total: 1, succeeded: 1);
   }
 
   @override
@@ -419,6 +431,158 @@ void main() {
       expect(queue.listeners, isEmpty, reason: 'dispose 时摘掉监听');
       queue.push(const RuleDownloadQueueSnapshot());
       await tester.pump();
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('队列结束有失败集：SnackBar 给「重试失败的 M 集」，点了走 retryFailed',
+        (tester) async {
+      final queue = _FakeQueue();
+      var retryCalls = 0;
+      queue.onRetryFailed = () => retryCalls++;
+      final service = VideoRuleService(fetcher: _fetcher());
+      await _pump(tester, service: service, downloadQueue: queue);
+
+      queue.push(const RuleDownloadQueueSnapshot(
+        isRunning: true,
+        ruleId: 'rule_1',
+        workTitle: '测试番剧',
+        total: 2,
+        doneCount: 1,
+        currentPosition: 2,
+        currentIndex: 1,
+        currentName: '第2集',
+      ));
+      await tester.pump();
+      queue.push(const RuleDownloadQueueSnapshot(
+        ruleId: 'rule_1',
+        workTitle: '测试番剧',
+        total: 2,
+        doneCount: 2,
+        succeeded: 1,
+        failed: 1,
+      ));
+      await tester.pump();
+
+      expect(find.text('重试失败的 1 集'), findsOneWidget);
+      // 等 SnackBar 滑入动画结束再点，否则命中的是还没落到可点位置的按钮
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(find.text('重试失败的 1 集'));
+      await tester.pump();
+      expect(retryCalls, 1);
+    });
+  });
+
+  // ==================== Y 批：队列持久化提示 ====================
+
+  group('下载队列持久化提示（Y 批）', () {
+    String pendingRawFor(
+      VideoRule rule, {
+      String? ruleIdOverride,
+      String workTitle = '测试番剧',
+    }) {
+      return jsonEncode({
+        'ruleId': ruleIdOverride ?? rule.id,
+        'ruleName': rule.name,
+        'workTitle': workTitle,
+        'episodes': [
+          {'name': '第1集', 'url': 'http://127.0.0.1:8080/play/1'},
+          {'name': '第2集', 'url': 'http://127.0.0.1:8080/play/2'},
+        ],
+        'remaining': [1],
+        'doneCount': 1,
+        'failed': [
+          {
+            'episodeUrl': 'http://127.0.0.1:8080/play/1',
+            'name': '第1集',
+            'message': '服务器返回 HTTP 404',
+          },
+        ],
+        'updatedAt': '2026-12-17T10:00:00.000',
+      });
+    }
+
+    testWidgets('有 pending 时顶部 banner；不自动跑；点「继续下载」才入队',
+        (tester) async {
+      final rule = _rule();
+      SharedPreferences.setMockInitialValues({
+        RuleDownloadQueue.pendingStorageKey: pendingRawFor(rule),
+      });
+      final queue = _FakeQueue();
+      final service = VideoRuleService(
+        fetcher: _fetcher(),
+        resolver: RuleStreamResolver(
+          channel: const MethodChannel('bili_whitelist/rule_stream'),
+        ),
+      );
+      await _pump(tester, service: service, downloadQueue: queue, narrow: true);
+      await tester.pump();
+
+      expect(find.byKey(const ValueKey('rule-pending-banner')), findsOneWidget);
+      expect(find.text('上次下载中断：还剩 1 集（失败 1 集）'), findsOneWidget);
+      expect(queue.batches, isEmpty, reason: '进页面不自动恢复');
+      expect(queue.running, isFalse);
+      expect(tester.takeException(), isNull, reason: '360dp 不溢出');
+
+      await tester.tap(find.byKey(const ValueKey('rule-pending-resume')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(queue.batches, hasLength(1));
+      final batch = queue.batches.single;
+      expect(batch.rule.id, rule.id);
+      expect(batch.workTitle, '测试番剧');
+      expect(batch.selectedIndices, [0, 1], reason: '未跑到的 + 失败的（去重）');
+      expect(batch.episodes.map((e) => e.url).toList(), [
+        'http://127.0.0.1:8080/play/1',
+        'http://127.0.0.1:8080/play/2',
+      ]);
+      expect(find.byKey(const ValueKey('rule-pending-banner')), findsNothing);
+    });
+
+    testWidgets('点「忽略」：隐藏 banner 并删 pending key', (tester) async {
+      final rule = _rule();
+      SharedPreferences.setMockInitialValues({
+        RuleDownloadQueue.pendingStorageKey: pendingRawFor(rule),
+      });
+      final queue = _FakeQueue();
+      final service = VideoRuleService(fetcher: _fetcher());
+      await _pump(tester, service: service, downloadQueue: queue);
+      await tester.pump();
+      expect(find.byKey(const ValueKey('rule-pending-banner')), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('rule-pending-dismiss')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(find.byKey(const ValueKey('rule-pending-banner')), findsNothing);
+      expect(queue.batches, isEmpty);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(RuleDownloadQueue.pendingStorageKey), isNull);
+    });
+
+    testWidgets('pending 的 ruleId 不匹配 / 损坏数据：不显示 banner、不崩',
+        (tester) async {
+      final rule = _rule();
+      SharedPreferences.setMockInitialValues({
+        RuleDownloadQueue.pendingStorageKey:
+            pendingRawFor(rule, ruleIdOverride: 'rule_other'),
+      });
+      final queue = _FakeQueue();
+      await _pump(tester,
+          service: VideoRuleService(fetcher: _fetcher()), downloadQueue: queue);
+      await tester.pump();
+      expect(find.byKey(const ValueKey('rule-pending-banner')), findsNothing);
+      expect(tester.takeException(), isNull);
+
+      SharedPreferences.setMockInitialValues({
+        RuleDownloadQueue.pendingStorageKey: '{broken',
+      });
+      final queue2 = _FakeQueue();
+      await _pump(tester,
+          service: VideoRuleService(fetcher: _fetcher()),
+          downloadQueue: queue2);
+      await tester.pump();
+      expect(find.byKey(const ValueKey('rule-pending-banner')), findsNothing);
       expect(tester.takeException(), isNull);
     });
   });

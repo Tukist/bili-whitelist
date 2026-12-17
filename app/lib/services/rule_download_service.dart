@@ -25,8 +25,18 @@
 /// 阻塞后续、可 [RuleDownloadQueue.cancel]；嗅探函数由调用方注入（单测给假
 /// 实现），队列本身不 new 嗅探器。状态用 [RuleDownloadQueueSnapshot] 广播。
 ///
+/// ## 队列持久化 + 失败重试（Y 批）
+/// - 每集跑完（成功 / 跳过 / 失败）把进度写进 shared_preferences 单 key
+///   [RuleDownloadQueue.pendingStorageKey]（`rule_download_queue:pending`），
+///   不在字节回调里写；队列正常结束 / 取消后删 key，只有 App 被杀才会留下。
+/// - 进详情页只读 pending 挂「上次下载中断」banner，**不自动恢复**；
+///   [RuleDownloadQueue.resumePending] 由用户点「继续下载」才跑。
+/// - 队列结束有失败集时页面给「重试失败的 M 集」，
+///   [RuleDownloadQueue.retryFailed] 只重跑上一批失败的那些集。
+///
 /// ## 纯函数（可单测，不碰网络 / 文件）
-/// [ruleCacheEpisodeKey] / [parseHlsPlaylist] / [rewriteM3u8Local]。
+/// [ruleCacheEpisodeKey] / [parseHlsPlaylist] / [rewriteM3u8Local] /
+/// [parseRuleDownloadPending]。
 library;
 
 import 'dart:async';
@@ -1181,15 +1191,224 @@ class RuleDownloadQueueSummary {
       'ok=$succeeded, skip=$skipped, fail=$failed, total=$total)';
 }
 
-/// 规则源批量下载队列（X 批）。
+/// 规则的稳定 id（与 `downloadEpisode` / 队列里的口径一致：空 id 由 name 派生）。
+String ruleDownloadRuleId(VideoRule rule) => rule.id.trim().isNotEmpty
+    ? rule.id.trim()
+    : videoRuleIdFor(rule.name);
+
+/// 一条失败集的记录（队列持久化 / 重试提示用）。
+class RuleDownloadFailure {
+  /// 该集播放页地址。
+  final String episodeUrl;
+
+  /// 该集名字。
+  final String name;
+
+  /// 失败原因（一句中文；嗅探失败给 `嗅探失败：<分类>`，下载失败给服务层原因）。
+  final String message;
+
+  const RuleDownloadFailure({
+    required this.episodeUrl,
+    required this.name,
+    required this.message,
+  });
+
+  factory RuleDownloadFailure.fromJson(Map<String, dynamic> json) {
+    String str(Object? v) => v is String ? v : '';
+    return RuleDownloadFailure(
+      episodeUrl: str(json['episodeUrl']),
+      name: str(json['name']),
+      message: str(json['message']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'episodeUrl': episodeUrl,
+        'name': name,
+        'message': message,
+      };
+}
+
+/// 未完成批次的持久化快照（shared_preferences 单 key
+/// [RuleDownloadQueue.pendingStorageKey]）。
+///
+/// 字段口径：
+/// - [episodes]：入队时的整条线路集列表（每项 `{name, url}`）；
+/// - [remaining]：还没跑到的集在 [episodes] 里的**下标**（0 起）；
+/// - [doneCount]：本次已处理完的集数（成功 + 跳过 + 失败）；
+/// - [failed]：已经失败过的集（地址 / 名字 / 原因）；
+/// - [updatedAt]：最后一次进度更新时间。
+///
+/// 何时写 / 何时删由 [RuleDownloadQueue] 负责：每集跑完写一次，队列正常结束
+/// 或取消时删除；只有 App 被杀才会留在 prefs 里，下次进详情页提示「继续下载」。
+class RuleDownloadPending {
+  final String ruleId;
+  final String ruleName;
+  final String workTitle;
+  final List<RuleEpisodeRef> episodes;
+  final List<int> remaining;
+  final int doneCount;
+  final List<RuleDownloadFailure> failed;
+  final DateTime updatedAt;
+
+  const RuleDownloadPending({
+    required this.ruleId,
+    required this.ruleName,
+    required this.workTitle,
+    required this.episodes,
+    required this.remaining,
+    required this.doneCount,
+    required this.failed,
+    required this.updatedAt,
+  });
+
+  /// 是不是一份可恢复的记录（缺 id / 没有集 / 剩余与失败都为空 → 丢弃）。
+  bool get isValid =>
+      ruleId.trim().isNotEmpty &&
+      episodes.isNotEmpty &&
+      (remaining.isNotEmpty || failed.isNotEmpty);
+
+  /// 还剩多少集没跑到。
+  int get remainingCount => remaining.length;
+
+  /// 已经失败多少集。
+  int get failedCount => failed.length;
+
+  /// 「继续下载」要重跑的集下标：没跑到的 + 失败的（按集地址找回下标），
+  /// 去重升序。
+  List<int> get resumeIndices {
+    final out = <int>{};
+    for (final i in remaining) {
+      if (i >= 0 && i < episodes.length) out.add(i);
+    }
+    for (final failure in failed) {
+      final url = failure.episodeUrl.trim();
+      if (url.isEmpty) continue;
+      for (var i = 0; i < episodes.length; i++) {
+        if (episodes[i].url.trim() == url) {
+          out.add(i);
+          break;
+        }
+      }
+    }
+    final list = out.toList()..sort();
+    return list;
+  }
+
+  factory RuleDownloadPending.fromJson(Map<String, dynamic> json) {
+    String str(Object? v) => v is String ? v : '';
+    int intOf(Object? v, [int fallback = 0]) {
+      if (v is num) return v.toInt();
+      if (v is String) return int.tryParse(v.trim()) ?? fallback;
+      return fallback;
+    }
+
+    final rawEpisodes = json['episodes'];
+    final episodes = <RuleEpisodeRef>[];
+    if (rawEpisodes is List) {
+      for (final item in rawEpisodes) {
+        if (item is! Map) continue;
+        final name = str(item['name']);
+        final url = str(item['url']);
+        if (url.trim().isEmpty) continue;
+        episodes.add(RuleEpisodeRef(name: name, url: url));
+      }
+    }
+    final rawRemaining = json['remaining'];
+    final remaining = <int>[];
+    if (rawRemaining is List) {
+      for (final item in rawRemaining) {
+        int index;
+        if (item is Map) {
+          // 容错：也认「{name,url} 形式」的 remaining（按集地址找回下标）
+          final url = str(item['url']).trim();
+          index = url.isEmpty
+              ? -1
+              : episodes.indexWhere((e) => e.url.trim() == url);
+        } else {
+          index = intOf(item, -1);
+        }
+        if (index < 0 || index >= episodes.length) continue;
+        if (!remaining.contains(index)) remaining.add(index);
+      }
+    }
+    final rawFailed = json['failed'];
+    final failed = <RuleDownloadFailure>[];
+    if (rawFailed is List) {
+      for (final item in rawFailed) {
+        if (item is! Map) continue;
+        final map = {for (final e in item.entries) e.key.toString(): e.value};
+        final failure = RuleDownloadFailure.fromJson(map);
+        if (failure.episodeUrl.trim().isEmpty) continue;
+        failed.add(failure);
+      }
+    }
+    final updatedRaw = json['updatedAt'];
+    final DateTime updatedAt;
+    if (updatedRaw is num) {
+      updatedAt = DateTime.fromMillisecondsSinceEpoch(updatedRaw.toInt());
+    } else {
+      updatedAt = DateTime.tryParse(str(updatedRaw)) ??
+          DateTime.fromMillisecondsSinceEpoch(0);
+    }
+    return RuleDownloadPending(
+      ruleId: str(json['ruleId']),
+      ruleName: str(json['ruleName']),
+      workTitle: str(json['workTitle']),
+      episodes: episodes,
+      remaining: remaining,
+      doneCount: intOf(json['doneCount']),
+      failed: failed,
+      updatedAt: updatedAt,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'ruleId': ruleId,
+        'ruleName': ruleName,
+        'workTitle': workTitle,
+        'episodes': [
+          for (final episode in episodes)
+            {'name': episode.name, 'url': episode.url},
+        ],
+        'remaining': remaining,
+        'doneCount': doneCount,
+        'failed': [for (final failure in failed) failure.toJson()],
+        'updatedAt': updatedAt.toIso8601String(),
+      };
+}
+
+/// 解析 `rule_download_queue:pending` 的原始串（纯函数；坏数据 / 类型不对回 null）。
+///
+/// [ruleId] 非空时还要求记录里的 ruleId 与它一致（别的规则的记录不能恢复）。
+/// 不合法时返回 null 而不是抛异常 —— 这条 key 可能是旧版本 / 手工改坏的。
+RuleDownloadPending? parseRuleDownloadPending(String? raw, {String? ruleId}) {
+  if (raw == null || raw.trim().isEmpty) return null;
+  try {
+    final decoded = jsonDecode(raw);
+    if (decoded is! Map) return null;
+    final map = {for (final e in decoded.entries) e.key.toString(): e.value};
+    final pending = RuleDownloadPending.fromJson(map);
+    if (!pending.isValid) return null;
+    final wanted = (ruleId ?? '').trim();
+    if (wanted.isNotEmpty && pending.ruleId.trim() != wanted) return null;
+    return pending;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// 规则源批量下载队列（X 批；Y 批加持久化 / 恢复 / 失败重试）。
 ///
 /// - **全局单例** [RuleDownloadQueue.instance]：入队后不绑定页面 State，
 ///   离开详情页仍继续下；页面只挂监听读 [snapshot]。
 /// - **串行**：一集一集来（嗅探 → 下载 → 下一集），不并发抢带宽；
 /// - **已下载跳过**：按 `ruleDownloadEntryId(ruleId, episodeUrl)` 对比索引；
-/// - **单集失败不阻塞后续**：失败计数 +1 继续下一集；
+/// - **单集失败不阻塞后续**：失败计数 +1 + 记下失败集（地址 / 名字 / 原因），
+///   继续下一集；
 /// - [cancel]：给当前集传 `isCancelled`（下载服务自己清理 `.tmp`），剩下的集
-///   直接不处理（它们本来也还没建临时文件）。
+///   直接不处理（它们本来也还没建临时文件）；
+/// - **进度持久化**：每集跑完写 [pendingStorageKey]、结束时删掉（见文件头）；
 /// - **永不抛**：嗅探 / 下载的异常都折成失败计数（下载服务本身也不抛）。
 class RuleDownloadQueue {
   RuleDownloadQueue({
@@ -1203,6 +1422,9 @@ class RuleDownloadQueue {
   /// 全局单例（详情页直接用；测试注入自己的实例）。
   static final RuleDownloadQueue instance = RuleDownloadQueue();
 
+  /// 中断批次的持久化 key（shared_preferences 单 key；**不进 Gist**）。
+  static const String pendingStorageKey = 'rule_download_queue:pending';
+
   final RuleDownloadService _downloads;
   final RuleStreamSniffFn _sniff;
   final void Function(RuleDownloadQueueSnapshot)? _onChanged;
@@ -1213,6 +1435,22 @@ class RuleDownloadQueue {
   bool _busy = false;
   bool _cancelRequested = false;
   RuleEpisodeRef? _current;
+
+  // 当前批次（排队时记下，结束后仍保留给 retryFailed 用）
+  VideoRule? _batchRule;
+  List<RuleEpisodeRef> _batchEpisodes = const [];
+  String _batchRuleName = '';
+  String _batchWorkTitle = '';
+
+  /// 本批还没跑到的集下标（每跑完一集移掉一个）。
+  final List<int> _pendingRemaining = [];
+
+  /// 本批失败记录与对应下标。
+  final List<RuleDownloadFailure> _batchFailed = [];
+  final List<int> _batchFailedIndices = [];
+
+  /// 上一批（最近结束的那批）的失败集下标（[retryFailed] 读它）。
+  List<int> _lastFailedIndices = const [];
 
   // 内部可变的进度字段（每次变化 [_publish] 成不可变快照）
   String _ruleId = '';
@@ -1286,9 +1524,7 @@ class RuleDownloadQueue {
       selectedIndices: selectedIndices,
     );
     if (picked.isEmpty) return const RuleDownloadQueueSummary();
-    final ruleId = rule.id.trim().isNotEmpty
-        ? rule.id.trim()
-        : videoRuleIdFor(rule.name);
+    final ruleId = ruleDownloadRuleId(rule);
     final title = (workTitle ?? '').trim().isNotEmpty
         ? workTitle!.trim()
         : (rule.name.trim().isEmpty ? ruleId : rule.name.trim());
@@ -1308,10 +1544,23 @@ class RuleDownloadQueue {
     _currentName = '';
     _received = 0;
     _totalBytes = null;
+    // 记下这批的上下文（持久化 + retryFailed 都要用）
+    _batchRule = rule;
+    _batchEpisodes = List<RuleEpisodeRef>.unmodifiable(episodes);
+    _batchRuleName = rule.name.trim().isEmpty ? ruleId : rule.name.trim();
+    _batchWorkTitle = title;
+    _pendingRemaining
+      ..clear()
+      ..addAll(picked);
+    _batchFailed.clear();
+    _batchFailedIndices.clear();
+    _lastFailedIndices = const [];
     _publish();
 
     var cancelled = false;
     try {
+      // 开跑就落一份 pending：App 在第一集跑完前被杀也能恢复
+      await _savePending();
       // 已下载的跳过：读一次索引（后面每集成功都往本地集合里加，不再重读）
       final existing = <String>{};
       try {
@@ -1332,7 +1581,9 @@ class RuleDownloadQueue {
         if (existing.contains(entryId)) {
           _skipped++;
           _done++;
+          _pendingRemaining.remove(index);
           _publish();
+          await _savePending();
           continue;
         }
         _current = episode;
@@ -1357,7 +1608,15 @@ class RuleDownloadQueue {
           // 嗅探失败：这一集算失败，下一集照常继续
           _failed++;
           _done++;
+          _pendingRemaining.remove(index);
+          _batchFailed.add(RuleDownloadFailure(
+            episodeUrl: episode.url,
+            name: episode.name,
+            message: '嗅探失败：${stream.error ?? '未知'}',
+          ));
+          _batchFailedIndices.add(index);
           _publish();
+          await _savePending();
           continue;
         }
         RuleDownloadResult result;
@@ -1385,6 +1644,9 @@ class RuleDownloadQueue {
           _succeeded++;
           _done++;
           existing.add(entryId);
+          _pendingRemaining.remove(index);
+          _publish();
+          await _savePending();
         } else if (result.cancelled) {
           cancelled = true;
           break;
@@ -1392,8 +1654,18 @@ class RuleDownloadQueue {
           // 下载失败：不阻塞后续集
           _failed++;
           _done++;
+          _pendingRemaining.remove(index);
+          _batchFailed.add(RuleDownloadFailure(
+            episodeUrl: episode.url,
+            name: episode.name,
+            message: (result.error ?? '').trim().isEmpty
+                ? '下载失败'
+                : result.error!,
+          ));
+          _batchFailedIndices.add(index);
+          _publish();
+          await _savePending();
         }
-        _publish();
       }
     } finally {
       _busy = false;
@@ -1404,7 +1676,10 @@ class RuleDownloadQueue {
       _currentName = '';
       _received = 0;
       _totalBytes = null;
+      // 这一批的失败集留给「重试失败的 M 集」；队列结束（跑完 / 取消）删 pending
+      _lastFailedIndices = List<int>.unmodifiable(_batchFailedIndices);
       _publish();
+      await _clearPending();
     }
     return RuleDownloadQueueSummary(
       cancelled: cancelled,
@@ -1412,6 +1687,90 @@ class RuleDownloadQueue {
       succeeded: _succeeded,
       skipped: _skipped,
       failed: _failed,
+    );
+  }
+
+  // ==================== 持久化 / 恢复 / 重试（Y 批） ====================
+
+  /// 读取上次中断留下的 pending（[ruleId] 给定时必须匹配）。
+  ///
+  /// **只读不跑**：恢复与否由页面 / 调用方决定。坏数据 / 读失败 → null。
+  Future<RuleDownloadPending?> loadPending(String ruleId) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return parseRuleDownloadPending(
+        prefs.getString(pendingStorageKey),
+        ruleId: ruleId,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// 删掉 pending（页面「忽略」/ 放弃恢复时用）；失败静默。
+  Future<void> clearPending() => _clearPending();
+
+  Future<void> _clearPending() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(pendingStorageKey);
+    } catch (_) {
+      // 清理失败静默
+    }
+  }
+
+  Future<void> _savePending() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final pending = RuleDownloadPending(
+        ruleId: _ruleId,
+        ruleName: _batchRuleName,
+        workTitle: _workTitle,
+        episodes: _batchEpisodes,
+        remaining: List<int>.of(_pendingRemaining),
+        doneCount: _done,
+        failed: List<RuleDownloadFailure>.of(_batchFailed),
+        updatedAt: DateTime.now(),
+      );
+      await prefs.setString(pendingStorageKey, jsonEncode(pending.toJson()));
+    } catch (_) {
+      // 写失败静默：不影响下载主流程
+    }
+  }
+
+  /// 「继续下载」：读回 pending，把没跑到的 + 失败的集重新排进队列。
+  ///
+  /// 没有 pending / 规则不匹配 / 没有要跑的集 → 返回空汇总；队列在跑 →
+  /// 返回 `busy: true`（不打断当前这批）。
+  Future<RuleDownloadQueueSummary> resumePending(VideoRule rule) async {
+    if (_busy) return const RuleDownloadQueueSummary(busy: true);
+    final pending = await loadPending(ruleDownloadRuleId(rule));
+    if (pending == null) return const RuleDownloadQueueSummary();
+    final indices = pending.resumeIndices;
+    if (indices.isEmpty) return const RuleDownloadQueueSummary();
+    return enqueueBatch(
+      rule: rule,
+      episodes: pending.episodes,
+      selectedIndices: indices,
+      workTitle: pending.workTitle,
+    );
+  }
+
+  /// 重试上一批失败的集（队列结束时 SnackBar 的「重试失败的 M 集」）。
+  ///
+  /// 没有失败集 / 队列在跑 → 返回空汇总（在跑则 `busy: true`）。
+  Future<RuleDownloadQueueSummary> retryFailed() async {
+    if (_busy) return const RuleDownloadQueueSummary(busy: true);
+    final rule = _batchRule;
+    final indices = _lastFailedIndices;
+    if (rule == null || _batchEpisodes.isEmpty || indices.isEmpty) {
+      return const RuleDownloadQueueSummary();
+    }
+    return enqueueBatch(
+      rule: rule,
+      episodes: _batchEpisodes,
+      selectedIndices: indices,
+      workTitle: _batchWorkTitle,
     );
   }
 

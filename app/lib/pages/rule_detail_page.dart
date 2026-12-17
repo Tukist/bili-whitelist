@@ -15,6 +15,12 @@
 /// 「下载选中的 N 集」一次排进 [RuleDownloadQueue]。队列是服务层单例
 /// （[RuleDownloadQueue.instance]），入队后离开页面仍继续下；页面只挂监听，
 /// dispose 时摘掉，销毁后不会再 setState。选择模式下点集 = 切换勾选、不播放。
+///
+/// ## 队列持久化提示 + 失败重试（Y 批）
+/// 进页面读一次 `rule_download_queue:pending`（只读，**不自动恢复**）：
+/// 记录存在且 ruleId 匹配时顶部挂 banner「上次下载中断：还剩 N 集（失败 M 集）」+
+/// 「继续下载」/「忽略」。队列结束时若有失败集，SnackBar 给「重试失败的 M 集」
+/// （[RuleDownloadQueue.retryFailed]）。
 library;
 
 import 'dart:async';
@@ -112,6 +118,9 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
   /// 队列最新状态快照（监听回调里更新）。
   RuleDownloadQueueSnapshot _queueSnapshot = const RuleDownloadQueueSnapshot();
 
+  /// 上次中断留下的下载进度（Y 批；null = 没有 / 已忽略 / 已点继续）。
+  RuleDownloadPending? _pending;
+
   VideoRuleService get _service => widget.service ?? VideoRuleService();
 
   String get _title {
@@ -127,6 +136,7 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
     _queue.addListener(_onQueueChanged);
     _queueSnapshot = _queue.snapshot;
     unawaited(_load());
+    unawaited(_loadPending());
   }
 
   @override
@@ -136,9 +146,46 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
     super.dispose();
   }
 
+  /// 只读一次 pending 挂 banner（**不自动恢复**：开跑会耗流量 / 起 WebView）。
+  Future<void> _loadPending() async {
+    final pending = await _queue.loadPending(ruleDownloadRuleId(widget.rule));
+    if (!mounted || pending == null) return;
+    setState(() => _pending = pending);
+  }
+
+  /// 「继续下载」：把 pending 里没跑到的 + 失败的集重新排队。
+  Future<void> _resumePending() async {
+    if (_pending == null) return;
+    setState(() => _pending = null);
+    final summary = await _queue.resumePending(widget.rule);
+    if (!mounted) return;
+    if (summary.busy) {
+      AppSnack.show(context, '队列正在下载中，请稍候');
+    }
+  }
+
+  /// 「忽略」：删掉 pending key，不再提示。
+  Future<void> _dismissPending() async {
+    setState(() => _pending = null);
+    await _queue.clearPending();
+  }
+
   void _onQueueChanged(RuleDownloadQueueSnapshot snapshot) {
     if (!mounted) return;
+    final wasRunning = _queueSnapshot.isRunning;
     setState(() => _queueSnapshot = snapshot);
+    if (wasRunning && !snapshot.isRunning && snapshot.failed > 0) {
+      final m = snapshot.failed;
+      AppSnack.show(
+        context,
+        '下载结束：$m 集失败',
+        kind: SnackKind.error,
+        action: SnackBarAction(
+          label: '重试失败的 $m 集',
+          onPressed: () => unawaited(_queue.retryFailed()),
+        ),
+      );
+    }
   }
 
   Future<void> _load() async {
@@ -298,6 +345,8 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
     setState(() {
       _selecting = false;
       _selected.clear();
+      // 新批次开跑会覆盖 pending key，旧的中断提示作废
+      _pending = null;
     });
     unawaited(_queue.enqueueBatch(
       rule: rule,
@@ -346,7 +395,65 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
                 ),
               ],
       ),
-      body: _body(context),
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (_pending != null) _pendingBanner(context),
+          Expanded(child: _body(context)),
+        ],
+      ),
+    );
+  }
+
+  /// 顶部「上次下载中断」banner（Y 批）：还剩 N 集（失败 M 集）+ 继续下载 / 忽略。
+  ///
+  /// 只在进页面读到匹配的 pending 时出现；点「继续下载」才真正开跑（不自动恢复）。
+  Widget _pendingBanner(BuildContext context) {
+    final theme = Theme.of(context);
+    final pending = _pending!;
+    final label = '上次下载中断：还剩 ${pending.remainingCount} 集'
+        '（失败 ${pending.failedCount} 集）';
+    return Container(
+      key: const ValueKey('rule-pending-banner'),
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surfaceContainerHighest,
+        border: Border(
+          bottom: BorderSide(color: theme.dividerColor.withValues(alpha: 0.4)),
+        ),
+      ),
+      padding: const EdgeInsets.fromLTRB(kPagePadH, kSpace8, kSpace8, kSpace8),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              key: const ValueKey('rule-pending-text'),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: kTypeBodyS.copyWith(color: kInkGray70),
+            ),
+          ),
+          TextButton(
+            key: const ValueKey('rule-pending-dismiss'),
+            onPressed: () => unawaited(_dismissPending()),
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              minimumSize: const Size(48, 32),
+            ),
+            child: const Text('忽略'),
+          ),
+          FilledButton(
+            key: const ValueKey('rule-pending-resume'),
+            onPressed: () => unawaited(_resumePending()),
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              minimumSize: const Size(48, 32),
+            ),
+            child: const Text('继续下载'),
+          ),
+        ],
+      ),
     );
   }
 

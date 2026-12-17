@@ -2,6 +2,7 @@ package com.biliwhitelist.bili_whitelist_app
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -191,5 +192,76 @@ class RuleStreamSniffTest {
         assertNull(findHeader(emptyMap(), "userAgent"))
         assertNull(findHeader(mapOf("userAgent" to "   "), "userAgent"))
         assertNull(findHeader(mapOf("Origin" to "https://o"), "referer"))
+    }
+
+    // ------------------------------------------------------------------
+    // Y 批：多候选收集（addSniffCandidate / sniffCollectWindowMs / buildSniffPayload）
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `候选按 url 去重保序`() {
+        val a = addSniffCandidate(emptyList(), "https://cdn.example/a.mp4", SniffKind.PROGRESSIVE)
+        val ab = addSniffCandidate(a, "https://cdn.example/b.m3u8", SniffKind.HLS)
+        // 同地址再来一次（页面与播放器各请求一次是常态）不新增
+        val dup = addSniffCandidate(ab, "https://cdn.example/a.mp4", SniffKind.PROGRESSIVE)
+        assertEquals(listOf("https://cdn.example/a.mp4", "https://cdn.example/b.m3u8"), dup.map { it.url })
+        assertEquals(listOf(SniffKind.PROGRESSIVE, SniffKind.HLS), dup.map { it.kind })
+        // trim 后相同也算重复
+        val trimmed = addSniffCandidate(dup, "  https://cdn.example/b.m3u8  ", SniffKind.HLS)
+        assertEquals(2, trimmed.size)
+    }
+
+    @Test
+    fun `空地址空 kind 被忽略且候选封顶`() {
+        val base = emptyList<SniffCandidate>()
+        assertTrue(addSniffCandidate(base, null, SniffKind.HLS).isEmpty())
+        assertTrue(addSniffCandidate(base, "   ", SniffKind.HLS).isEmpty())
+        assertTrue(addSniffCandidate(base, "https://cdn.example/a.m3u8", null).isEmpty())
+        var list = emptyList<SniffCandidate>()
+        for (i in 0 until kMaxSniffCandidates + 3) {
+            list = addSniffCandidate(list, "https://cdn.example/$i.m3u8", SniffKind.HLS)
+        }
+        assertEquals(kMaxSniffCandidates, list.size)
+        assertEquals("https://cdn.example/0.m3u8", list.first().url)
+    }
+
+    @Test
+    fun `收集窗口计入总 timeout 不叠加`() {
+        // 首次命中时还没超时：窗口就是 collectMs
+        assertEquals(800L, sniffCollectWindowMs(800L, 0L, 15_000L))
+        // 快超时了：窗口被剩余总超时压短
+        assertEquals(500L, sniffCollectWindowMs(800L, 14_500L, 15_000L))
+        assertEquals(800L, sniffCollectWindowMs(800L, 14_200L, 15_000L))
+        // 总超时已到 / 已超：不再等
+        assertEquals(0L, sniffCollectWindowMs(800L, 15_000L, 15_000L))
+        assertEquals(0L, sniffCollectWindowMs(800L, 20_000L, 15_000L))
+        // collectMs=0 回到「命中即返回」
+        assertEquals(0L, sniffCollectWindowMs(0L, 0L, 15_000L))
+    }
+
+    @Test
+    fun `载荷保留旧 url kind 并带 candidates 列表`() {
+        val candidates = listOf(
+            SniffCandidate("https://cdn.example/a.mp4", SniffKind.PROGRESSIVE),
+            SniffCandidate("https://cdn.example/a.m3u8", SniffKind.HLS),
+        )
+        val payload = buildSniffPayload(candidates, "video/mp4")
+        assertEquals("https://cdn.example/a.mp4", payload["url"])
+        assertEquals("progressive", payload["kind"])
+        assertEquals("video/mp4", payload["contentType"])
+        @Suppress("UNCHECKED_CAST")
+        val list = payload["candidates"] as List<Map<String, String>>
+        assertEquals(2, list.size)
+        assertEquals("https://cdn.example/a.mp4", list[0]["url"])
+        assertEquals("progressive", list[0]["kind"])
+        assertEquals("https://cdn.example/a.m3u8", list[1]["url"])
+        assertEquals("hls", list[1]["kind"])
+
+        // 空候选 / 空 contentType 不出现在载荷里
+        val empty = buildSniffPayload(emptyList(), "  ")
+        assertTrue((empty["candidates"] as List<*>).isEmpty())
+        assertTrue(!empty.containsKey("url"))
+        assertTrue(!empty.containsKey("kind"))
+        assertTrue(!empty.containsKey("contentType"))
     }
 }

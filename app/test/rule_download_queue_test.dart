@@ -8,6 +8,7 @@
 //
 // 用假 Dio adapter（不发真实网络）+ 临时目录作 rootDir + 注入假嗅探函数。
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -158,6 +159,12 @@ void main() {
             contentType: 'video/mp4',
           ),
       };
+
+  /// 直接读 prefs 里的 pending 原始串（null = key 不存在）。
+  Future<String?> pendingRaw() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(RuleDownloadQueue.pendingStorageKey);
+  }
 
   test('串行下载：按入队顺序一集一集下，嗅探不并发，状态与进度齐全', () async {
     final adapter = _FakeAdapter(progressiveRoutes([0, 1, 2]));
@@ -508,5 +515,242 @@ void main() {
     );
     expect(empty.total, 0);
     expect(queue.isRunning, isFalse);
+  });
+
+  // ==================== Y 批：持久化 + 恢复 + 失败重试 ====================
+
+  group('队列持久化 + 失败重试（Y 批）', () {
+    test('每集完成后写 pending（remaining 递减 / doneCount 递增），全部完成删 key',
+        () async {
+      final adapter = _FakeAdapter(progressiveRoutes([0, 1, 2]));
+      final sniffer = _Sniffer();
+      final observed = <String?>[];
+      Future<RuleStream> sniff(VideoRule rule, String episodeUrl) async {
+        // 下一集开嗅前，上一集应该已经把 pending 写好了（每集完成写一次）
+        observed.add(await pendingRaw());
+        return sniffer.call(rule, episodeUrl);
+      }
+
+      final queue = RuleDownloadQueue(downloads: service(adapter), sniff: sniff);
+      final summary = await queue.enqueueBatch(
+        rule: _rule(),
+        episodes: [_ep(0), _ep(1), _ep(2)],
+        startIndex: 0,
+        endIndex: 3,
+        workTitle: '测试番剧',
+      );
+      expect(summary.succeeded, 3);
+      expect(observed, hasLength(3));
+
+      // 第 1 集开嗅前：开跑就落了 pending（remaining = [0,1,2]，done 0）
+      var pending = parseRuleDownloadPending(observed[0]!);
+      expect(pending, isNotNull);
+      expect(pending!.ruleId, 'rule_test');
+      expect(pending.ruleName, '测试源');
+      expect(pending.workTitle, '测试番剧');
+      expect(pending.episodes.map((e) => e.url).toList(),
+          [_ep(0).url, _ep(1).url, _ep(2).url]);
+      expect(pending.remaining, [0, 1, 2]);
+      expect(pending.doneCount, 0);
+      expect(pending.failed, isEmpty);
+
+      // 第 2 集开嗅前：第 1 集完成 → remaining = [1,2]，done 1
+      pending = parseRuleDownloadPending(observed[1]!);
+      expect(pending!.remaining, [1, 2]);
+      expect(pending.doneCount, 1);
+
+      // 第 3 集开嗅前：remaining = [2]，done 2
+      pending = parseRuleDownloadPending(observed[2]!);
+      expect(pending!.remaining, [2]);
+      expect(pending.doneCount, 2);
+
+      // 落盘的 JSON 字段齐全
+      final raw = jsonDecode(observed[2]!) as Map<String, dynamic>;
+      expect(
+        raw.keys,
+        containsAll([
+          'ruleId',
+          'ruleName',
+          'workTitle',
+          'episodes',
+          'remaining',
+          'doneCount',
+          'failed',
+          'updatedAt',
+        ]),
+      );
+
+      // 全部完成 → 删 key
+      expect(await pendingRaw(), isNull);
+    });
+
+    test('失败集记录（url/name/message）；retryFailed 只重跑失败集', () async {
+      final routes = progressiveRoutes([0, 3]);
+      final adapter = _FakeAdapter(routes);
+      final failUrls = {_ep(2).url};
+      final sniffer = _Sniffer(failUrls: failUrls);
+      final downloads = service(adapter);
+      RuleDownloadPending? duringRun;
+      Future<RuleStream> sniff(VideoRule rule, String episodeUrl) async {
+        final pending = parseRuleDownloadPending(await pendingRaw());
+        if (pending != null) duringRun = pending;
+        return sniffer.call(rule, episodeUrl);
+      }
+
+      final queue = RuleDownloadQueue(downloads: downloads, sniff: sniff);
+      final summary = await queue.enqueueBatch(
+        rule: _rule(),
+        episodes: [_ep(0), _ep(1), _ep(2), _ep(3)],
+        startIndex: 0,
+        endIndex: 4,
+        workTitle: '测试番剧',
+      );
+      expect(summary.failed, 2);
+      expect(summary.succeeded, 2);
+
+      // 第 4 集开嗅前：前 3 集都处理完 → remaining [3]，done 3，失败两条
+      final pending = duringRun!;
+      expect(pending.remaining, [3]);
+      expect(pending.doneCount, 3);
+      expect(pending.failed.map((f) => f.name).toList(), ['第2集', '第3集']);
+      expect(pending.failed.map((f) => f.episodeUrl).toList(),
+          [_ep(1).url, _ep(2).url]);
+      expect(pending.failed[0].message, contains('404'));
+      expect(pending.failed[1].message, contains('嗅探失败'));
+
+      // 队列正常结束（含失败）也删 key
+      expect(await pendingRaw(), isNull);
+
+      // retryFailed：补上第 2 集路由 + 嗅探恢复后，只重跑失败的两集
+      routes['/media/ep1.mp4'] = _Route(
+        bytes: List<int>.filled(120, 2),
+        contentType: 'video/mp4',
+      );
+      routes['/media/ep2.mp4'] = _Route(
+        bytes: List<int>.filled(130, 3),
+        contentType: 'video/mp4',
+      );
+      failUrls.clear();
+      sniffer.urls.clear();
+      adapter.requestedPaths.clear();
+      final retry = await queue.retryFailed();
+      expect(retry.total, 2);
+      expect(retry.succeeded, 2);
+      expect(retry.failed, 0);
+      expect(sniffer.urls, [_ep(1).url, _ep(2).url]);
+      expect(adapter.requestedPaths, ['/media/ep1.mp4', '/media/ep2.mp4']);
+
+      // 重试成功后没有失败集 → 再调是空操作
+      final again = await queue.retryFailed();
+      expect(again.total, 0);
+      expect(again.busy, isFalse);
+    });
+
+    test('恢复：loadPending 只读不跑；resumePending 重跑未完成 + 失败的；ruleId 不匹配忽略',
+        () async {
+      final raw = jsonEncode({
+        'ruleId': 'rule_test',
+        'ruleName': '测试源',
+        'workTitle': '测试番剧',
+        'episodes': [
+          {'name': '第1集', 'url': _ep(0).url},
+          {'name': '第2集', 'url': _ep(1).url},
+          {'name': '第3集', 'url': _ep(2).url},
+        ],
+        'remaining': [2],
+        'doneCount': 2,
+        'failed': [
+          {
+            'episodeUrl': _ep(1).url,
+            'name': '第2集',
+            'message': '服务器返回 HTTP 404',
+          },
+        ],
+        'updatedAt': '2026-12-17T10:00:00.000',
+      });
+      SharedPreferences.setMockInitialValues({
+        RuleDownloadQueue.pendingStorageKey: raw,
+      });
+      final adapter = _FakeAdapter(progressiveRoutes([1, 2]));
+      final sniffer = _Sniffer();
+      final queue =
+          RuleDownloadQueue(downloads: service(adapter), sniff: sniffer.call);
+
+      // 读 pending 不会自动开跑（页面也只在用户点「继续下载」时才调 resumePending）
+      final pending = await queue.loadPending('rule_test');
+      expect(pending, isNotNull);
+      expect(pending!.remainingCount, 1);
+      expect(pending.failedCount, 1);
+      expect(pending.resumeIndices, [1, 2], reason: '没跑到的 [2] + 失败的 [1]');
+      expect(sniffer.urls, isEmpty);
+      expect(queue.isRunning, isFalse);
+      expect(await queue.loadPending('rule_other'), isNull, reason: 'ruleId 不匹配');
+
+      final summary = await queue.resumePending(_rule());
+      expect(summary.total, 2);
+      expect(summary.succeeded, 2);
+      expect(summary.failed, 0);
+      expect(sniffer.urls, [_ep(1).url, _ep(2).url]);
+      expect(await pendingRaw(), isNull, reason: '恢复跑完删 key');
+    });
+
+    test('损坏的 pending 数据不崩：解析返回 null，队列照常可用', () async {
+      expect(parseRuleDownloadPending(null), isNull);
+      expect(parseRuleDownloadPending(''), isNull);
+      expect(parseRuleDownloadPending('   '), isNull);
+      expect(parseRuleDownloadPending('{broken'), isNull);
+      expect(parseRuleDownloadPending('[]'), isNull);
+      expect(parseRuleDownloadPending('"text"'), isNull);
+      expect(parseRuleDownloadPending('123'), isNull);
+      expect(
+        parseRuleDownloadPending(jsonEncode({
+          'ruleId': 123,
+          'episodes': 'not-a-list',
+          'remaining': {'a': 1},
+          'failed': 'x',
+          'doneCount': 'many',
+          'updatedAt': 42,
+        })),
+        isNull,
+        reason: '类型全错也不能抛',
+      );
+      // remaining 越界 / 重复会被过滤；剩不下任何集且无失败 → 无效
+      expect(
+        parseRuleDownloadPending(jsonEncode({
+          'ruleId': 'rule_test',
+          'episodes': [
+            {'name': '第1集', 'url': 'http://example.test/play/0'},
+          ],
+          'remaining': [9, -1, 0, 0],
+          'failed': [],
+        }))?.remaining,
+        [0],
+      );
+      expect(
+        parseRuleDownloadPending(jsonEncode({
+          'ruleId': 'rule_test',
+          'episodes': [
+            {'name': '第1集', 'url': 'http://example.test/play/0'},
+          ],
+          'remaining': [],
+          'failed': [],
+        })),
+        isNull,
+      );
+
+      SharedPreferences.setMockInitialValues({
+        RuleDownloadQueue.pendingStorageKey: '{broken',
+      });
+      final queue = RuleDownloadQueue(
+        downloads: service(_FakeAdapter({})),
+        sniff: _Sniffer().call,
+      );
+      expect(await queue.loadPending('rule_test'), isNull);
+      final summary = await queue.resumePending(_rule());
+      expect(summary.total, 0);
+      expect(queue.isRunning, isFalse);
+      await queue.clearPending();
+      expect(await pendingRaw(), isNull);
+    });
   });
 }

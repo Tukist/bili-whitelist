@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -31,6 +32,21 @@ private const val kIdleDestroyMs = 60_000L
 
 /** 页面加载后轮询 `<video src>` 的间隔。 */
 private const val kPollIntervalMs = 500L
+
+/**
+ * 首次命中后继续收集其它候选的窗口（毫秒，Y 批）。
+ *
+ * 规则可以写 `play.prefer: ["hls","mp4"]`；只抓第一个命中时，页面先请求的
+ * 往往是 mp4、稍后才发 m3u8，prefer 根本用不上。等一个短窗口再回去，让
+ * Dart 侧按偏好挑；窗口**计入总 timeout**（不叠加，见 [sniffCollectWindowMs]）。
+ */
+private const val kDefaultCollectMs = 800L
+
+/** `collectMs` 入参上限（用户传太大也不能把一次嗅探拖太久）。 */
+private const val kMaxCollectMs = 3_000L
+
+/** 一次嗅探最多收集多少条候选（去重后的上限，防止页面反复请求撑爆载荷）。 */
+internal const val kMaxSniffCandidates = 12
 
 private const val kDesktopUA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -90,14 +106,68 @@ internal fun sniffKindFor(url: String?, contentType: String? = null): SniffKind?
     return null
 }
 
+/** 一条嗅探候选（`candidates` 数组里的一项）。 */
+internal data class SniffCandidate(val url: String, val kind: SniffKind)
+
+/**
+ * 纯函数：把一条命中并入候选列表（按 url 去重、保序、封顶 [kMaxSniffCandidates]）。
+ *
+ * 去重按 **trim 后的完整 URL**（同一个地址被页面和播放器各请求一次是常态，
+ * 见 DEV_CONTEXT 坑 25）；空地址 / 空 kind / 重复 / 已满时原样返回入参。
+ */
+internal fun addSniffCandidate(
+    candidates: List<SniffCandidate>,
+    url: String?,
+    kind: SniffKind?,
+): List<SniffCandidate> {
+    if (url.isNullOrBlank() || kind == null) return candidates
+    val trimmed = url.trim()
+    if (candidates.any { it.url == trimmed }) return candidates
+    if (candidates.size >= kMaxSniffCandidates) return candidates
+    return candidates + SniffCandidate(trimmed, kind)
+}
+
+/**
+ * 纯函数：首次命中后的收集窗口（毫秒）。
+ *
+ * `collectMs` 计入总 timeout（`timeoutMs`），**不叠加**：已经过了 [elapsedMs]
+ * 时窗口最多只剩 `timeoutMs - elapsedMs`；已经超时返回 0（调用方应立即收尾）。
+ */
+internal fun sniffCollectWindowMs(collectMs: Long, elapsedMs: Long, timeoutMs: Long): Long {
+    if (collectMs <= 0L) return 0L
+    val remaining = timeoutMs - elapsedMs
+    if (remaining <= 0L) return 0L
+    return if (collectMs > remaining) remaining else collectMs
+}
+
+/**
+ * 纯函数：回给 Dart 的载荷。
+ *
+ * 新字段 `candidates` = `[{url, kind}]`；**保留旧的 `url` / `kind` 做兼容**
+ * （取第一个候选）。`contentType` 非空才带。
+ */
+internal fun buildSniffPayload(
+    candidates: List<SniffCandidate>,
+    contentType: String? = null,
+): Map<String, Any> {
+    val out = mutableMapOf<String, Any>()
+    out["candidates"] = candidates.map { mapOf("url" to it.url, "kind" to it.kind.wire) }
+    val first = candidates.firstOrNull()
+    if (first != null) {
+        out["url"] = first.url
+        out["kind"] = first.kind.wire
+    }
+    if (!contentType.isNullOrBlank()) out["contentType"] = contentType
+    return out
+}
+
 /**
  * 纯函数：解 `WebView.evaluateJavascript` 的回调值。
  *
  * 回调是 JSON 编码的字符串（`"https://…"`）或字面量 `null`；个别内核 / 测试
  * 直接给裸串，所以这里对「不以引号包裹」的输入原样返回。解析失败返回 null，
  * **不抛异常**（一条坏脚本不该让整个嗅探结束）。
- */
-internal fun extractVideoUrlFromJsResult(raw: String?): String? {
+ */internal fun extractVideoUrlFromJsResult(raw: String?): String? {
     val url = unquoteJsString(raw)?.trim() ?: return null
     if (url.isEmpty()) return null
     val lower = url.lowercase()
@@ -185,10 +255,13 @@ internal fun findHeader(headers: Map<String, String>, vararg names: String): Str
  * 的结构写一个自包含插件：框架 API（`WebView` + `WebViewClient`），不新增依赖。
  *
  * ## 接口
- * - `sniff(url, headers, timeoutMs)` → `{url, kind: 'hls'|'progressive'|'hlsLocal',
- *   contentType?}`；失败回 `BAD_URL` / `TIMEOUT` / `NETWORK` / `NOT_FOUND` /
- *   `CANCELLED`（Dart 侧 `rule_stream_resolver.dart` 折成
+ * - `sniff(url, headers, timeoutMs, collectMs?)` → `{candidates: [{url, kind}],
+ *   url, kind, contentType?}`；失败回 `BAD_URL` / `TIMEOUT` / `NETWORK` /
+ *   `NOT_FOUND` / `CANCELLED`（Dart 侧 `rule_stream_resolver.dart` 折成
  *   `timeout / cancelled / notFound / network`，永不抛到 UI）。
+ *   **Y 批**：首次命中后不立刻返回，再等 `collectMs`（默认 800ms，可传参，
+ *   clamp 0–3000）收集其它候选；窗口计入 `timeoutMs` 不叠加。「超时」时若
+ *   已有候选则回候选（不是 TIMEOUT）。`url` / `kind` 保留为第一个候选（兼容旧 Dart）。
  * - `cancel()`：取消当前嗅探（旧调用回 `CANCELLED`）。
  * - `dispose()`：取消 + 立即销毁 WebView（引擎/页面退出时用）。
  *
@@ -232,11 +305,19 @@ class RuleStreamSnifferPlugin(private val context: Context) {
     private class SniffSession(
         val result: MethodChannel.Result,
         val webView: WebView,
+        val startedAtMs: Long,
+        val timeoutMs: Long,
+        val collectMs: Long,
     ) {
         /** 只允许 settle 一次（请求拦截 / DOM 轮询 / 超时 / 取消会竞争）。 */
         val done = AtomicBoolean(false)
         var timeoutTask: Runnable? = null
         var pollTask: Runnable? = null
+        var finishTask: Runnable? = null
+
+        /** 已命中的候选（只在主线程读写；按 url 去重）。 */
+        val candidates = mutableListOf<SniffCandidate>()
+        var firstContentType: String? = null
     }
 
     fun register(engine: FlutterEngine) {
@@ -270,6 +351,8 @@ class RuleStreamSnifferPlugin(private val context: Context) {
         val headers = parseStreamHeaders(call.argument<Any>("headers"))
         val timeoutMs = (call.argument<Number>("timeoutMs")?.toLong() ?: kDefaultTimeoutMs)
             .coerceIn(1_000L, 60_000L)
+        val collectMs = (call.argument<Number>("collectMs")?.toLong() ?: kDefaultCollectMs)
+            .coerceIn(0L, kMaxCollectMs)
         val h = handler
         if (h == null) {
             result.error("NO_CONTEXT", "插件尚未绑定引擎", null)
@@ -278,7 +361,7 @@ class RuleStreamSnifferPlugin(private val context: Context) {
         // 单实例串行：旧请求先取消（旧调用方拿到 CANCELLED）
         cancelActive()
         val view = obtainWebView(context)
-        val s = SniffSession(result, view)
+        val s = SniffSession(result, view, SystemClock.uptimeMillis(), timeoutMs, collectMs)
         session = s
         cancelIdleDestroy()
 
@@ -293,7 +376,7 @@ class RuleStreamSnifferPlugin(private val context: Context) {
                 val requestUrl = request?.url?.toString()
                 val kind = sniffKindFor(requestUrl)
                 if (requestUrl != null && kind != null) {
-                    h.post { finishSuccess(s, requestUrl, kind, null) }
+                    h.post { onCandidate(s, requestUrl, kind, null) }
                 }
                 return null
             }
@@ -320,7 +403,10 @@ class RuleStreamSnifferPlugin(private val context: Context) {
                             "desc=${error?.description}",
                     )
                     h.post {
-                        finishError(s, "NETWORK", error?.description?.toString() ?: "页面加载失败")
+                        // 已经抓到候选就别因为主文档报错丢掉它们（收集窗口内页面可能被掐）
+                        if (s.candidates.isEmpty()) {
+                            finishError(s, "NETWORK", error?.description?.toString() ?: "页面加载失败")
+                        }
                     }
                 }
             }
@@ -334,7 +420,11 @@ class RuleStreamSnifferPlugin(private val context: Context) {
                     val code = errorResponse?.statusCode ?: 0
                     if (code >= 400) {
                         Log.w(TAG, "主文档 HTTP $code url=${request.url}")
-                        h.post { finishError(s, "NETWORK", "播放页返回 HTTP $code") }
+                        h.post {
+                            if (s.candidates.isEmpty()) {
+                                finishError(s, "NETWORK", "播放页返回 HTTP $code")
+                            }
+                        }
                     }
                 }
             }
@@ -353,11 +443,18 @@ class RuleStreamSnifferPlugin(private val context: Context) {
         }
 
         s.timeoutTask = Runnable {
-            finishError(
-                s,
-                "TIMEOUT",
-                "在 ${timeoutMs / 1000} 秒内没有发现可播放的媒体地址",
-            )
+            h.post {
+                if (s.candidates.isNotEmpty()) {
+                    // 收集窗口还没结束但总超时先到：已有候选就用候选收尾（collectMs 计入总 timeout）
+                    finishSuccess(s)
+                } else {
+                    finishError(
+                        s,
+                        "TIMEOUT",
+                        "在 ${timeoutMs / 1000} 秒内没有发现可播放的媒体地址",
+                    )
+                }
+            }
         }.also { h.postDelayed(it, timeoutMs) }
     }
 
@@ -393,7 +490,7 @@ class RuleStreamSnifferPlugin(private val context: Context) {
                     val url = extractVideoUrlFromJsResult(raw)
                     val kind = sniffKindFor(url)
                     if (!url.isNullOrEmpty() && kind != null) {
-                        finishSuccess(s, url, kind, null)
+                        onCandidate(s, url, kind, null)
                     }
                 }
                 if (!s.done.get()) h.postDelayed(this, kPollIntervalMs)
@@ -403,17 +500,49 @@ class RuleStreamSnifferPlugin(private val context: Context) {
         h.postDelayed(task, kPollIntervalMs)
     }
 
-    private fun finishSuccess(
+    /**
+     * 收到一条命中（主线程）：并入候选；**第一条**命中时起收集窗口。
+     *
+     * 窗口长度 = `min(collectMs, timeoutMs - 已过时间)`（[sniffCollectWindowMs]）：
+     * 窗口 0（collectMs=0 或总超时已到）直接收尾，回到旧版「命中即返回」。
+     * 重复 URL 不重置窗口（否则页面反复请求同一地址会把窗口无限续命）。
+     */
+    private fun onCandidate(
         s: SniffSession,
-        url: String,
-        kind: SniffKind,
+        rawUrl: String?,
+        kind: SniffKind?,
         contentType: String?,
     ) {
+        if (s.done.get()) return
+        val next = addSniffCandidate(s.candidates, rawUrl, kind)
+        if (next.size == s.candidates.size) return
+        val first = s.candidates.isEmpty()
+        s.candidates.clear()
+        s.candidates.addAll(next)
+        if (!first) return
+        s.firstContentType = contentType
+        val h = handler
+        if (h == null) {
+            finishSuccess(s)
+            return
+        }
+        val elapsed = SystemClock.uptimeMillis() - s.startedAtMs
+        val window = sniffCollectWindowMs(s.collectMs, elapsed, s.timeoutMs)
+        if (window <= 0L) {
+            finishSuccess(s)
+            return
+        }
+        val task = Runnable { finishSuccess(s) }
+        s.finishTask = task
+        h.postDelayed(task, window)
+    }
+
+    /** 收尾成功：回全部候选（旧字段 `url` / `kind` = 第一个候选）。 */
+    private fun finishSuccess(s: SniffSession) {
         if (!s.done.compareAndSet(false, true)) return
         cleanupTimers(s)
         if (session === s) session = null
-        val payload = mutableMapOf<String, Any>("url" to url, "kind" to kind.wire)
-        if (!contentType.isNullOrBlank()) payload["contentType"] = contentType
+        val payload = buildSniffPayload(s.candidates.toList(), s.firstContentType)
         // 先回 Dart，再停页面：命中之后页面继续跑只会多发请求
         s.result.success(payload)
         stopAndBlank(s.webView)
@@ -444,8 +573,10 @@ class RuleStreamSnifferPlugin(private val context: Context) {
         val h = handler ?: return
         s.timeoutTask?.let { h.removeCallbacks(it) }
         s.pollTask?.let { h.removeCallbacks(it) }
+        s.finishTask?.let { h.removeCallbacks(it) }
         s.timeoutTask = null
         s.pollTask = null
+        s.finishTask = null
     }
 
     private fun obtainWebView(ctx: Context): WebView {
