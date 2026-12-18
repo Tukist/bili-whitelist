@@ -12,6 +12,7 @@
 // onPrepared）+ 假 HTTP（一旦发请求就失败）+ DownloadManager 内存替身 +
 // mock 嗅探通道（`bili_whitelist/rule_stream`）。
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -26,10 +27,13 @@ import 'package:bili_whitelist_app/models/external_stream.dart';
 import 'package:bili_whitelist_app/models/video_rule.dart';
 import 'package:bili_whitelist_app/models/whitelist_video.dart';
 import 'package:bili_whitelist_app/pages/player_page.dart';
+import 'package:bili_whitelist_app/services/dandan_api.dart';
 import 'package:bili_whitelist_app/services/rule_download_service.dart';
 import 'package:bili_whitelist_app/services/rule_stream_resolver.dart';
 import 'package:bili_whitelist_app/services/video_rule_history_store.dart';
 import 'package:bili_whitelist_app/services/video_rule_service.dart';
+import 'package:bili_whitelist_app/widgets/dandan_match_sheet.dart';
+import 'package:bili_whitelist_app/widgets/danmaku_overlay.dart';
 
 const String _kSource = '本地 Mock 源';
 const String _kAltSource = '备用 Mock 源';
@@ -312,6 +316,57 @@ class _FakeManager extends DownloadManager {
   }
 }
 
+/// 假弹弹play 客户端（v2.97.0）：不碰网络 / secure storage。
+class _FakeDandanApi extends DandanApi {
+  _FakeDandanApi({this.configured = true});
+
+  bool configured;
+  final List<String> searched = [];
+  int commentsCalls = 0;
+
+  @override
+  Future<bool> hasCredentials() async => configured;
+
+  @override
+  Future<DandanResult<List<DandanAnime>>> searchEpisodes(String anime) async {
+    searched.add(anime);
+    return const DandanResult.ok([
+      DandanAnime(
+        animeId: 10,
+        animeTitle: _kTitle,
+        typeDescription: 'TV',
+        episodeCount: 1,
+      ),
+    ]);
+  }
+
+  @override
+  Future<DandanResult<List<DandanEpisode>>> fetchBangumiEpisodes(
+    int animeId,
+  ) async =>
+      const DandanResult.ok([
+        DandanEpisode(episodeId: 501, episodeTitle: '第1话', episodeNumber: 1),
+      ]);
+
+  @override
+  Future<DandanResult<List<Danmaku>>> fetchEpisodeComments(
+    int episodeId, {
+    int chConvert = 0,
+  }) async {
+    commentsCalls++;
+    return const DandanResult.ok([
+      Danmaku(
+        timeSec: 1,
+        mode: 1,
+        fontSize: 25,
+        color: 0xFFFFFFFF,
+        text: '外部流弹幕',
+        source: 'DanDanPlay',
+      ),
+    ]);
+  }
+}
+
 void _installPlayer(WidgetTester tester, _PlayerRec rec, {int positionMs = 0}) {
   MockStreamHandlerEventSink? sink;
   tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -430,6 +485,7 @@ void main() {
     ExternalStream? externalStream,
     int positionMs = 0,
     int streamPositionMs = 0,
+    DandanApi? dandanApi,
   }) async {
     final rec = _PlayerRec();
     final sniff = _SniffRec();
@@ -448,6 +504,7 @@ void main() {
             externalStream ?? _stream(index: index, positionMs: streamPositionMs),
         ruleService: ruleService,
         ruleDownloads: downloads,
+        dandanApi: dandanApi,
       ),
     );
     return (tester, rec, sniff, http);
@@ -893,6 +950,80 @@ void main() {
           reason: '本地文件不带防盗链头');
       expect(sniff.calls, 0, reason: '本地播不该调用 RuleStreamResolver');
       expect(http.calls, 0);
+    });
+  });
+
+  // ---- 弹弹play 弹幕源（v2.97.0）：外部流也能手动匹配弹幕 ----
+  group('弹弹play 弹幕匹配（外部流）', () {
+    testWidgets('源面板有「弹幕源：弹弹play 匹配…」入口；未配置凭据点按给提示',
+        (tester) async {
+      final dandan = _FakeDandanApi(configured: false);
+      final (_, rec, _, http) = await mount(tester, dandanApi: dandan);
+      expect(rec.dataSources, hasLength(1));
+
+      await tester.tap(find.byKey(_kSourceButton));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      final entry = find.byKey(const ValueKey('player-ext-dandan-match'));
+      expect(entry, findsOneWidget);
+      expect(find.text('弹幕源：弹弹play 匹配…'), findsOneWidget);
+
+      await tester.ensureVisible(entry);
+      await tester.pump();
+      await tester.tap(entry);
+      for (var i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+
+      expect(find.byType(DandanMatchSheet), findsNothing);
+      expect(
+        find.textContaining('请先在 个人 → 设置 → 弹幕源 填写 AppId / AppSecret'),
+        findsOneWidget,
+      );
+      expect(dandan.searched, isEmpty);
+      expect(dandan.commentsCalls, 0);
+      expect(http.calls, 0, reason: '整个流程不该碰 B 站 HTTP');
+    });
+
+    testWidgets('匹配成功：弹幕写入 _danmaku 并显示，提示 + 记 ext 映射', (tester) async {
+      final dandan = _FakeDandanApi(configured: true);
+      final (_, _, _, http) = await mount(tester, dandanApi: dandan);
+
+      await tester.tap(find.byKey(_kSourceButton));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      final entry = find.byKey(const ValueKey('player-ext-dandan-match'));
+      await tester.ensureVisible(entry);
+      await tester.pump();
+      await tester.tap(entry);
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+
+      // 自动按外部流作品标题搜一次
+      expect(find.byType(DandanMatchSheet), findsOneWidget);
+      expect(dandan.searched, [_kTitle]);
+      await tester.tap(find.byKey(const ValueKey('dandan-anime-0')));
+      for (var i = 0; i < 4; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      await tester.tap(find.byKey(const ValueKey('dandan-episode-0')));
+      for (var i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+
+      expect(dandan.commentsCalls, 1);
+      expect(find.byType(DandanMatchSheet), findsNothing);
+      expect(find.textContaining('已匹配 1 条弹幕（来自弹弹play）'), findsOneWidget);
+      final overlay = tester.widget<DanmakuOverlay>(find.byType(DanmakuOverlay));
+      expect(overlay.danmaku.map((d) => d.text).toList(), ['外部流弹幕']);
+      expect(overlay.danmaku.single.source, 'DanDanPlay');
+
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(kDandanMatchPrefsKey);
+      expect(raw, isNotNull);
+      expect(jsonDecode(raw!), {'ext:$_kEpisode1': 501});
+      expect(http.calls, 0, reason: '弹弹play 走假服务，不发 B 站 HTTP');
     });
   });
 }

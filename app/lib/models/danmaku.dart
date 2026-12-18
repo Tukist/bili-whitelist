@@ -15,6 +15,8 @@
 ///   - 2026-08 后 p 属性新增 rowid 等字段（字段数 ≥ 8），按前几个解析即可
 library;
 
+import 'dart:convert';
+
 /// 单条弹幕。
 class Danmaku {
   /// 弹幕出现时间点（秒，来自 `p` 第一段）。
@@ -33,12 +35,18 @@ class Danmaku {
   /// 弹幕文本（已做 XML 实体反转义）。
   final String text;
 
+  /// 弹幕来源（v2.97.0 起；弹弹play 的 `p` 第 4 段原样保留，如 `BiliBili` /
+  /// `Gamer` / 其它聚合来源）。B 站本地 / 在线弹幕为空串 `''`（按「其它来源」
+  /// 口径处理，默认三个来源开关全开时不过滤）。
+  final String source;
+
   const Danmaku({
     required this.timeSec,
     required this.mode,
     required this.fontSize,
     required this.color,
     required this.text,
+    this.source = '',
   });
 
   /// 是否顶部弹幕（mode 5）。
@@ -189,6 +197,7 @@ List<Danmaku> mergeDuplicateDanmaku(
           fontSize: first.fontSize,
           color: first.color,
           text: '${first.text} x${group.length}',
+          source: first.source,
         ));
       }
       groupStart = i;
@@ -220,6 +229,68 @@ List<Danmaku> parseDanmakuXml(String xml) {
     } on FormatException {
       // 脏行跳过，不影响其余弹幕
     }
+  }
+  list.sort((a, b) => a.timeSec.compareTo(b.timeSec));
+  return list;
+}
+
+/// 弹弹play 弹幕响应的 `p` 字段口径（v2.97.0 按 Kazumi 源码核实）：
+/// Kazumi `lib/modules/danmaku/danmaku_module.dart` 的 `DanmakuEntry.fromJson`
+/// 只读前三/四段：
+/// - `parts[0]`：时间（秒，小数）
+/// - `parts[1]`：模式（1=滚动 / 4=底部 / 5=顶部，与 B 站同义）
+/// - `parts[2]`：颜色（十进制 RGB，无 alpha）
+/// - `parts[3]`：**来源**（字符串，如 `BiliBili` / `Gamer`；Kazumi 的 `toJson`
+///   也把 source 写回第 4 段）
+///
+/// 弹弹play 的 `p` **不带字号档**，这里统一按 B 站普通档 `25`（渲染 17px）
+/// 映射，保证既有的「按源档位」设置口径不变。
+const int kDandanDanmakuFontSize = 25;
+
+/// 解析弹弹play `/api/v2/comment/{episodeId}` 的 JSON 文本 → 弹幕列表。
+///
+/// 结构：`{"comments": [{"cid": 1, "p": "1.5,1,16777215,BiliBili", "m": "文本"}]}`。
+/// - 非法 JSON / 顶层不是 Map / 缺 `comments` → 空列表（视为无弹幕，不抛）
+/// - 单条坏数据（非 Map / `p` 段不足 4 段 / 时间或模式或颜色非数字 / 文本空）
+///   → 跳过该条，不影响其余
+/// - 返回列表按 [Danmaku.timeSec] 升序；[Danmaku.source] 取 `p` 第 4 段
+///   （trim 后原样保留，大小写不折叠）
+List<Danmaku> parseDandanComments(String json) {
+  if (json.trim().isEmpty) return const [];
+  dynamic decoded;
+  try {
+    decoded = jsonDecode(json);
+  } catch (_) {
+    return const [];
+  }
+  if (decoded is! Map) return const [];
+  final comments = decoded['comments'];
+  if (comments is! List) return const [];
+  final list = <Danmaku>[];
+  for (final item in comments) {
+    if (item is! Map) continue;
+    final textRaw = item['m'];
+    final pRaw = item['p'];
+    if (textRaw is! String || pRaw is! String) continue;
+    final text = textRaw.trim();
+    if (text.isEmpty) continue;
+    final parts = pRaw.split(',');
+    // 前四段：时间 / 模式 / 颜色 / 来源（来源缺失按坏数据跳过，Kazumi 同口径）
+    if (parts.length < 4) continue;
+    final time = double.tryParse(parts[0].trim());
+    final mode = int.tryParse(parts[1].trim());
+    final colorRaw = int.tryParse(parts[2].trim());
+    if (time == null || mode == null || colorRaw == null) continue;
+    if (time.isNaN || time.isInfinite) continue;
+    final color = (colorRaw & 0xFFFFFF) | 0xFF000000;
+    list.add(Danmaku(
+      timeSec: time,
+      mode: mode,
+      fontSize: kDandanDanmakuFontSize,
+      color: color,
+      text: text,
+      source: parts[3].trim(),
+    ));
   }
   list.sort((a, b) => a.timeSec.compareTo(b.timeSec));
   return list;

@@ -25,6 +25,7 @@ import '../models/whitelist_video.dart';
 import '../player/bili_dash_player.dart';
 import '../services/bili_history_reporter.dart';
 import '../services/bili_toview_api.dart';
+import '../services/dandan_api.dart';
 import '../services/danmaku_settings_store.dart';
 import '../services/device_media.dart';
 import '../services/float_window_store.dart';
@@ -57,6 +58,7 @@ import '../widgets/charging_badge.dart';
 import '../widgets/comment_list.dart';
 import '../widgets/cover_hero.dart';
 import '../widgets/cover_image.dart';
+import '../widgets/dandan_match_sheet.dart';
 import '../widgets/danmaku_overlay.dart';
 import '../widgets/danmaku_settings_sheet.dart';
 import '../widgets/expandable_text.dart';
@@ -1598,6 +1600,11 @@ class PlayerPage extends StatefulWidget {
   @visibleForTesting
   final RuleDownloadService? ruleDownloads;
 
+  /// 弹弹play 弹幕源客户端（**仅测试注入用**；生产传 null 由 State 自建）。
+  /// 手动匹配（搜索 / 分集 / 拉弹幕）和「上次匹配」自动命中都走它。
+  @visibleForTesting
+  final DandanApi? dandanApi;
+
   const PlayerPage({
     super.key,
     required this.video,
@@ -1612,6 +1619,7 @@ class PlayerPage extends StatefulWidget {
     this.externalStream,
     this.ruleService,
     this.ruleDownloads,
+    this.dandanApi,
   });
 
   @override
@@ -1647,6 +1655,9 @@ class _PlayerPageState extends State<PlayerPage>
   /// 规则源离线下载服务（生产用单例；测试注入替身）。
   late final RuleDownloadService _ruleDownloads =
       widget.ruleDownloads ?? RuleDownloadService.instance;
+
+  /// 弹弹play 弹幕源客户端（v2.97.0；测试注入替身）。
+  late final DandanApi _dandanApi = widget.dandanApi ?? DandanApi();
 
   /// 当前集在「已下载」索引里的条目（null = 没下载）。
   RuleDownloadEntry? _extDownloadEntry;
@@ -2574,11 +2585,15 @@ class _PlayerPageState extends State<PlayerPage>
   /// **始终存原始列表**（同文合并只在渲染侧做，热度曲线也读这里）。
   final Map<int, List<Danmaku>> _danmakuCache = {};
 
-  /// 按给定设置生成渲染层弹幕列表：开启「合并相同弹幕」走
-  /// [mergeDuplicateDanmaku]，否则原样返回（保持老观感且不额外拷贝）。
+  /// 按给定设置生成渲染层弹幕列表（v2.97.0 起先按「弹幕来源」开关过滤，
+  /// 口径照 Kazumi `player_item.dart` 的 `_isDanmakuSourceEnabled`）：
+  /// 三个来源开关全开时不过滤（原样返回，不额外拷贝）；开启「合并相同弹幕」
+  /// 再走 [mergeDuplicateDanmaku]。
   List<Danmaku> _displayDanmakuFor(List<Danmaku> raw, DanmakuSettings s) {
-    if (!s.dedup || raw.isEmpty) return raw;
-    return mergeDuplicateDanmaku(raw);
+    if (raw.isEmpty) return raw;
+    final list = s.filterBySource(raw);
+    if (!s.dedup || list.isEmpty) return list;
+    return mergeDuplicateDanmaku(list);
   }
 
   /// 正在拉取的 cid 集合（v2.61.0+）：弹幕层与热度曲线共用同一份数据，
@@ -4774,6 +4789,17 @@ class _PlayerPageState extends State<PlayerPage>
                   ),
                 ),
                 const Divider(height: 1),
+                // v2.97.0：外部流没有 B 站弹幕接口，弹幕统一从弹弹play 手动匹配
+                ListTile(
+                  key: const ValueKey('player-ext-dandan-match'),
+                  leading: const Icon(Icons.chat_bubble_outline, size: 20),
+                  title: const Text('弹幕源：弹弹play 匹配…'),
+                  subtitle: const Text('搜索番剧 / 选集，给这一集补弹幕'),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    unawaited(_openDandanMatch());
+                  },
+                ),
                 ListTile(
                   key: const ValueKey('player-ext-reparse'),
                   leading: const Icon(Icons.refresh, size: 20),
@@ -8270,7 +8296,9 @@ class _PlayerPageState extends State<PlayerPage>
   /// 清屏按当前位置重载，屏蔽/透明度立刻生效）+ 本地持久化（自动保存）。
   Future<void> _showDanmakuSettings() async {
     debugPrint('[player_page] show danmaku settings sheet');
-    await showModalBottomSheet<void>(
+    // 面板里点「从弹弹play匹配弹幕…」→ pop(true)；面板关闭后再开匹配弹层，
+    // 避免两个 BottomSheet 叠在同一个路由上下文里。
+    final pickedMatch = await showModalBottomSheet<bool>(
       context: context,
       backgroundColor: const Color(0xFF202023),
       isScrollControlled: true,
@@ -8281,13 +8309,17 @@ class _PlayerPageState extends State<PlayerPage>
       builder: (sheetContext) => DanmakuSettingsSheet(
         initial: _danmakuSettings,
         onChanged: (s) {
-          final heatWas = _danmakuSettings.heatCurve;
-          final dedupWas = _danmakuSettings.dedup;
+          final old = _danmakuSettings;
+          final heatWas = old.heatCurve;
+          final dedupWas = old.dedup;
           setState(() {
             _danmakuSettings = s;
-            // 同文合并开关变化：按缓存原始数据重算渲染列表（其它字段变化
-            // 不动列表身份，由 overlay 的 settings 分支自行清屏重载）
-            if (s.dedup != dedupWas && _danmakuEnabled) {
+            final sourceChanged = s.sourceBili != old.sourceBili ||
+                s.sourceGamer != old.sourceGamer ||
+                s.sourceOther != old.sourceOther;
+            // 同文合并 / 来源开关变化：按缓存原始数据重算渲染列表（其它字段
+            // 变化不动列表身份，由 overlay 的 settings 分支自行清屏重载）
+            if ((s.dedup != dedupWas || sourceChanged) && _danmakuEnabled) {
               final raw = _danmakuCache[_currentCid];
               if (raw != null) _danmaku = _displayDanmakuFor(raw, s);
             }
@@ -8303,8 +8335,107 @@ class _PlayerPageState extends State<PlayerPage>
             }
           }
         },
+        onMatchDandan: () => Navigator.of(sheetContext).pop(true),
       ),
     );
+    if (pickedMatch == true && mounted) {
+      await _openDandanMatch();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 弹弹play 手动匹配弹幕（v2.97.0）
+  // -------------------------------------------------------------------------
+
+  /// 当前这一集的媒体键（手动匹配的 episodeId 映射 / 内存缓存按它记）。
+  /// 外部流用当前集 URL（`ext:<url>`）；B 站用 cid（`cid:<cid>`）。
+  String get _dandanMediaKey {
+    final ext = _ext;
+    if (ext != null) {
+      final ep = _currentExtEpisode(ext);
+      final url = (ep?.url ?? ext.episodeUrl).trim();
+      return 'ext:$url';
+    }
+    return 'cid:$_currentCid';
+  }
+
+  /// 打开「从弹弹play匹配弹幕」弹层（B 站与外部流共用入口）。
+  ///
+  /// 未配置凭据时入口仍可见，点按给明确的去设置提示（不弹空弹层）。
+  Future<void> _openDandanMatch() async {
+    bool configured = false;
+    try {
+      configured = await _dandanApi.hasCredentials();
+    } catch (_) {
+      configured = false;
+    }
+    if (!mounted) return;
+    if (!configured) {
+      _showSnack(kDandanGoSettingsMessage);
+      return;
+    }
+    final keyword = (_ext != null ? _ext!.title : _video.title).trim();
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF202023),
+      isScrollControlled: true,
+      useSafeArea: true,
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.sizeOf(context).height * 0.85,
+      ),
+      builder: (sheetContext) => DandanMatchSheet(
+        api: _dandanApi,
+        initialKeyword: keyword,
+        onMatched: (episode, comments) {
+          Navigator.of(sheetContext).pop();
+          unawaited(_applyDandanMatch(episode, comments));
+        },
+      ),
+    );
+  }
+
+  /// 匹配成功：写进当前播放的 `_danmaku` + `_danmakuCache`，打开弹幕显示，
+  /// 记住媒体键 → episodeId 映射（prefs `dandan:match`），并提示条数。
+  Future<void> _applyDandanMatch(
+    DandanEpisode episode,
+    List<Danmaku> comments,
+  ) async {
+    if (!mounted) return;
+    final key = _dandanMediaKey;
+    final cid = _currentCid;
+    final frozen = List<Danmaku>.unmodifiable(comments);
+    _danmakuCache[cid] = frozen;
+    setState(() {
+      _danmakuEnabled = true;
+      _danmaku = _displayDanmakuFor(frozen, _danmakuSettings);
+    });
+    debugPrint('[player_page] 弹弹play 匹配成功 key=$key '
+        'episodeId=${episode.episodeId}「${episode.episodeTitle}」'
+        ' ${comments.length} 条');
+    await saveDandanMatch(key, episode.episodeId);
+    if (!mounted) return;
+    _showSnack('已匹配 ${comments.length} 条弹幕（来自弹弹play）');
+    _rebuildHeatCurve();
+  }
+
+  /// 尝试用「上次匹配」的映射自动拉弹弹play 弹幕（没映射 / 没凭据 / 失败 → null）。
+  ///
+  /// 先读映射再读凭据：绝大多数页面没匹配过，prefs 里查不到就直接返回，
+  /// 不会为它们多读一次 secure storage。
+  Future<List<Danmaku>?> _fetchMatchedDandanComments() async {
+    try {
+      final key = _dandanMediaKey;
+      final episodeId = await loadDandanMatch(key);
+      if (episodeId == null) return null;
+      if (!await _dandanApi.hasCredentials()) return null;
+      final res = await _dandanApi.fetchEpisodeComments(episodeId);
+      if (!res.ok || res.data == null || res.data!.isEmpty) return null;
+      debugPrint('[player_page] 弹弹play 上次匹配命中 key=$key '
+          'episodeId=$episodeId ${res.data!.length} 条');
+      return res.data;
+    } catch (_) {
+      return null;
+    }
   }
 
   /// 拉取当前视频（当前集 cid）弹幕。
@@ -8317,8 +8448,24 @@ class _PlayerPageState extends State<PlayerPage>
   /// v2.61.0+：同一 cid 已有在途请求时**直接返回**（热度曲线与弹幕层共用这份
   /// 数据，两边同时触发不该打两次接口）；数据到手/命中缓存后重算热度曲线。
   Future<void> _loadDanmaku() async {
-    // 外部流（N2）：没有 B 站 cid，弹幕能力整体不参与（入口也不渲染）
-    if (_isExternalStream) return;
+    // 外部流（N2）：没有 B 站 cid，常规 B 站弹幕接口不参与（入口也不渲染）；
+    // 但手动匹配过弹弹play（prefs `dandan:match` 有映射）的集再次进入时，
+    // 自动把匹配过的弹幕带回来（v2.97.0）。
+    if (_isExternalStream) {
+      final cid = _currentCid;
+      if (_danmakuCache[cid] != null) return;
+      final key = _dandanMediaKey;
+      final matched = await _fetchMatchedDandanComments();
+      if (!mounted || matched == null || matched.isEmpty) return;
+      if (_dandanMediaKey != key) return;
+      _danmakuCache[cid] = List<Danmaku>.unmodifiable(matched);
+      setState(() {
+        _danmakuEnabled = true;
+        _danmaku = _displayDanmakuFor(matched, _danmakuSettings);
+      });
+      _rebuildHeatCurve();
+      return;
+    }
     final cid = _currentCid;
     final cached = _danmakuCache[cid];
     if (cached != null) {
@@ -8335,7 +8482,7 @@ class _PlayerPageState extends State<PlayerPage>
       return;
     }
     _danmakuFetching.add(cid);
-    final List<Danmaku> list;
+    List<Danmaku> list;
     try {
       list = await _api.fetchDanmaku(cid);
     } finally {
@@ -8344,6 +8491,15 @@ class _PlayerPageState extends State<PlayerPage>
     if (!mounted) return;
     // 拉取期间切了集 → 丢弃过期结果（新集 _loadDanmaku 会再触发）
     if (_currentCid != cid) return;
+    // B 站这边没弹幕、但这一集之前手动匹配过弹弹play → 自动带回上次匹配
+    // 的弹幕（再次进入直接命中，不必再点一次匹配）。
+    if (list.isEmpty) {
+      final matched = await _fetchMatchedDandanComments();
+      if (!mounted || _currentCid != cid) return;
+      if (matched != null && matched.isNotEmpty) {
+        list = matched;
+      }
+    }
     _danmakuCache[cid] = list;
     debugPrint('[player_page] 弹幕拉取完成 cid=$cid ${list.length} 条'
         ' enabled=$_danmakuEnabled heat=$_heatCurveEnabled');

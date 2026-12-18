@@ -8,6 +8,7 @@ import '../api/translate_api.dart';
 import '../cache/download_manager.dart';
 import '../pages/offline_page.dart';
 import '../services/clipboard_link_store.dart';
+import '../services/dandan_api.dart';
 import '../services/data_backup_service.dart';
 import '../services/diag_log.dart';
 import '../services/file_import_service.dart';
@@ -63,6 +64,9 @@ class ManagePanel extends StatefulWidget {
   /// 默认自建一个——校验必须走真实的 B 站 `nav` 接口才算数）。
   final BiliApi? bili;
 
+  /// 弹弹play 弹幕源客户端（v2.97.0；测试注入替身用，默认自建）。
+  final DandanApi? dandanApi;
+
   /// 打开合集管理面板（重命名 / 删除；宿主维护合集数据）。
   final VoidCallback onManageCollections;
 
@@ -109,6 +113,7 @@ class ManagePanel extends StatefulWidget {
     super.key,
     required this.github,
     this.bili,
+    this.dandanApi,
     required this.onManageCollections,
     this.onOpenUpowners,
     this.onOpenSchedule,
@@ -251,6 +256,12 @@ class _ManagePanelState extends State<ManagePanel> {
   /// 上次导出时间（读 prefs 的 `backup:last_export_at`；null = 没导出过）。
   DateTime? _lastBackupAt;
 
+  /// 弹弹play 弹幕源客户端（测试可注入；生产自建，读本机 secure storage）。
+  late final DandanApi _dandanApi = widget.dandanApi ?? DandanApi();
+
+  /// 弹弹play 凭据是否已配置（只判断有无，不展示凭据内容）。
+  bool _dandanConfigured = false;
+
   /// B 站账号状态（读取 secure storage 的 SESSDATA 剩余有效期判断）。
   _AccountState _account = _AccountState.loading;
 
@@ -281,6 +292,19 @@ class _ManagePanelState extends State<ManagePanel> {
     _loadConfig();
     _loadAccount();
     unawaited(_loadBackupInfo());
+    unawaited(_loadDandanStatus());
+  }
+
+  /// 读一次弹弹play 凭据是否已配置（读失败按未配置显示，不阻塞面板）。
+  Future<void> _loadDandanStatus() async {
+    bool configured = false;
+    try {
+      configured = await _dandanApi.hasCredentials();
+    } catch (_) {
+      configured = false;
+    }
+    if (!mounted) return;
+    setState(() => _dandanConfigured = configured);
   }
 
   /// 读「上次导出时间」（失败静默：只是少显示一行）。
@@ -837,6 +861,43 @@ class _ManagePanelState extends State<ManagePanel> {
         const SizedBox(height: 16),
         const Divider(height: 1),
         const SizedBox(height: 16),
+        // ---- 弹幕源（弹弹play，v2.97.0）----
+        //
+        // 放翻译服务之后的理由：两者都是「用户自填凭据的第三方服务」。
+        // 凭据只存本机 secure storage（dandan_app_id / dandan_app_secret），
+        // 不进 SharedPreferences、不进备份白名单，日志也绝不打印。
+        // 输入框收在弹窗里（与翻译服务同模式）：设置页内联放两个输入框会把
+        // 设置区拉得太长，也会顶掉既有「设置页 TextField 数量」的断言。
+        Text('弹幕源（弹弹play）', style: theme.textTheme.titleMedium),
+        const SizedBox(height: 4),
+        Text(
+          '用于给没有 B 站弹幕的视频补弹幕；在弹弹play 开放平台申请后自己填入，'
+          '本 App 不内置任何凭据。',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          _dandanConfigured ? '已配置' : '未配置',
+          key: const Key('dandan-status-text'),
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+        const SizedBox(height: 8),
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            key: const Key('dandan-config-button'),
+            onPressed: () => _showDandanConfig(context),
+            icon: const Icon(Icons.subtitles_outlined, size: 18),
+            label: const Text('弹幕源配置（AppId / AppSecret）'),
+          ),
+        ),
+        const SizedBox(height: 16),
+        const Divider(height: 1),
+        const SizedBox(height: 16),
         // ---- 界面文案（空态 / 加载 / 错误 / 页脚的可改文案）----
         Text('界面文案', style: theme.textTheme.titleMedium),
         const SizedBox(height: 4),
@@ -1364,6 +1425,21 @@ class _ManagePanelState extends State<ManagePanel> {
     );
     if (saved == true && context.mounted) _showSnack('翻译服务配置已保存（仅存本机）');
   }
+
+  /// 打开弹弹play 弹幕源配置弹窗（AppId / AppSecret，v2.97.0）。
+  /// 返回 true = 已保存 / 已清除（都刷新一次「已配置 / 未配置」状态）。
+  Future<void> _showDandanConfig(BuildContext context) async {
+    final changed = await showDialog<bool>(
+      context: context,
+      builder: (_) => _DandanConfigDialog(api: _dandanApi),
+    );
+    if (changed != true || !context.mounted) return;
+    await _loadDandanStatus();
+    if (!mounted) return;
+    _showSnack(_dandanConfigured
+        ? '弹弹play 凭据已保存（仅存本机）'
+        : '弹弹play 凭据已清除');
+  }
 }
 
 /// 「粘贴 Cookie 登录」弹窗（v2.49.1+）：不依赖 WebView 的兜底登录路径。
@@ -1654,6 +1730,187 @@ class _TranslateConfigDialogState extends State<_TranslateConfigDialog> {
           child: const Text('取消'),
         ),
         FilledButton(
+          onPressed: _saving ? null : _save,
+          child: Text(_saving ? '保存中…' : '保存'),
+        ),
+      ],
+    );
+  }
+}
+
+/// 弹弹play 弹幕源配置弹窗（v2.97.0）：AppId / AppSecret 两个输入框 +
+/// 保存 + 清除。
+///
+/// - 打开时回填已保存的凭据（只在本机 secure storage 里，不上传任何地方）
+/// - AppSecret 默认隐藏（可点眼睛切换显示）
+/// - 两项都必填才保存（空值提示，不落盘）；「清除」删掉两个 key
+/// - 无论保存还是清除，成功后 pop(true)，由管理面板刷新「已配置 / 未配置」
+/// - 文案与日志都不含任何凭据内容
+class _DandanConfigDialog extends StatefulWidget {
+  final DandanApi api;
+
+  const _DandanConfigDialog({required this.api});
+
+  @override
+  State<_DandanConfigDialog> createState() => _DandanConfigDialogState();
+}
+
+class _DandanConfigDialogState extends State<_DandanConfigDialog> {
+  final _appIdCtrl = TextEditingController();
+  final _appSecretCtrl = TextEditingController();
+  bool _loading = true;
+  bool _saving = false;
+  bool _obscureSecret = true;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  @override
+  void dispose() {
+    _appIdCtrl.dispose();
+    _appSecretCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    try {
+      final creds = await widget.api.loadCredentials();
+      if (mounted && creds != null) {
+        _appIdCtrl.text = creds.appId;
+        _appSecretCtrl.text = creds.appSecret;
+      }
+    } catch (_) {
+      // 读取失败不阻塞重新填写
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _save() async {
+    final appId = _appIdCtrl.text.trim();
+    final secret = _appSecretCtrl.text.trim();
+    if (appId.isEmpty || secret.isEmpty) {
+      setState(() => _error = '请填写 AppId 和 AppSecret（两项都要）');
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.api.saveCredentials(appId, secret);
+      if (mounted) Navigator.of(context).pop(true);
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _error = '保存失败，请重试（安全存储异常）';
+        });
+      }
+    }
+  }
+
+  Future<void> _clear() async {
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.api.clearCredentials();
+      if (mounted) Navigator.of(context).pop(true);
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _error = '清除失败，请重试（安全存储异常）';
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return AlertDialog(
+      title: const Text('弹幕源（弹弹play）'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '用于给没有 B 站弹幕的视频补弹幕；在弹弹play 开放平台申请后'
+              '自己填入，本 App 不内置任何凭据。凭据仅存本机。',
+              style: TextStyle(fontSize: 12, color: kInkGray70),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const Key('dandan-app-id-field'),
+              controller: _appIdCtrl,
+              enabled: !_loading && !_saving,
+              autocorrect: false,
+              enableSuggestions: false,
+              decoration: const InputDecoration(
+                labelText: 'AppId',
+                hintText: '弹弹play 开放平台的 AppId',
+                border: OutlineInputBorder(),
+                isDense: true,
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              key: const Key('dandan-app-secret-field'),
+              controller: _appSecretCtrl,
+              enabled: !_loading && !_saving,
+              autocorrect: false,
+              enableSuggestions: false,
+              obscureText: _obscureSecret,
+              decoration: InputDecoration(
+                labelText: 'AppSecret',
+                hintText: '弹弹play 开放平台的 AppSecret',
+                border: const OutlineInputBorder(),
+                isDense: true,
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscureSecret
+                        ? Icons.visibility_outlined
+                        : Icons.visibility_off_outlined,
+                  ),
+                  tooltip: _obscureSecret ? '显示 AppSecret' : '隐藏 AppSecret',
+                  onPressed: () =>
+                      setState(() => _obscureSecret = !_obscureSecret),
+                ),
+              ),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _error!,
+                key: const Key('dandan-config-error'),
+                style: theme.textTheme.bodySmall
+                    ?.copyWith(color: theme.colorScheme.error),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('dandan-cancel-button'),
+          onPressed: _saving ? null : () => Navigator.of(context).pop(false),
+          child: const Text('取消'),
+        ),
+        TextButton(
+          key: const Key('dandan-clear-button'),
+          onPressed: _saving ? null : _clear,
+          child: const Text('清除'),
+        ),
+        FilledButton(
+          key: const Key('dandan-save-button'),
           onPressed: _saving ? null : _save,
           child: Text(_saving ? '保存中…' : '保存'),
         ),

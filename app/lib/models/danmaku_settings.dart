@@ -162,6 +162,19 @@ class DanmakuSettings {
   /// 弹幕行高系数（0~3，默认 1.6 = 原普通字号 17px × 1.6）。
   final double lineHeightRatio;
 
+  /// 弹幕来源开关（v2.97.0，三个默认全开；口径照 Kazumi
+  /// `player_item.dart` 的 `_isDanmakuSourceEnabled`）：
+  /// - [sourceBili]：来源字段含 `BiliBili`
+  /// - [sourceGamer]：来源字段含 `Gamer`
+  /// - [sourceOther]：既不含 `BiliBili` 也不含 `Gamer` 的其它来源
+  ///   （含弹弹play 聚合来的其它站弹幕）
+  ///
+  /// 判定在 [allowsSource] / 渲染过滤处（播放页 `_displayDanmakuFor`）做；
+  /// B 站本地 / 在线弹幕的 source 是空串，按「其它来源」口径归属。
+  final bool sourceBili;
+  final bool sourceGamer;
+  final bool sourceOther;
+
   const DanmakuSettings({
     this.blockWords = const [],
     this.blockScroll = false,
@@ -178,7 +191,27 @@ class DanmakuSettings {
     this.travelSec = kDanmakuTravelSecDefault,
     this.borderWidth = kDanmakuBorderWidthDefault,
     this.lineHeightRatio = kDanmakuLineHeightRatioDefault,
+    this.sourceBili = true,
+    this.sourceGamer = true,
+    this.sourceOther = true,
   });
+
+  /// 该来源当前是否允许显示（三个来源开关按 Kazumi 口径判定，大小写不敏感）。
+  ///
+  /// 顺序：先 `BiliBili`，再 `Gamer`，其余一律归「其它来源」。
+  bool allowsSource(String source) {
+    final s = source.toLowerCase();
+    if (s.contains('bilibili')) return sourceBili;
+    if (s.contains('gamer')) return sourceGamer;
+    return sourceOther;
+  }
+
+  /// 按三个来源开关过滤弹幕列表（全开时原样返回，不额外拷贝）。
+  List<Danmaku> filterBySource(List<Danmaku> raw) {
+    if (raw.isEmpty) return raw;
+    if (sourceBili && sourceGamer && sourceOther) return raw;
+    return raw.where((d) => allowsSource(d.source)).toList();
+  }
 
   /// 时间偏移归一化：非有限值 → 0，越界 clamp 到 ±[kDanmakuTimeOffsetMax]。
   static double normalizeTimeOffset(double raw) {
@@ -289,6 +322,9 @@ class DanmakuSettings {
     double? travelSec,
     double? borderWidth,
     double? lineHeightRatio,
+    bool? sourceBili,
+    bool? sourceGamer,
+    bool? sourceOther,
   }) {
     return DanmakuSettings(
       blockWords: blockWords ?? this.blockWords,
@@ -311,6 +347,9 @@ class DanmakuSettings {
       borderWidth: normalizeBorderWidth(borderWidth ?? this.borderWidth),
       lineHeightRatio:
           normalizeLineHeightRatio(lineHeightRatio ?? this.lineHeightRatio),
+      sourceBili: sourceBili ?? this.sourceBili,
+      sourceGamer: sourceGamer ?? this.sourceGamer,
+      sourceOther: sourceOther ?? this.sourceOther,
     );
   }
 
@@ -344,6 +383,10 @@ class DanmakuSettings {
         'travelSec': travelSec,
         'borderWidth': borderWidth,
         'lineHeightRatio': lineHeightRatio,
+        // v2.97.0：三个弹幕来源开关（默认全开）
+        'sourceBili': sourceBili,
+        'sourceGamer': sourceGamer,
+        'sourceOther': sourceOther,
       };
 
   /// 反序列化：字段缺失/类型非法回退默认；blockWords 走 [normalizeWords]
@@ -405,6 +448,13 @@ class DanmakuSettings {
             ? (json['lineHeightRatio'] as num).toDouble()
             : kDanmakuLineHeightRatioDefault,
       ),
+      // 来源开关默认**开**：老数据没有这三个字段 → 行为与以前一致
+      // （不过滤任何来源）；脏值（非 bool）也回默认开。
+      sourceBili: json['sourceBili'] is bool ? json['sourceBili'] as bool : true,
+      sourceGamer:
+          json['sourceGamer'] is bool ? json['sourceGamer'] as bool : true,
+      sourceOther:
+          json['sourceOther'] is bool ? json['sourceOther'] as bool : true,
     );
   }
 
@@ -429,7 +479,10 @@ class DanmakuSettings {
         fontSize == other.fontSize &&
         travelSec == other.travelSec &&
         borderWidth == other.borderWidth &&
-        lineHeightRatio == other.lineHeightRatio;
+        lineHeightRatio == other.lineHeightRatio &&
+        sourceBili == other.sourceBili &&
+        sourceGamer == other.sourceGamer &&
+        sourceOther == other.sourceOther;
   }
 
   @override
@@ -449,6 +502,9 @@ class DanmakuSettings {
         travelSec,
         borderWidth,
         lineHeightRatio,
+        sourceBili,
+        sourceGamer,
+        sourceOther,
       );
 
   @override
@@ -465,5 +521,7 @@ class DanmakuSettings {
       ' fontSize=${fontSize <= 0 ? '自动' : fontSize.toStringAsFixed(1)}'
       ' travel=${travelSec.toStringAsFixed(1)}s'
       ' border=${borderWidth.toStringAsFixed(1)}'
-      ' lineH=${lineHeightRatio.toStringAsFixed(2)})';
+      ' lineH=${lineHeightRatio.toStringAsFixed(2)}'
+      ' source=${sourceBili ? 'B' : '·'}${sourceGamer ? 'G' : '·'}'
+          '${sourceOther ? 'O' : '·'})';
 }

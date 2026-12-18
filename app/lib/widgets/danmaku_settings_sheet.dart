@@ -43,10 +43,16 @@ class DanmakuSettingsSheet extends StatefulWidget {
   /// 任何改动即时回调（父层负责 setState 应用到渲染层 + 保存持久化）。
   final ValueChanged<DanmakuSettings> onChanged;
 
+  /// 「从弹弹play匹配弹幕…」入口回调（v2.97.0）。为 null 时不渲染这一行
+  /// （直播页复用本面板，没有手动匹配弹幕的概念）；点按由宿主负责关面板并
+  /// 打开匹配弹层。
+  final VoidCallback? onMatchDandan;
+
   const DanmakuSettingsSheet({
     super.key,
     required this.initial,
     required this.onChanged,
+    this.onMatchDandan,
   });
 
   @override
@@ -114,12 +120,14 @@ class _DanmakuSettingsSheetState extends State<DanmakuSettingsSheet> {
 
   /// 暗底开关行（统一样式）。
   Widget _switchTile({
+    Key? key,
     required String title,
     required String subtitle,
     required bool value,
     required ValueChanged<bool> onChanged,
   }) {
     return SwitchListTile(
+      key: key,
       dense: true,
       contentPadding: EdgeInsets.zero,
       activeTrackColor: kPlayerOn,
@@ -419,6 +427,31 @@ class _DanmakuSettingsSheetState extends State<DanmakuSettingsSheet> {
         value: !_s.blockBottom,
         onChanged: (v) => _set(_s.copyWith(blockBottom: !v)),
       ),
+      const Divider(height: 12),
+      // ---- 弹幕来源（v2.97.0）：口径对照 Kazumi player_item.dart ----
+      const Text('弹幕来源', style: _kSectionTitleStyle),
+      const SizedBox(height: 2),
+      _switchTile(
+        key: const ValueKey('danmaku-source-bili'),
+        title: 'BiliBili 来源',
+        subtitle: '来源字段含 BiliBili（默认开启）',
+        value: _s.sourceBili,
+        onChanged: (v) => _set(_s.copyWith(sourceBili: v)),
+      ),
+      _switchTile(
+        key: const ValueKey('danmaku-source-gamer'),
+        title: 'Gamer 来源',
+        subtitle: '来源字段含 Gamer（默认开启）',
+        value: _s.sourceGamer,
+        onChanged: (v) => _set(_s.copyWith(sourceGamer: v)),
+      ),
+      _switchTile(
+        key: const ValueKey('danmaku-source-other'),
+        title: '其它聚合来源',
+        subtitle: '非 BiliBili / Gamer 的其它来源（默认开启）',
+        value: _s.sourceOther,
+        onChanged: (v) => _set(_s.copyWith(sourceOther: v)),
+      ),
       // ---- 热度曲线（v2.61.0+）----
       // 文案压到 12 个非空白字符（页面里的开关文案上限 42）。
       _switchTile(
@@ -528,6 +561,25 @@ class _DanmakuSettingsSheetState extends State<DanmakuSettingsSheet> {
       const SizedBox(height: 2),
       const Text('正数 = 弹幕延后出现，负数 = 提前（±180 秒，步进 10 秒），设置自动保存',
           style: _kHintStyle),
+      if (widget.onMatchDandan != null) ...[
+        const Divider(height: 20),
+        // ---- 手动匹配（v2.97.0）：从弹弹play 搜番剧 → 选集 → 拉弹幕 ----
+        ListTile(
+          key: const ValueKey('danmaku-dandan-match'),
+          contentPadding: EdgeInsets.zero,
+          dense: true,
+          leading: const Icon(Icons.travel_explore, color: kPlayerOn, size: 20),
+          title: const Text(
+            '从弹弹play匹配弹幕…',
+            style: TextStyle(color: kPlayerOn, fontSize: 14),
+          ),
+          subtitle: const Text(
+            '搜索番剧 / 选集，给没有 B 站弹幕的视频补弹幕',
+            style: TextStyle(color: kPlayerOff, fontSize: 12),
+          ),
+          onTap: widget.onMatchDandan,
+        ),
+      ],
     ];
   }
 }

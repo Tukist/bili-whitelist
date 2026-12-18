@@ -16,6 +16,7 @@ import 'package:bili_whitelist_app/api/github_api.dart';
 import 'package:bili_whitelist_app/cache/download_manager.dart';
 import 'package:bili_whitelist_app/main.dart';
 import 'package:bili_whitelist_app/pages/offline_page.dart';
+import 'package:bili_whitelist_app/services/data_backup_service.dart';
 import 'package:bili_whitelist_app/services/theme_store.dart';
 import 'package:bili_whitelist_app/widgets/app_state_view.dart';
 import 'package:bili_whitelist_app/widgets/dot_illustration.dart';
@@ -454,6 +455,109 @@ void main() {
         find.byKey(kThemeModeSelectorKey),
       );
       expect(selector.selected, {ThemeMode.dark});
+    });
+  });
+
+  // ---- 弹幕源（弹弹play，v2.97.0）：凭据用户自填，仅存本机 secure storage ----
+  group('弹幕源（弹弹play）配置', () {
+    testWidgets('分区渲染：说明文案 + 未配置状态 + 入口按钮；输入框在弹窗里', (tester) async {
+      final spy = _Spy();
+      await _pumpPanel(tester, _panel(spy, heading: '设置'));
+
+      expect(find.text('弹幕源（弹弹play）'), findsOneWidget);
+      expect(find.byKey(const Key('dandan-status-text')), findsOneWidget);
+      expect(find.text('未配置'), findsOneWidget);
+      expect(
+        find.textContaining('用于给没有 B 站弹幕的视频补弹幕'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('本 App 不内置任何凭据'), findsOneWidget);
+      expect(find.byKey(const Key('dandan-config-button')), findsOneWidget);
+      // 两个输入框收在弹窗里，设置页内联 TextField 数量不变（仍是 3 个）
+      expect(find.byType(TextField), findsNWidgets(3));
+    });
+
+    testWidgets('保存凭据：写入 dandan_app_id / dandan_app_secret 并显示「已配置」',
+        (tester) async {
+      final spy = _Spy();
+      await _pumpPanel(tester, _panel(spy, heading: '设置'));
+
+      await tester.ensureVisible(find.byKey(const Key('dandan-config-button')));
+      await tester.tap(find.byKey(const Key('dandan-config-button')));
+      await tester.pumpAndSettle();
+
+      final idField = find.byKey(const Key('dandan-app-id-field'));
+      final secretField = find.byKey(const Key('dandan-app-secret-field'));
+      expect(idField, findsOneWidget);
+      expect(secretField, findsOneWidget);
+      await tester.enterText(idField, 'my-app-id');
+      await tester.enterText(secretField, 'my-app-secret');
+      await tester.tap(find.byKey(const Key('dandan-save-button')));
+      await tester.pumpAndSettle();
+
+      expect(_store['dandan_app_id'], 'my-app-id');
+      expect(_store['dandan_app_secret'], 'my-app-secret');
+      expect(find.text('已配置'), findsOneWidget);
+      expect(find.text('未配置'), findsNothing);
+      expect(find.text('弹弹play 凭据已保存（仅存本机）'), findsOneWidget);
+    });
+
+    testWidgets('清除凭据：删除两个 key 并回到「未配置」', (tester) async {
+      _store['dandan_app_id'] = 'pre-id';
+      _store['dandan_app_secret'] = 'pre-secret';
+      final spy = _Spy();
+      await _pumpPanel(tester, _panel(spy, heading: '设置'));
+      expect(find.text('已配置'), findsOneWidget);
+
+      await tester.ensureVisible(find.byKey(const Key('dandan-config-button')));
+      await tester.tap(find.byKey(const Key('dandan-config-button')));
+      await tester.pumpAndSettle();
+      // 打开时回填已保存的凭据（AppSecret 输入框为密码模式）
+      expect(
+        tester
+            .widget<TextField>(find.byKey(const Key('dandan-app-id-field')))
+            .controller!
+            .text,
+        'pre-id',
+      );
+      expect(
+        tester
+            .widget<TextField>(
+                find.byKey(const Key('dandan-app-secret-field')))
+            .obscureText,
+        isTrue,
+      );
+      await tester.tap(find.byKey(const Key('dandan-clear-button')));
+      await tester.pumpAndSettle();
+
+      expect(_store.containsKey('dandan_app_id'), isFalse);
+      expect(_store.containsKey('dandan_app_secret'), isFalse);
+      expect(find.text('未配置'), findsOneWidget);
+      expect(find.text('弹弹play 凭据已清除'), findsOneWidget);
+    });
+
+    testWidgets('只填一项点保存 → 提示两项都要、不落盘', (tester) async {
+      final spy = _Spy();
+      await _pumpPanel(tester, _panel(spy, heading: '设置'));
+
+      await tester.ensureVisible(find.byKey(const Key('dandan-config-button')));
+      await tester.tap(find.byKey(const Key('dandan-config-button')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+          find.byKey(const Key('dandan-app-id-field')), 'only-id');
+      await tester.tap(find.byKey(const Key('dandan-save-button')));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('dandan-config-error')), findsOneWidget);
+      expect(find.textContaining('请填写 AppId 和 AppSecret'), findsOneWidget);
+      expect(_store.containsKey('dandan_app_id'), isFalse);
+      expect(_store.containsKey('dandan_app_secret'), isFalse);
+    });
+
+    test('数据备份白名单不包含弹弹play 凭据 key（只读 prefs，不碰 secure）',
+        () {
+      expect(kBackupKeys.any((k) => k.contains('dandan')), isFalse);
+      expect(kBackupKeys.any((k) => k.contains('app_secret')), isFalse);
     });
   });
 }
