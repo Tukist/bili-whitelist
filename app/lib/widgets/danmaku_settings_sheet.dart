@@ -48,11 +48,16 @@ class DanmakuSettingsSheet extends StatefulWidget {
   /// 打开匹配弹层。
   final VoidCallback? onMatchDandan;
 
+  /// 「B站匹配弹幕…」入口回调（v2.99.0，AD 批）。为 null 时不渲染这一行；
+  /// 点按由宿主负责关面板并打开 B 站按标题匹配弹层（不需要凭据）。
+  final VoidCallback? onMatchBiliDm;
+
   const DanmakuSettingsSheet({
     super.key,
     required this.initial,
     required this.onChanged,
     this.onMatchDandan,
+    this.onMatchBiliDm,
   });
 
   @override
@@ -578,6 +583,25 @@ class _DanmakuSettingsSheetState extends State<DanmakuSettingsSheet> {
             style: TextStyle(color: kPlayerOff, fontSize: 12),
           ),
           onTap: widget.onMatchDandan,
+        ),
+      ],
+      if (widget.onMatchBiliDm != null) ...[
+        const Divider(height: 20),
+        // ---- B站按标题匹配（v2.99.0，AD 批）：不需要凭据的第二个弹幕源 ----
+        ListTile(
+          key: const ValueKey('danmaku-bili-dm-match'),
+          contentPadding: EdgeInsets.zero,
+          dense: true,
+          leading: const Icon(Icons.travel_explore, color: kPlayerOn, size: 20),
+          title: const Text(
+            'B站匹配弹幕…',
+            style: TextStyle(color: kPlayerOn, fontSize: 14),
+          ),
+          subtitle: const Text(
+            '按番剧 / 影视标题搜 B 站条目，不需要凭据',
+            style: TextStyle(color: kPlayerOff, fontSize: 12),
+          ),
+          onTap: widget.onMatchBiliDm,
         ),
       ],
     ];

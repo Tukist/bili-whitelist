@@ -24,14 +24,17 @@ import 'package:bili_whitelist_app/api/bilibili_api.dart';
 import 'package:bili_whitelist_app/cache/download_manager.dart';
 import 'package:bili_whitelist_app/models/danmaku.dart';
 import 'package:bili_whitelist_app/models/external_stream.dart';
+import 'package:bili_whitelist_app/models/media_search_result.dart';
 import 'package:bili_whitelist_app/models/video_rule.dart';
 import 'package:bili_whitelist_app/models/whitelist_video.dart';
 import 'package:bili_whitelist_app/pages/player_page.dart';
+import 'package:bili_whitelist_app/services/bili_danmaku_match.dart';
 import 'package:bili_whitelist_app/services/dandan_api.dart';
 import 'package:bili_whitelist_app/services/rule_download_service.dart';
 import 'package:bili_whitelist_app/services/rule_stream_resolver.dart';
 import 'package:bili_whitelist_app/services/video_rule_history_store.dart';
 import 'package:bili_whitelist_app/services/video_rule_service.dart';
+import 'package:bili_whitelist_app/widgets/bili_danmaku_match_sheet.dart';
 import 'package:bili_whitelist_app/widgets/dandan_match_sheet.dart';
 import 'package:bili_whitelist_app/widgets/danmaku_overlay.dart';
 
@@ -283,8 +286,69 @@ class _NoHttpClient implements HttpClient {
 /// （弹幕 / view 元数据 / 稍后再看 / 关注关系），否则 widget 测试会真的
 /// 去连网，留下 10s 的 dio 超时定时器把用例挂死。
 class _FakeApi extends BiliApi {
+  final List<String> searched = [];
+  final List<int> danmakuCids = [];
+  final Map<int, List<Danmaku>> dmByCid = {};
+
   @override
-  Future<List<Danmaku>> fetchDanmaku(int cid) async => const [];
+  Future<List<Danmaku>> fetchDanmaku(int cid) async {
+    danmakuCids.add(cid);
+    return dmByCid[cid] ?? const [];
+  }
+
+  @override
+  Future<MediaSearchPageResult> searchMedia(
+    String keyword, {
+    required String searchType,
+    int page = 1,
+  }) async {
+    searched.add('$searchType:$keyword');
+    if (searchType != MediaSearchTypes.bangumi) {
+      return const MediaSearchPageResult(
+        results: [],
+        totalCount: 0,
+        hasMore: false,
+      );
+    }
+    return const MediaSearchPageResult(
+      results: [
+        MediaSearchResult(
+          seasonId: 100,
+          title: _kTitle,
+          cover: '',
+          typeLabel: '番剧',
+          badge: '',
+          styles: '',
+          indexShow: '全12话',
+        ),
+      ],
+      totalCount: 1,
+      hasMore: false,
+    );
+  }
+
+  @override
+  Future<PgcSeason> fetchPgcSeason({int? epId, int? seasonId}) async {
+    return PgcSeason(
+      title: _kTitle,
+      cover: '',
+      seasonId: seasonId ?? 0,
+      episodes: const [
+        PgcEpisode(
+          epId: 1001,
+          aid: 1,
+          cid: 5001,
+          bvid: 'BV1EP1',
+          title: '1',
+          longTitle: '第一集',
+          cover: '',
+          durationSec: 100,
+          pubTimeSec: 0,
+          badge: '',
+        ),
+      ],
+    );
+  }
 
   @override
   Future<Map<String, dynamic>> fetchVideoMeta(String bvid) async => {
@@ -486,6 +550,7 @@ void main() {
     int positionMs = 0,
     int streamPositionMs = 0,
     DandanApi? dandanApi,
+    BiliApi? api,
   }) async {
     final rec = _PlayerRec();
     final sniff = _SniffRec();
@@ -505,6 +570,7 @@ void main() {
         ruleService: ruleService,
         ruleDownloads: downloads,
         dandanApi: dandanApi,
+        api: api,
       ),
     );
     return (tester, rec, sniff, http);
@@ -1024,6 +1090,107 @@ void main() {
       expect(raw, isNotNull);
       expect(jsonDecode(raw!), {'ext:$_kEpisode1': 501});
       expect(http.calls, 0, reason: '弹弹play 走假服务，不发 B 站 HTTP');
+    });
+  });
+
+  // ---- B 站按标题匹配弹幕（v2.99.0，AD 批）：不需要凭据的第二个弹幕源 ----
+  group('B 站按标题匹配弹幕（外部流）', () {
+    testWidgets('源面板有入口；不需要凭据直接打开，匹配成功写 ext 映射并显示',
+        (tester) async {
+      final api = _FakeApi()
+        ..dmByCid[5001] = const [
+          Danmaku(
+            timeSec: 1,
+            mode: 1,
+            fontSize: 25,
+            color: 0xFFFFFFFF,
+            text: 'B站匹配外部流弹幕',
+            source: 'BiliBili',
+          ),
+        ];
+      final (_, _, _, http) = await mount(tester, api: api);
+
+      await tester.tap(find.byKey(_kSourceButton));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      final entry = find.byKey(const ValueKey('player-ext-bili-dm-match'));
+      expect(entry, findsOneWidget);
+      expect(find.text('弹幕源：B站匹配…'), findsOneWidget);
+      expect(find.textContaining('填写 AppId'), findsNothing);
+
+      await tester.ensureVisible(entry);
+      await tester.pump();
+      await tester.tap(entry);
+      for (var i = 0; i < 10; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+
+      // 直接打开匹配弹层（不需要任何凭据），按外部流作品标题自动搜
+      expect(find.byType(BiliDanmakuMatchSheet), findsOneWidget);
+      expect(api.searched, ['media_bangumi:$_kTitle', 'media_ft:$_kTitle']);
+      await tester.tap(find.byKey(const ValueKey('bili-dm-subject-0')));
+      for (var i = 0; i < 4; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      await tester.tap(find.byKey(const ValueKey('bili-dm-episode-0')));
+      for (var i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+
+      expect(api.danmakuCids, [5001]);
+      expect(find.byType(BiliDanmakuMatchSheet), findsNothing);
+      expect(find.textContaining('已匹配 1 条弹幕（来自 B 站）'), findsOneWidget);
+      final overlay =
+          tester.widget<DanmakuOverlay>(find.byType(DanmakuOverlay));
+      expect(overlay.danmaku.map((d) => d.text).toList(), ['B站匹配外部流弹幕']);
+
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(kBiliDmMatchPrefsKey);
+      expect(raw, isNotNull);
+      final saved =
+          ((jsonDecode(raw!) as Map)['ext:$_kEpisode1'] as Map);
+      expect(saved['seasonId'], 100);
+      expect(saved['episodeCid'], 5001);
+      expect(saved['subjectTitle'], _kTitle);
+      expect(saved['episodeTitle'], '1 · 第一集');
+      expect(http.calls, 0, reason: 'B 站匹配走假 API，不发真实 HTTP');
+    });
+
+    testWidgets('再次进入外部流同一集：bili_dm_match 映射自动命中', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        kBiliDmMatchPrefsKey: jsonEncode({
+          'ext:$_kEpisode1': {
+            'seasonId': 100,
+            'episodeCid': 5001,
+            'subjectTitle': _kTitle,
+            'episodeTitle': '1 · 第一集',
+            'at': 1700000000000,
+          },
+        }),
+        'danmaku:settings': jsonEncode({'enabled': true}),
+      });
+      final api = _FakeApi()
+        ..dmByCid[5001] = const [
+          Danmaku(
+            timeSec: 1,
+            mode: 1,
+            fontSize: 25,
+            color: 0xFFFFFFFF,
+            text: '外部流命中B站弹幕',
+            source: 'BiliBili',
+          ),
+        ];
+      final (_, _, _, http) = await mount(tester, api: api);
+      for (var i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+
+      expect(api.danmakuCids, [5001],
+          reason: '外部流没有 cid，直接用 bili_dm_match 映射的 episodeCid');
+      final overlay =
+          tester.widget<DanmakuOverlay>(find.byType(DanmakuOverlay));
+      expect(overlay.danmaku.map((d) => d.text).toList(), ['外部流命中B站弹幕']);
+      expect(http.calls, 0);
     });
   });
 }

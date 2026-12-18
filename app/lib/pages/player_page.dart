@@ -24,6 +24,7 @@ import '../models/video_rule.dart';
 import '../models/whitelist_video.dart';
 import '../player/bili_dash_player.dart';
 import '../services/bgm_api.dart';
+import '../services/bili_danmaku_match.dart';
 import '../services/bili_history_reporter.dart';
 import '../services/bili_toview_api.dart';
 import '../services/dandan_api.dart';
@@ -56,6 +57,7 @@ import '../utils/share_text.dart';
 import '../widgets/app_block.dart';
 import '../widgets/app_snack.dart';
 import '../widgets/bangumi_comments_view.dart';
+import '../widgets/bili_danmaku_match_sheet.dart';
 import '../widgets/charging_badge.dart';
 import '../widgets/comment_list.dart';
 import '../widgets/cover_hero.dart';
@@ -1622,6 +1624,11 @@ class PlayerPage extends StatefulWidget {
   @visibleForTesting
   final BgmApi? bgmApi;
 
+  /// B 站按标题匹配弹幕服务（**仅测试注入用**；生产传 null 由 State 自建）。
+  /// 搜索条目 / 取分集 / 拉弹幕都走它（v2.99.0，AD 批）。
+  @visibleForTesting
+  final BiliDanmakuMatchService? biliDmMatchService;
+
   const PlayerPage({
     super.key,
     required this.video,
@@ -1638,6 +1645,7 @@ class PlayerPage extends StatefulWidget {
     this.ruleDownloads,
     this.dandanApi,
     this.bgmApi,
+    this.biliDmMatchService,
   });
 
   @override
@@ -1679,6 +1687,11 @@ class _PlayerPageState extends State<PlayerPage>
 
   /// Bangumi 评论客户端（v2.98.0，AC 批；测试注入替身）。
   late final BgmApi _bgmApi = widget.bgmApi ?? BgmApi();
+
+  /// B 站按标题匹配弹幕服务（v2.99.0，AD 批；测试注入替身）。
+  /// 生产复用页面的 [_api]（initState 里赋值；懒初始化确保拿到同一实例）。
+  late final BiliDanmakuMatchService _biliDmMatchService =
+      widget.biliDmMatchService ?? BiliDanmakuMatchService(api: _api);
 
   /// 当前集在「已下载」索引里的条目（null = 没下载）。
   RuleDownloadEntry? _extDownloadEntry;
@@ -4840,6 +4853,18 @@ class _PlayerPageState extends State<PlayerPage>
                   onTap: () {
                     Navigator.of(sheetContext).pop();
                     unawaited(_openDandanMatch());
+                  },
+                ),
+                // v2.99.0（AD 批）：不需要凭据的第二个弹幕源 —— 按标题搜 B 站
+                // 番剧/影视条目，取分集 cid 后走 fetchDanmaku。
+                ListTile(
+                  key: const ValueKey('player-ext-bili-dm-match'),
+                  leading: const Icon(Icons.subtitles_outlined, size: 20),
+                  title: const Text('弹幕源：B站匹配…'),
+                  subtitle: const Text('按标题搜 B 站条目，不需要凭据'),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    unawaited(_openBiliDmMatch());
                   },
                 ),
                 // v2.98.0（AC 批）：外部流没有 B 站 cid，底栏「评论」键不渲染
@@ -8351,9 +8376,10 @@ class _PlayerPageState extends State<PlayerPage>
   /// 清屏按当前位置重载，屏蔽/透明度立刻生效）+ 本地持久化（自动保存）。
   Future<void> _showDanmakuSettings() async {
     debugPrint('[player_page] show danmaku settings sheet');
-    // 面板里点「从弹弹play匹配弹幕…」→ pop(true)；面板关闭后再开匹配弹层，
-    // 避免两个 BottomSheet 叠在同一个路由上下文里。
-    final pickedMatch = await showModalBottomSheet<bool>(
+    // 面板里点「从弹弹play匹配弹幕…」→ pop('dandan')、点「B站匹配弹幕…」→
+    // pop('bili')；面板关闭后再开对应匹配弹层，避免两个 BottomSheet 叠在
+    // 同一个路由上下文里。
+    final pickedMatch = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: const Color(0xFF202023),
       isScrollControlled: true,
@@ -8390,11 +8416,15 @@ class _PlayerPageState extends State<PlayerPage>
             }
           }
         },
-        onMatchDandan: () => Navigator.of(sheetContext).pop(true),
+        onMatchDandan: () => Navigator.of(sheetContext).pop('dandan'),
+        onMatchBiliDm: () => Navigator.of(sheetContext).pop('bili'),
       ),
     );
-    if (pickedMatch == true && mounted) {
+    if (!mounted) return;
+    if (pickedMatch == 'dandan') {
       await _openDandanMatch();
+    } else if (pickedMatch == 'bili') {
+      await _openBiliDmMatch();
     }
   }
 
@@ -8402,8 +8432,10 @@ class _PlayerPageState extends State<PlayerPage>
   // 弹弹play 手动匹配弹幕（v2.97.0）
   // -------------------------------------------------------------------------
 
-  /// 当前这一集的媒体键（手动匹配的 episodeId 映射 / 内存缓存按它记）。
+  /// 当前这一集的媒体键（手动匹配映射 / 内存缓存按它记）。
   /// 外部流用当前集 URL（`ext:<url>`）；B 站用 cid（`cid:<cid>`）。
+  /// 弹弹play（`dandan:match`）与 B 站按标题匹配（`bili_dm_match`，AD 批）
+  /// 共用同一口径。
   String get _dandanMediaKey {
     final ext = _ext;
     if (ext != null) {
@@ -8493,6 +8525,83 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
+  // -------------------------------------------------------------------------
+  // B 站按标题匹配弹幕（v2.99.0，AD 批）：不需要凭据的第二个弹幕源
+  // -------------------------------------------------------------------------
+
+  /// 打开「B站匹配弹幕」弹层（B 站视频与外部流共用入口，不需要凭据）。
+  Future<void> _openBiliDmMatch() async {
+    if (!mounted) return;
+    final keyword = (_ext != null ? _ext!.title : _video.title).trim();
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: kBiliDmMatchSheetBg,
+      isScrollControlled: true,
+      useSafeArea: true,
+      constraints: BoxConstraints(
+        maxHeight: MediaQuery.sizeOf(context).height * 0.85,
+      ),
+      builder: (sheetContext) => BiliDanmakuMatchSheet(
+        service: _biliDmMatchService,
+        initialKeyword: keyword,
+        onMatched: (subject, episode, comments) {
+          Navigator.of(sheetContext).pop();
+          unawaited(_applyBiliDmMatch(subject, episode, comments));
+        },
+      ),
+    );
+  }
+
+  /// B 站匹配成功：写进当前播放的 `_danmaku` + `_danmakuCache`，打开弹幕显示，
+  /// 记住媒体键 → 匹配记忆（prefs `bili_dm_match`），并提示条数。
+  Future<void> _applyBiliDmMatch(
+    BiliDmSubject subject,
+    BiliDmEpisode episode,
+    List<Danmaku> comments,
+  ) async {
+    if (!mounted) return;
+    final key = _dandanMediaKey;
+    final cid = _currentCid;
+    final frozen = List<Danmaku>.unmodifiable(comments);
+    _danmakuCache[cid] = frozen;
+    setState(() {
+      _danmakuEnabled = true;
+      _danmaku = _displayDanmakuFor(frozen, _danmakuSettings);
+    });
+    debugPrint('[player_page] B 站匹配弹幕成功 key=$key '
+        'episodeCid=${episode.cid}「${episode.title}」 ${comments.length} 条');
+    await saveBiliDanmakuMatch(
+      key,
+      BiliDanmakuMatch(
+        seasonId: subject.seasonId,
+        episodeCid: episode.cid,
+        episodeTitle: episode.title,
+        subjectTitle: subject.subjectTitle,
+      ),
+    );
+    if (!mounted) return;
+    _showSnack('已匹配 ${comments.length} 条弹幕（来自 B 站）');
+    _rebuildHeatCurve();
+  }
+
+  /// 尝试用「上次匹配」的 B 站映射自动拉弹幕（没映射 / 失败 / 空 → null）。
+  Future<List<Danmaku>?> _fetchMatchedBiliDmComments() async {
+    try {
+      final key = _dandanMediaKey;
+      final match = await loadBiliDanmakuMatch(key);
+      if (match == null) return null;
+      final res = await _biliDmMatchService.fetchComments(
+        cid: match.episodeCid,
+      );
+      if (!res.ok || res.data == null || res.data!.isEmpty) return null;
+      debugPrint('[player_page] B 站匹配上次命中 key=$key '
+          'episodeCid=${match.episodeCid} ${res.data!.length} 条');
+      return res.data;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 拉取当前视频（当前集 cid）弹幕。
   ///
   /// - 命中页面缓存（同 cid 重复开）→ 直接显示，不重复请求
@@ -8510,7 +8619,9 @@ class _PlayerPageState extends State<PlayerPage>
       final cid = _currentCid;
       if (_danmakuCache[cid] != null) return;
       final key = _dandanMediaKey;
-      final matched = await _fetchMatchedDandanComments();
+      // v2.99.0（AD 批）：弹弹play 映射优先，没有则试 B 站按标题匹配映射
+      final matched = await _fetchMatchedDandanComments() ??
+          await _fetchMatchedBiliDmComments();
       if (!mounted || matched == null || matched.isEmpty) return;
       if (_dandanMediaKey != key) return;
       _danmakuCache[cid] = List<Danmaku>.unmodifiable(matched);
@@ -8547,9 +8658,11 @@ class _PlayerPageState extends State<PlayerPage>
     // 拉取期间切了集 → 丢弃过期结果（新集 _loadDanmaku 会再触发）
     if (_currentCid != cid) return;
     // B 站这边没弹幕、但这一集之前手动匹配过弹弹play → 自动带回上次匹配
-    // 的弹幕（再次进入直接命中，不必再点一次匹配）。
+    // 的弹幕（再次进入直接命中，不必再点一次匹配）；没有弹弹play 映射时
+    // 再试 B 站按标题匹配映射（v2.99.0，AD 批）。B 站已有弹幕时不覆盖。
     if (list.isEmpty) {
-      final matched = await _fetchMatchedDandanComments();
+      final matched = await _fetchMatchedDandanComments() ??
+          await _fetchMatchedBiliDmComments();
       if (!mounted || _currentCid != cid) return;
       if (matched != null && matched.isNotEmpty) {
         list = matched;
