@@ -23,6 +23,7 @@ import '../models/upowner.dart';
 import '../models/video_rule.dart';
 import '../models/whitelist_video.dart';
 import '../player/bili_dash_player.dart';
+import '../services/bgm_api.dart';
 import '../services/bili_history_reporter.dart';
 import '../services/bili_toview_api.dart';
 import '../services/dandan_api.dart';
@@ -54,6 +55,7 @@ import '../theme/route_names.dart';
 import '../utils/share_text.dart';
 import '../widgets/app_block.dart';
 import '../widgets/app_snack.dart';
+import '../widgets/bangumi_comments_view.dart';
 import '../widgets/charging_badge.dart';
 import '../widgets/comment_list.dart';
 import '../widgets/cover_hero.dart';
@@ -1474,6 +1476,16 @@ enum _FullscreenDrawerTab {
   comments,
 }
 
+/// 全屏抽屉「评论」页签的评论区来源（v2.98.0，AC 批）。
+///
+/// 「B站评论」= 现有 [CommentListView]（不动）；「Bangumi 评论」=
+/// [BangumiCommentsView]（Bangumi 匿名接口 + 手动匹配）。外部流没有 B 站
+/// cid，只能选 Bangumi，B 站评论选项置灰。
+enum _DrawerCommentSource {
+  bili,
+  bgm,
+}
+
 /// 外部本地媒体（v2.80.0）：本地缓存视频（B 站客户端下载的 `video.m4s` /
 /// `audio.m4s`）直接播放。
 ///
@@ -1605,6 +1617,11 @@ class PlayerPage extends StatefulWidget {
   @visibleForTesting
   final DandanApi? dandanApi;
 
+  /// Bangumi 评论客户端（**仅测试注入用**；生产传 null 由 State 自建）。
+  /// 全屏抽屉「Bangumi 评论」来源的搜索 / 分集 / 评论都走它。
+  @visibleForTesting
+  final BgmApi? bgmApi;
+
   const PlayerPage({
     super.key,
     required this.video,
@@ -1620,6 +1637,7 @@ class PlayerPage extends StatefulWidget {
     this.ruleService,
     this.ruleDownloads,
     this.dandanApi,
+    this.bgmApi,
   });
 
   @override
@@ -1658,6 +1676,9 @@ class _PlayerPageState extends State<PlayerPage>
 
   /// 弹弹play 弹幕源客户端（v2.97.0；测试注入替身）。
   late final DandanApi _dandanApi = widget.dandanApi ?? DandanApi();
+
+  /// Bangumi 评论客户端（v2.98.0，AC 批；测试注入替身）。
+  late final BgmApi _bgmApi = widget.bgmApi ?? BgmApi();
 
   /// 当前集在「已下载」索引里的条目（null = 没下载）。
   RuleDownloadEntry? _extDownloadEntry;
@@ -1889,6 +1910,15 @@ class _PlayerPageState extends State<PlayerPage>
   /// 评论页签是否已经访问过：懒建 CommentListView（开选集页签时不白白发评论
   /// 请求），访问过之后用 PageView 保留页面状态，来回切页签不重拉。
   bool _drawerCommentsVisited = false;
+
+  /// 抽屉评论页签选中的来源（v2.98.0，AC 批）；null = 按当前播放模式取默认：
+  /// B 站视频默认「B站评论」，外部流默认「Bangumi 评论」。
+  _DrawerCommentSource? _drawerCommentSourceChoice;
+
+  /// 当前生效的评论区来源：外部流没有 B 站 cid，恒为 Bangumi（B站选项置灰）。
+  _DrawerCommentSource get _drawerCommentSource => _isExternalStream
+      ? _DrawerCommentSource.bgm
+      : (_drawerCommentSourceChoice ?? _DrawerCommentSource.bili);
 
   /// 抽屉内容区 PageView 控制器（选集 = 0 / 评论 = 1）。
   /// 每次打开抽屉按目标页签重建（见 [_openFullscreenDrawer]），让首帧就停在
@@ -4702,6 +4732,18 @@ class _PlayerPageState extends State<PlayerPage>
         _ => '网络错误，站点可能打不开',
       };
 
+  /// 外部流进「Bangumi 评论」抽屉（v2.98.0，AC 批）：底栏不渲染 B 站评论键，
+  /// 由源面板入口进；非全屏先切全屏再打开抽屉评论页签。抽屉里默认 Bangumi
+  /// 来源（外部流无 cid，B 站评论不可选）。
+  Future<void> _openExternalCommentsDrawer() async {
+    if (!mounted) return;
+    if (!_fullscreen) {
+      await _toggleFullscreen();
+      if (!mounted) return;
+    }
+    _openFullscreenDrawer(_FullscreenDrawerTab.comments);
+  }
+
   /// 底栏「源 · 线路」：当前源 + 本线路集列表 + 重新解析本集 + 下载本集。
   Future<void> _showExternalSourceSheet() async {
     final ext = _ext;
@@ -4798,6 +4840,19 @@ class _PlayerPageState extends State<PlayerPage>
                   onTap: () {
                     Navigator.of(sheetContext).pop();
                     unawaited(_openDandanMatch());
+                  },
+                ),
+                // v2.98.0（AC 批）：外部流没有 B 站 cid，底栏「评论」键不渲染
+                // （B 站专有入口收掉），这里给「Bangumi 评论」一个入口 ——
+                // 进全屏并打开右侧抽屉的评论页签（默认 Bangumi 来源）。
+                ListTile(
+                  key: const ValueKey('player-ext-comments'),
+                  leading: const Icon(Icons.forum_outlined, size: 20),
+                  title: const Text('Bangumi 评论'),
+                  subtitle: const Text('全屏抽屉里查看 / 匹配这一集的评论'),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    unawaited(_openExternalCommentsDrawer());
                   },
                 ),
                 ListTile(
@@ -10127,6 +10182,7 @@ class _PlayerPageState extends State<PlayerPage>
       _fullscreen = full;
       _drawerOpen = false;
       _drawerCommentsVisited = false;
+      _drawerCommentSourceChoice = null;
       // 全屏没有下方内容区（评论区不在树里），收起态在两个方向上来回切都
       // 没有意义——退出全屏时评论区是从头重建的，信息块也一并复位成展开，
       // 免得出现「列表停在顶部、标题却是收起」的错位。
@@ -12079,21 +12135,77 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
-  /// 抽屉「评论」页签：复用 [CommentListView]（不复制评论实现）。
-  /// 与内嵌评论区同一套能力（区头计数 / 排序词条 / 写操作总开关）；横向滑动
-  /// 交给外层 PageView 切页签，故关掉列表自己的整片横滑切排序（词条仍可点）。
+  /// 抽屉「评论」页签：顶部「评论区来源」切换 + 对应来源的评论列表。
+  ///
+  /// - 「B站评论」→ 现有 [CommentListView]（不复制评论实现；区头计数 / 排序
+  ///   词条 / 写操作总开关照旧；横向滑动交给外层 PageView 切页签，故关掉列表
+  ///   自己的整片横滑切排序，词条仍可点）；
+  /// - 「Bangumi 评论」→ [BangumiCommentsView]（Bangumi 匿名接口 + 手动匹配，
+  ///   见 services/bgm_api.dart）；
+  /// - 外部流没有 B 站 cid：默认 Bangumi，「B站评论」选项置灰不可选。
   Widget _buildDrawerComments() {
-    return ListenableBuilder(
-      listenable: UiPrefsStore.instance,
-      builder: (context, _) => CommentListView(
-        key: ValueKey('drawer-comments-${_video.bvid}-$_currentPageIndex'),
-        video: _video,
-        showCountHeader: true,
-        onOpenVideo: openVideoInNewPlayer,
-        enableSortSwipe: true,
-        enableSortSwipeGesture: false,
-        enableCompose: UiPrefsStore.instance.writeActionsEnabled,
-      ),
+    final source = _drawerCommentSource;
+    final external = _isExternalStream;
+    final mediaKey = _dandanMediaKey;
+    final keyword = (external ? _ext!.title : _video.title).trim();
+    return Column(
+      key: const ValueKey('player-drawer-comments-column'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(
+              kSpace12, kSpace8, kSpace12, kSpace8),
+          child: SegmentedButton<_DrawerCommentSource>(
+            key: const ValueKey('player-drawer-comment-source'),
+            showSelectedIcon: false,
+            style: const ButtonStyle(
+              visualDensity: VisualDensity.compact,
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            segments: <ButtonSegment<_DrawerCommentSource>>[
+              ButtonSegment<_DrawerCommentSource>(
+                value: _DrawerCommentSource.bili,
+                enabled: !external,
+                label: const Text('B站评论'),
+              ),
+              const ButtonSegment<_DrawerCommentSource>(
+                value: _DrawerCommentSource.bgm,
+                label: Text('Bangumi 评论'),
+              ),
+            ],
+            selected: <_DrawerCommentSource>{source},
+            onSelectionChanged: (selection) {
+              if (selection.isEmpty) return;
+              final next = selection.first;
+              if (next == _DrawerCommentSource.bili && external) return;
+              if (_drawerCommentSourceChoice == next) return;
+              setState(() => _drawerCommentSourceChoice = next);
+            },
+          ),
+        ),
+        Expanded(
+          child: source == _DrawerCommentSource.bgm
+              ? BangumiCommentsView(
+                  key: ValueKey('drawer-bgm-comments-$mediaKey'),
+                  mediaKey: mediaKey,
+                  initialKeyword: keyword,
+                  api: _bgmApi,
+                )
+              : ListenableBuilder(
+                  listenable: UiPrefsStore.instance,
+                  builder: (context, _) => CommentListView(
+                    key: ValueKey(
+                        'drawer-comments-${_video.bvid}-$_currentPageIndex'),
+                    video: _video,
+                    showCountHeader: true,
+                    onOpenVideo: openVideoInNewPlayer,
+                    enableSortSwipe: true,
+                    enableSortSwipeGesture: false,
+                    enableCompose: UiPrefsStore.instance.writeActionsEnabled,
+                  ),
+                ),
+        ),
+      ],
     );
   }
 
