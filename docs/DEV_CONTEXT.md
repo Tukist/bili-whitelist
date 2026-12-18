@@ -174,6 +174,7 @@ bash app/tools/gate.sh --quick                  # 只有 analyze
 # 发版前全量门禁：analyze + 279 个测试文件分 7 批 + build apk --debug
 bash app/tools/gate.sh
 bash app/tools/gate.sh --no-build               # 不构建 APK
+bash app/tools/gate.sh --no-retry               # 不做失败文件单跑复核（默认会复核）
 
 # 单跑一个测试（不经过门禁）
 cd app && flutter test test/history_store_test.dart
@@ -183,7 +184,8 @@ cd app && flutter test test/history_store_test.dart
 bash app/tools/release_all.sh 2.71.0 --notes C:/Users/HP/.kimi-tmp/v2710.md
 ```
 
-- 门禁脚本：`app/tools/gate.sh`（见第 7 节）
+- 门禁脚本：`app/tools/gate.sh`（见第 7 节）；批失败会打印失败摘要并单跑失败文件复核
+  （`--no-retry` 关闭）；CI 见 `.github/workflows/ci.yml`（push `main` / PR 跑 `gate.sh --no-build`）
 - 发布脚本：`app/tools/release_all.sh`（文件头有全部开关：`--all-abis` / `--with-screenshots` / `--no-push` / `--dry-run`）
 - **push 走 SSH over 443**（`AMOTV_PUSH_REMOTE` 可覆盖，默认
   `ssh://git@ssh.github.com:443/Tukist/bili-whitelist.git`，不读 `git remote get-url origin`）；
@@ -1785,9 +1787,15 @@ v2.74.0 加 MOBI）**：
 - 分层策略：
   - **开发中**：`bash app/tools/gate.sh --quick test/你改的_test.dart`（analyze + 目标文件）
   - **提交前 / 发版前**：`bash app/tools/gate.sh`（全量 + 构建）
-- `gate.sh` 的行为：每批 ≤45 个测试文件；失败立刻退出并打印「哪一步 / 哪一批 / 出错行 +
-  日志末尾 30 行」；最后一行 `GATE OK` 或 `GATE FAILED`；临时文件在 `mktemp -d` 里，
-  `trap` 清理。
+- `gate.sh` 的行为：每批 ≤45 个测试文件；批失败时先打印失败用例摘要（`[E]` 块：
+  文件 / 用例名 / Expected·Actual / 堆栈，约 40 行），再把日志里解析出的失败测试文件
+  逐个单跑复核——单跑通过打印「⚠️ 疑似偶发（单跑通过）」并视为该批通过继续，单跑仍失败
+  打印「❌ 稳定失败」并 `GATE FAILED`，解析不出失败文件则按失败处理；`--no-retry` 关闭
+  复核（失败即退出，只看摘要）；`GATE_TEST_JOBS=N` 可给 `flutter test` 加 `-j N`（CI 用）。
+  最后一行 `GATE OK` 或 `GATE FAILED`；临时文件在 `mktemp -d` 里，`trap` 清理。
+- CI：`.github/workflows/ci.yml`（push `main` / `pull_request`：Flutter 3.32.6 + Java 17 →
+  `flutter pub get` → `bash app/tools/gate.sh --no-build`，即 analyze + 分批全量测试，
+  不构建 APK；同分支旧运行会被 `concurrency` 取消）。
 - **永远不要**：`flutter test -d <设备>`、在模拟器上跑 `integration_test`（会重装清数据）。
 
 ---
