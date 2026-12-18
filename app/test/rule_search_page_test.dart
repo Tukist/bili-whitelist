@@ -379,6 +379,49 @@ void main() {
     expect(find.textContaining('规则没匹配到结果'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('规则还在异步读盘时立刻点搜索：等读完照常搜（不再静默丢弃首次点击）',
+      (tester) async {
+    final gate = Completer<void>();
+    final store = _SlowRuleStore([_rule(name: '延迟源')], gate);
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(411, 914);
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(MaterialApp(
+      home: RuleSearchPage(
+        ruleStore: store,
+        service: VideoRuleService(fetcher: _fetcher()),
+      ),
+    ));
+    await tester.pump(); // 首帧：_rules 还是 null（getAll 卡在 gate）
+
+    await tester.enterText(find.byType(TextField), '测试');
+    await tester.tap(find.text('搜索'));
+    await tester.pump();
+    expect(find.text('测试番剧'), findsNothing, reason: '规则没读完，搜索还在等');
+
+    gate.complete();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.textContaining('延迟源 · 2 条 · 正常'), findsOneWidget);
+    expect(find.text('测试番剧'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+}
+
+/// 假 store：getAll 等 gate 放行才返回（模拟进页面瞬间规则还在异步读盘）。
+class _SlowRuleStore extends VideoRuleStore {
+  _SlowRuleStore(this.rules, this.gate);
+
+  final List<VideoRule> rules;
+  final Completer<void> gate;
+
+  @override
+  Future<List<VideoRule>> getAll() async {
+    await gate.future;
+    return rules;
+  }
 }
 
 Map<String, dynamic> _apiRuleJson({

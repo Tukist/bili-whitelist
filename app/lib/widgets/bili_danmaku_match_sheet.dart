@@ -145,6 +145,9 @@ class _BiliDanmakuMatchSheetState extends State<BiliDanmakuMatchSheet> {
       _searched = true;
       if (res.ok) {
         _subjects = res.data ?? const [];
+      } else if (res.error == BiliDmErrorKind.empty) {
+        // 两边都搜不到不算错误：走空态文案（同 ok 空列表）
+        _subjects = const [];
       } else {
         _subjects = const [];
         _stepError = res.message.isEmpty ? '搜索失败，请稍后重试' : res.message;
@@ -160,9 +163,13 @@ class _BiliDanmakuMatchSheetState extends State<BiliDanmakuMatchSheet> {
       _matchError = null;
       _episodes = const [];
     });
-    final res = await widget.service.fetchEpisodes(seasonId: subject.seasonId);
+    // 番剧/影视走 seasonId；视频回退条目（seasonId=0）靠 bvid 取单集
+    final res = await widget.service.fetchEpisodes(
+      seasonId: subject.seasonId,
+      bvid: subject.bvid,
+    );
     if (!mounted) return;
-    if (_selected?.seasonId != subject.seasonId) return; // 期间已返回列表
+    if (!identical(_selected, subject)) return; // 期间已返回列表 / 换了条目
     setState(() {
       _loadingEpisodes = false;
       if (res.ok) {
@@ -201,10 +208,14 @@ class _BiliDanmakuMatchSheetState extends State<BiliDanmakuMatchSheet> {
       key: kBiliDmMatchSheetKey,
       color: kBiliDmMatchSheetBg,
       child: SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
+        child: Padding(
+          padding:
+              EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
             Padding(
               padding: const EdgeInsets.fromLTRB(
                   kSpace16, kSpace12, kSpace4, kSpace4),
@@ -306,7 +317,7 @@ class _BiliDanmakuMatchSheetState extends State<BiliDanmakuMatchSheet> {
                   ],
                 ),
               ),
-            Flexible(child: _buildBody()),
+            _buildBody(),
             Padding(
               padding: const EdgeInsets.fromLTRB(
                   kSpace16, kSpace8, kSpace16, kSpace4),
@@ -317,7 +328,9 @@ class _BiliDanmakuMatchSheetState extends State<BiliDanmakuMatchSheet> {
               ),
             ),
             SizedBox(height: kSpace8 + MediaQuery.viewPaddingOf(context).bottom),
-          ],
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -427,7 +440,7 @@ class _BiliDanmakuMatchSheetState extends State<BiliDanmakuMatchSheet> {
                 style: kTypeBodyS.copyWith(color: _kMatchErrorInk),
               ),
             ),
-          Flexible(child: _buildEpisodeList()),
+          _buildEpisodeList(),
         ],
       );
     }
@@ -455,10 +468,13 @@ class _BiliDanmakuMatchSheetState extends State<BiliDanmakuMatchSheet> {
   Widget _buildSubjectList() {
     return ListView.builder(
       shrinkWrap: true,
+      // 外层整页已可滚：内层列表不再自己滚
+      physics: const NeverScrollableScrollPhysics(),
       itemCount: _subjects.length,
       itemBuilder: (context, i) {
         final s = _subjects[i];
         final sub = [
+          // 视频回退条目 typeLabel 固定为「视频」：与番剧/影视区分
           if (s.typeLabel.isNotEmpty) s.typeLabel,
           if (s.indexShow.isNotEmpty) s.indexShow,
         ].join(' · ');
@@ -492,6 +508,7 @@ class _BiliDanmakuMatchSheetState extends State<BiliDanmakuMatchSheet> {
     final subject = _selected!;
     return ListView.builder(
       shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
       itemCount: _episodes.length,
       itemBuilder: (context, i) {
         final ep = _episodes[i];

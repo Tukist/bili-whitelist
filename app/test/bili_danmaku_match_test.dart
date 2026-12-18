@@ -14,6 +14,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:bili_whitelist_app/api/bilibili_api.dart';
 import 'package:bili_whitelist_app/models/danmaku.dart';
 import 'package:bili_whitelist_app/models/media_search_result.dart';
+import 'package:bili_whitelist_app/models/search_result.dart';
 import 'package:bili_whitelist_app/services/bili_danmaku_match.dart';
 
 MediaSearchResult _media(
@@ -54,12 +55,30 @@ Danmaku _dm(String text) => Danmaku(
       text: text,
     );
 
-/// 假 BiliApi：只覆盖本批用到的三个方法，记录调用。
+SearchResult _videoResult(
+  String bvid,
+  String title, {
+  String author = 'UP主',
+  String cover = '',
+}) =>
+    SearchResult(
+      bvid: bvid,
+      title: title,
+      cover: cover,
+      author: author,
+      durationSec: 60,
+      playCount: 100,
+      pubDate: 0,
+    );
+
+/// 假 BiliApi：只覆盖本批用到的方法，记录调用。
 class _FakeBiliApi extends BiliApi {
   final List<String> searchedTypes = [];
   final List<String> searchedKeywords = [];
   final List<int> episodeSeasonIds = [];
   final List<int> danmakuCids = [];
+  final List<String> videoSearchKeywords = [];
+  final List<String> videoMetaBvids = [];
 
   Map<String, MediaSearchPageResult> searchResults = {};
   Map<String, Object> searchThrows = {};
@@ -67,6 +86,14 @@ class _FakeBiliApi extends BiliApi {
   Map<int, Object> seasonThrows = {};
   Map<int, List<Danmaku>> comments = {};
   Map<int, Object> commentThrows = {};
+
+  /// 视频回退搜索（searchVideo）：默认空结果；可设结果 / 抛错。
+  List<SearchResult> videoResults = const [];
+  Object? videoSearchThrows;
+
+  /// 视频信息（fetchVideoMeta）：bvid → data 对象；可设抛错。
+  Map<String, Map<String, dynamic>> videoMetas = {};
+  Map<String, Object> videoMetaThrows = {};
 
   @override
   Future<MediaSearchPageResult> searchMedia(
@@ -80,6 +107,30 @@ class _FakeBiliApi extends BiliApi {
     if (err != null) throw err;
     return searchResults[searchType] ??
         const MediaSearchPageResult(results: [], totalCount: 0, hasMore: false);
+  }
+
+  @override
+  Future<SearchPageResult> searchVideo(
+    String keyword, {
+    int page = 1,
+    String order = 'totalrank',
+  }) async {
+    videoSearchKeywords.add(keyword);
+    final err = videoSearchThrows;
+    if (err != null) throw err;
+    return SearchPageResult(
+      results: videoResults,
+      totalCount: videoResults.length,
+      hasMore: false,
+    );
+  }
+
+  @override
+  Future<Map<String, dynamic>> fetchVideoMeta(String bvid) async {
+    videoMetaBvids.add(bvid);
+    final err = videoMetaThrows[bvid];
+    if (err != null) throw err;
+    return videoMetas[bvid] ?? <String, dynamic>{};
   }
 
   @override
@@ -219,7 +270,7 @@ void main() {
       expect(res3.message, isNotEmpty);
     });
 
-    test('空关键词不请求接口；接口成功但无结果返回 ok 空列表', () async {
+    test('空关键词不请求接口；两边都空 → empty 错误（新增视频回退后）', () async {
       final api = _FakeBiliApi();
       final service = BiliDanmakuMatchService(api: api);
 
@@ -227,10 +278,95 @@ void main() {
       expect(empty.ok, isTrue);
       expect(empty.data, isEmpty);
       expect(api.searchedTypes, isEmpty);
+      expect(api.videoSearchKeywords, isEmpty, reason: '空关键词也不走视频回退');
 
+      // AF 批行为变化：media 空后回退视频搜索，两边都空不再返回 ok 空列表，
+      // 而是归 empty 错误（弹层把 empty 当空态渲染，文案仍是「没有搜到相关条目」）。
       final none = await service.searchSubjects('不存在的番');
-      expect(none.ok, isTrue);
-      expect(none.data, isEmpty);
+      expect(none.ok, isFalse);
+      expect(none.error, BiliDmErrorKind.empty);
+      expect(none.message, isNotEmpty);
+      expect(api.searchedTypes,
+          [MediaSearchTypes.bangumi, MediaSearchTypes.film]);
+      expect(api.videoSearchKeywords, ['不存在的番']);
+    });
+
+    test('media 搜索为空 → 回退 searchVideo，视频结果映射为视频条目', () async {
+      final api = _FakeBiliApi()
+        ..videoResults = [
+          _videoResult('BV1VIDEO001', '进击的巨人 第一集',
+              author: '某UP主', cover: 'https://i0.hdslb.com/v.jpg'),
+          _videoResult('', '无 bvid 脏条目'),
+        ];
+      final service = BiliDanmakuMatchService(api: api);
+
+      final res = await service.searchSubjects('  进击的巨人  ');
+
+      expect(res.ok, isTrue);
+      expect(api.searchedTypes,
+          [MediaSearchTypes.bangumi, MediaSearchTypes.film]);
+      expect(api.videoSearchKeywords, ['进击的巨人']);
+      final list = res.data!;
+      expect(list, hasLength(1));
+      final video = list.single;
+      expect(video.isVideo, isTrue);
+      expect(video.bvid, 'BV1VIDEO001');
+      expect(video.seasonId, 0, reason: '视频条目用 0 哨兵');
+      expect(video.subjectTitle, '进击的巨人 第一集');
+      expect(video.typeLabel, '视频');
+      expect(video.indexShow, '某UP主');
+      expect(video.cover, 'https://i0.hdslb.com/v.jpg');
+    });
+
+    test('media 有结果时不调 searchVideo（保持原行为）', () async {
+      final api = _FakeBiliApi()
+        ..searchResults = {
+          MediaSearchTypes.bangumi: MediaSearchPageResult(
+            results: [_media(100, '进击的巨人')],
+            totalCount: 1,
+            hasMore: false,
+          ),
+        }
+        ..videoResults = [_videoResult('BV1SHOULDNOT', '不该出现')];
+      final service = BiliDanmakuMatchService(api: api);
+
+      final res = await service.searchSubjects('进击的巨人');
+
+      expect(res.ok, isTrue);
+      expect(res.data!.map((s) => s.subjectTitle).toList(), ['进击的巨人']);
+      expect(res.data!.single.isVideo, isFalse);
+      expect(api.videoSearchKeywords, isEmpty, reason: 'media 有结果不回退视频');
+    });
+
+    test('media 全失败且视频回退也空 → 仍返回 media 失败原因', () async {
+      final api = _FakeBiliApi()
+        ..searchThrows = {
+          MediaSearchTypes.bangumi:
+              const BiliApiException(code: -412, message: '搜索接口被风控拦截，请稍后再搜'),
+          MediaSearchTypes.film:
+              const BiliApiException(code: -412, message: '搜索接口被风控拦截，请稍后再搜'),
+        };
+      final service = BiliDanmakuMatchService(api: api);
+
+      final res = await service.searchSubjects('x');
+
+      expect(res.ok, isFalse);
+      expect(res.error, BiliDmErrorKind.api);
+      expect(res.message, '搜索接口被风控拦截，请稍后再搜');
+      expect(api.videoSearchKeywords, ['x'], reason: 'media 空也会回退视频');
+    });
+
+    test('media 空且视频回退抛错 → 返回视频失败原因', () async {
+      final api = _FakeBiliApi()
+        ..videoSearchThrows =
+            const BiliApiException(code: -412, message: '搜索接口被风控拦截，请稍后再搜');
+      final service = BiliDanmakuMatchService(api: api);
+
+      final res = await service.searchSubjects('x');
+
+      expect(res.ok, isFalse);
+      expect(res.error, BiliDmErrorKind.api);
+      expect(res.message, '搜索接口被风控拦截，请稍后再搜');
     });
   });
 
@@ -293,6 +429,62 @@ void main() {
       expect(invalid.ok, isFalse);
       expect(invalid.error, BiliDmErrorKind.empty);
       expect(api.episodeSeasonIds, [100, 404], reason: '非法 seasonId 不请求');
+    });
+
+    test('视频回退条目（bvid）：fetchVideoMeta 取 cid → 单集；pages[0] 兜底', () async {
+      final api = _FakeBiliApi()
+        ..videoMetas = {
+          'BV1VIDEO001': {
+            'cid': 88001,
+            'title': '进击的巨人 第一集',
+            'pages': [
+              {'cid': 88001, 'part': '正片'},
+            ],
+          },
+          'BV1PAGESONLY': {
+            'title': '',
+            'pages': [
+              {'cid': 88002, 'part': ''},
+            ],
+          },
+        };
+      final service = BiliDanmakuMatchService(api: api);
+
+      final res = await service.fetchEpisodes(seasonId: 0, bvid: 'BV1VIDEO001');
+      expect(res.ok, isTrue);
+      expect(api.videoMetaBvids, ['BV1VIDEO001']);
+      expect(api.episodeSeasonIds, isEmpty, reason: '视频条目不走 fetchPgcSeason');
+      final ep = res.data!.single;
+      expect(ep.cid, 88001);
+      expect(ep.title, '正片');
+      expect(ep.index, 1);
+
+      final fallback =
+          await service.fetchEpisodes(seasonId: 0, bvid: 'BV1PAGESONLY');
+      expect(fallback.ok, isTrue);
+      expect(fallback.data!.single.cid, 88002);
+      expect(fallback.data!.single.title, '正片');
+    });
+
+    test('视频条目 fetchVideoMeta 失败 / 无 cid → 可读错误，不抛', () async {
+      final api = _FakeBiliApi()
+        ..videoMetaThrows = {
+          'BV1ERR': const BiliApiException(code: -404, message: '视频不存在或已下架'),
+        }
+        ..videoMetas = {
+          'BV1NOCID': {'title': '没有 cid', 'pages': []},
+        };
+      final service = BiliDanmakuMatchService(api: api);
+
+      final err = await service.fetchEpisodes(seasonId: 0, bvid: 'BV1ERR');
+      expect(err.ok, isFalse);
+      expect(err.error, BiliDmErrorKind.api);
+      expect(err.message, '视频不存在或已下架');
+
+      final noCid = await service.fetchEpisodes(seasonId: 0, bvid: 'BV1NOCID');
+      expect(noCid.ok, isFalse);
+      expect(noCid.error, BiliDmErrorKind.empty);
+      expect(noCid.message, isNotEmpty);
     });
   });
 
@@ -469,6 +661,31 @@ void main() {
       final raw = jsonDecode(prefs.getString(kBiliDmMatchPrefsKey)!) as Map;
       expect(raw.keys.toSet(), {'cid:good', 'cid:num-str', 'cid:new'},
           reason: '保存时坏条目被过滤掉');
+    });
+
+    test('视频回退条目（seasonId=0 + bvid）可保存读回；无 bvid 的 0 仍拒绝', () async {
+      const videoMatch = BiliDanmakuMatch(
+        seasonId: 0,
+        episodeCid: 88001,
+        bvid: 'BV1VIDEO001',
+        subjectTitle: '视频标题',
+        episodeTitle: '正片',
+        at: 1700000000000,
+      );
+      expect(await saveBiliDanmakuMatch('cid:2001', videoMatch), isTrue);
+      final got = await loadBiliDanmakuMatch('cid:2001');
+      expect(got, isNotNull);
+      expect(got!.seasonId, 0);
+      expect(got.episodeCid, 88001);
+      expect(got.bvid, 'BV1VIDEO001');
+      expect(got.subjectTitle, '视频标题');
+      expect(got.episodeTitle, '正片');
+
+      expect(
+        await saveBiliDanmakuMatch(
+            'cid:2002', const BiliDanmakuMatch(seasonId: 0, episodeCid: 1)),
+        isFalse,
+      );
     });
   });
 }

@@ -503,5 +503,56 @@ void main() {
       expect(find.text(kBgmNoCommentsTitle), findsOneWidget);
       expect(find.text('新评论'), findsNothing);
     });
+
+    testWidgets('横屏 + 键盘弹起（viewInsets 300）时匹配弹层不溢出（可滚）',
+        (tester) async {
+      final api = _FakeBgmApi(
+        subjects: const [
+          BgmSubject(id: 253, name: 'Cowboy Bebop', nameCn: '星际牛仔'),
+        ],
+        episodes: const [
+          BgmEpisode(id: 1027, ep: 1, sort: 1, title: '第1话'),
+        ],
+      );
+      // 横屏 2400x1080 @ 2.625 → 逻辑 914 x 411
+      tester.view.devicePixelRatio = 2.625;
+      tester.view.physicalSize = const Size(2400, 1080);
+      addTearDown(tester.view.reset);
+
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: BangumiCommentsView(
+            mediaKey: 'cid:1001',
+            initialKeyword: '星际牛仔',
+            api: api,
+          ),
+        ),
+      ));
+      await _pumpUntil(
+        tester,
+        () => find.text(kBgmMatchActionLabel).evaluate().isNotEmpty,
+      );
+      await tester.tap(find.text(kBgmMatchActionLabel));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byKey(kBgmMatchSheetKey), findsOneWidget);
+      await _pumpUntil(
+        tester,
+        () => find.byKey(const ValueKey('bgm-subject-0')).evaluate().isNotEmpty,
+      );
+
+      // 模拟软键盘弹起（逻辑高度 300 → 物理 300 * 2.625）
+      tester.view.viewInsets = const FakeViewPadding(bottom: 300 * 2.625);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pump(const Duration(milliseconds: 200));
+
+      expect(tester.takeException(), isNull,
+          reason: '横屏弹键盘时弹层底部不得溢出');
+      expect(find.byKey(kBgmMatchSheetKey), findsOneWidget);
+      expect(find.byKey(kBgmMatchKeywordKey), findsOneWidget);
+      expect(find.byType(SingleChildScrollView), findsWidgets,
+          reason: '内容放在可滚容器里，矮窗可滚不溢出');
+    });
   });
 }

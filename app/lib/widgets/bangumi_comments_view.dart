@@ -1017,6 +1017,8 @@ class _BgmMatchSheetState extends State<BgmMatchSheet> {
     }
     return ListView.builder(
       shrinkWrap: true,
+      // 外层整页已可滚：内层列表不再自己滚（避免手势被内层吞掉）
+      physics: const NeverScrollableScrollPhysics(),
       itemCount: _subjects.length,
       itemBuilder: (context, i) {
         final s = _subjects[i];
@@ -1063,6 +1065,7 @@ class _BgmMatchSheetState extends State<BgmMatchSheet> {
     final subject = _selected!;
     return ListView.builder(
       shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
       itemCount: _episodes.length,
       itemBuilder: (context, i) {
         final ep = _episodes[i];
@@ -1093,12 +1096,18 @@ class _BgmMatchSheetState extends State<BgmMatchSheet> {
   @override
   Widget build(BuildContext context) {
     final palette = context.palette;
+    // 键盘避让：底部弹起键盘时把内容整体顶上去（横屏 / 矮窗下高度不够时
+    // 整块内容可滚，不再报 BOTTOM OVERFLOWED）。
     return SafeArea(
       key: kBgmMatchSheetKey,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
+      child: Padding(
+        padding:
+            EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
           Padding(
             padding: const EdgeInsets.fromLTRB(
                 kSpace16, kSpace12, kSpace4, kSpace4),
@@ -1201,13 +1210,13 @@ class _BgmMatchSheetState extends State<BgmMatchSheet> {
                 ],
               ),
             ),
-          Flexible(
-            child: _selected == null
-                ? _buildSubjectList(context)
-                : _buildEpisodeList(context),
-          ),
+          _selected == null
+              ? _buildSubjectList(context)
+              : _buildEpisodeList(context),
           SizedBox(height: kSpace8 + MediaQuery.viewPaddingOf(context).bottom),
-        ],
+            ],
+          ),
+        ),
       ),
     );
   }

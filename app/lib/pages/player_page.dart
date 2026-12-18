@@ -8577,6 +8577,8 @@ class _PlayerPageState extends State<PlayerPage>
         episodeCid: episode.cid,
         episodeTitle: episode.title,
         subjectTitle: subject.subjectTitle,
+        // 视频回退条目 seasonId=0，靠 bvid 让匹配记忆可保存 / 读回
+        bvid: subject.bvid,
       ),
     );
     if (!mounted) return;

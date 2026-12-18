@@ -141,119 +141,127 @@ class _DandanMatchSheetState extends State<DandanMatchSheet> {
 
   @override
   Widget build(BuildContext context) {
+    // 键盘避让：底部弹起键盘时内容顶上去；横屏 / 矮窗下整块内容可滚不溢出。
     return SafeArea(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
-            child: Row(
-              children: [
-                const Expanded(
+      child: Padding(
+        padding:
+            EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        '从弹弹play匹配弹幕',
+                        style: TextStyle(color: kPlayerOn, fontSize: 14),
+                      ),
+                    ),
+                    IconButton(
+                      key: const ValueKey('dandan-match-close'),
+                      tooltip: '关闭',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => Navigator.of(context).maybePop(),
+                      icon: const Icon(Icons.close,
+                          color: kPlayerOnDim, size: 20),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const ValueKey('dandan-match-keyword'),
+                        controller: _keywordCtrl,
+                        style: const TextStyle(color: kPlayerOn, fontSize: 14),
+                        cursorColor: kPlayerOn,
+                        textInputAction: TextInputAction.search,
+                        onSubmitted: (_) => _search(),
+                        decoration: InputDecoration(
+                          hintText: '番剧名称',
+                          hintStyle: const TextStyle(
+                              color: kPlayerOff, fontSize: 13),
+                          isDense: true,
+                          filled: true,
+                          fillColor: const Color(0xFF2A2A2E),
+                          contentPadding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 10),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(8),
+                            borderSide: BorderSide.none,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton(
+                      key: const ValueKey('dandan-match-search'),
+                      onPressed: _searching ? null : _search,
+                      child: Text(_searching ? '搜索中…' : '搜索'),
+                    ),
+                  ],
+                ),
+              ),
+              if (_error != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
                   child: Text(
-                    '从弹弹play匹配弹幕',
-                    style: TextStyle(color: kPlayerOn, fontSize: 14),
+                    _error!,
+                    key: const ValueKey('dandan-match-error'),
+                    style:
+                        const TextStyle(color: Color(0xFFFF9E80), fontSize: 12),
                   ),
                 ),
-                IconButton(
-                  key: const ValueKey('dandan-match-close'),
-                  tooltip: '关闭',
-                  visualDensity: VisualDensity.compact,
-                  onPressed: () => Navigator.of(context).maybePop(),
-                  icon: const Icon(Icons.close, color: kPlayerOnDim, size: 20),
+              if (_searching || _loadingEpisodes)
+                const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                  child: LinearProgressIndicator(minHeight: 2),
                 ),
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    key: const ValueKey('dandan-match-keyword'),
-                    controller: _keywordCtrl,
-                    style: const TextStyle(color: kPlayerOn, fontSize: 14),
-                    cursorColor: kPlayerOn,
-                    textInputAction: TextInputAction.search,
-                    onSubmitted: (_) => _search(),
-                    decoration: InputDecoration(
-                      hintText: '番剧名称',
-                      hintStyle:
-                          const TextStyle(color: kPlayerOff, fontSize: 13),
-                      isDense: true,
-                      filled: true,
-                      fillColor: const Color(0xFF2A2A2E),
-                      contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 10),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        borderSide: BorderSide.none,
+              if (_selected != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(8, 4, 16, 0),
+                  child: Row(
+                    children: [
+                      IconButton(
+                        key: const ValueKey('dandan-match-back'),
+                        tooltip: '返回搜索结果',
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => setState(() {
+                          _selected = null;
+                          _episodes = const [];
+                          _error = null;
+                        }),
+                        icon: const Icon(Icons.arrow_back,
+                            color: kPlayerOnDim, size: 20),
                       ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                FilledButton(
-                  key: const ValueKey('dandan-match-search'),
-                  onPressed: _searching ? null : _search,
-                  child: Text(_searching ? '搜索中…' : '搜索'),
-                ),
-              ],
-            ),
-          ),
-          if (_error != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-              child: Text(
-                _error!,
-                key: const ValueKey('dandan-match-error'),
-                style: const TextStyle(color: Color(0xFFFF9E80), fontSize: 12),
-              ),
-            ),
-          if (_searching || _loadingEpisodes)
-            const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              child: LinearProgressIndicator(minHeight: 2),
-            ),
-          if (_selected != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(8, 4, 16, 0),
-              child: Row(
-                children: [
-                  IconButton(
-                    key: const ValueKey('dandan-match-back'),
-                    tooltip: '返回搜索结果',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => setState(() {
-                      _selected = null;
-                      _episodes = const [];
-                      _error = null;
-                    }),
-                    icon: const Icon(Icons.arrow_back,
-                        color: kPlayerOnDim, size: 20),
-                  ),
-                  Expanded(
-                    child: Text(
-                      _selected!.animeTitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: kPlayerOn,
-                        fontSize: 14,
-                        fontWeight: FontWeight.w600,
+                      Expanded(
+                        child: Text(
+                          _selected!.animeTitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: kPlayerOn,
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
                       ),
-                    ),
+                    ],
                   ),
-                ],
-              ),
-            ),
-          Flexible(
-            child: _selected == null ? _buildAnimeList() : _buildEpisodeList(),
+                ),
+              _selected == null ? _buildAnimeList() : _buildEpisodeList(),
+              SizedBox(
+                  height: 8 + MediaQuery.viewPaddingOf(context).bottom),
+            ],
           ),
-          SizedBox(height: 8 + MediaQuery.viewPaddingOf(context).bottom),
-        ],
+        ),
       ),
     );
   }
@@ -271,6 +279,7 @@ class _DandanMatchSheetState extends State<DandanMatchSheet> {
     }
     return ListView.builder(
       shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
       itemCount: _animes.length,
       itemBuilder: (context, i) {
         final anime = _animes[i];
@@ -312,6 +321,7 @@ class _DandanMatchSheetState extends State<DandanMatchSheet> {
     }
     return ListView.builder(
       shrinkWrap: true,
+      physics: const NeverScrollableScrollPhysics(),
       itemCount: _episodes.length,
       itemBuilder: (context, i) {
         final ep = _episodes[i];

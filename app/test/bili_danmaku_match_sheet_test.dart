@@ -13,18 +13,29 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:bili_whitelist_app/api/bilibili_api.dart';
 import 'package:bili_whitelist_app/models/danmaku.dart';
 import 'package:bili_whitelist_app/models/media_search_result.dart';
+import 'package:bili_whitelist_app/models/search_result.dart';
 import 'package:bili_whitelist_app/services/bili_danmaku_match.dart';
 import 'package:bili_whitelist_app/theme/app_tokens.dart';
 import 'package:bili_whitelist_app/widgets/bili_danmaku_match_sheet.dart';
 
 class _FakeBiliApi extends BiliApi {
   final List<String> searchedKeywords = [];
+  final List<String> videoSearched = [];
+  final List<String> videoMetaBvids = [];
   int seasonsCalls = 0;
   final List<int> danmakuCids = [];
 
   List<MediaSearchResult> bangumi = const [];
   List<MediaSearchResult> film = const [];
   Object? searchThrows;
+
+  /// 视频回退搜索（media 空时调用）：默认空结果。
+  List<SearchResult> videos = const [];
+  Object? videoSearchThrows;
+
+  /// 视频信息（fetchVideoMeta，视频条目取单集 cid）。
+  Map<String, Map<String, dynamic>> videoMetas = {};
+  Object? videoMetaThrows;
 
   List<PgcEpisode> episodes = const [];
   Object? seasonThrows;
@@ -47,6 +58,30 @@ class _FakeBiliApi extends BiliApi {
       totalCount: list.length,
       hasMore: false,
     );
+  }
+
+  @override
+  Future<SearchPageResult> searchVideo(
+    String keyword, {
+    int page = 1,
+    String order = 'totalrank',
+  }) async {
+    videoSearched.add(keyword);
+    final err = videoSearchThrows;
+    if (err != null) throw err;
+    return SearchPageResult(
+      results: videos,
+      totalCount: videos.length,
+      hasMore: false,
+    );
+  }
+
+  @override
+  Future<Map<String, dynamic>> fetchVideoMeta(String bvid) async {
+    videoMetaBvids.add(bvid);
+    final err = videoMetaThrows;
+    if (err != null) throw err;
+    return videoMetas[bvid] ?? <String, dynamic>{};
   }
 
   @override
@@ -292,12 +327,63 @@ void main() {
     expect(find.text('请输入番剧或影视名称'), findsOneWidget);
     expect(api.searchedKeywords, isEmpty);
 
-    // 搜一个不存在的关键词 → 空态
+    // 搜一个不存在的关键词 → 空态（media 空后回退视频搜索，仍为空 → 空态）
     api.bangumi = const [];
     await tester.enterText(find.byKey(kBiliDmMatchKeywordKey), '不存在');
     await tester.tap(find.byKey(kBiliDmMatchSearchKey));
     await _labels(tester, '没有搜到相关条目');
     expect(find.text('没有搜到相关条目'), findsOneWidget);
+    expect(api.videoSearched, contains('不存在'));
+  });
+
+  testWidgets('media 搜不到时回退视频搜索：条目带「视频」标识 → 单集 → 回调',
+      (tester) async {
+    final api = _FakeBiliApi()
+      ..bangumi = const []
+      ..videos = const [
+        SearchResult(
+          bvid: 'BV1VIDEO001',
+          title: '进击的巨人 解说',
+          cover: '',
+          author: '某UP主',
+          durationSec: 300,
+          playCount: 1000,
+          pubDate: 0,
+        ),
+      ]
+      ..videoMetas = {
+        'BV1VIDEO001': {
+          'cid': 88001,
+          'title': '进击的巨人 解说',
+          'pages': [
+            {'cid': 88001, 'part': '正片'},
+          ],
+        },
+      }
+      ..comments = [_dm('视频弹幕一')];
+    final matched = <String>[];
+    await _pumpSheet(tester, api, onMatched: (s, e, c) {
+      matched.add('${s.isVideo}/${s.seasonId}/${e.cid}/${e.title}/${c.length}');
+    });
+
+    expect(api.videoSearched, ['进击的巨人']);
+    expect(find.byKey(const ValueKey('bili-dm-subject-0')), findsOneWidget);
+    expect(find.text('进击的巨人 解说'), findsOneWidget);
+    expect(find.text('视频 · 某UP主'), findsOneWidget, reason: '视频来源有「视频」标识');
+
+    // 点条目 → 走 fetchVideoMeta 取单集
+    await tester.tap(find.byKey(const ValueKey('bili-dm-subject-0')));
+    await _pumpUntil(tester,
+        () => find.byKey(const ValueKey('bili-dm-episode-0')).evaluate().isNotEmpty);
+    expect(api.videoMetaBvids, ['BV1VIDEO001']);
+    expect(api.seasonsCalls, 0, reason: '视频条目不走 fetchPgcSeason');
+    expect(find.text('正片'), findsOneWidget);
+
+    // 点单集 → 拉弹幕回调
+    await tester.tap(find.byKey(const ValueKey('bili-dm-episode-0')));
+    await _frames(tester, n: 6);
+    expect(api.danmakuCids, [88001]);
+    expect(matched, ['true/0/88001/正片/1']);
   });
 
   testWidgets('搜索失败 → AppErrorView 错误原因；重试后可恢复', (tester) async {

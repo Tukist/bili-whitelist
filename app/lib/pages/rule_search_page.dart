@@ -144,8 +144,14 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
       AppSnack.show(context, '先输入番剧名');
       return;
     }
-    final rules = _rules;
-    if (rules == null) return;
+    var rules = _rules;
+    if (rules == null) {
+      // 规则还在异步读盘：先等读完再搜，而不是把这次点击静默丢掉
+      // （进页面后立刻点搜索的「第一次没反应」就是这里）。
+      rules = await _store.getAll();
+      if (!mounted) return;
+      setState(() => _rules = rules);
+    }
     final active = [
       for (final rule in rules)
         if (rule.enabled) rule,

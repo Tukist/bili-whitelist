@@ -40,17 +40,26 @@ const String kBiliDmNoCommentsMessage = '这一集没有弹幕';
 // 数据模型
 // ---------------------------------------------------------------------------
 
-/// 搜索命中的条目（B 站番剧 / 影视）。
+/// 搜索命中的条目（B 站番剧 / 影视 / 视频）。
+///
+/// 番剧 / 影视来自 `searchMedia`（[seasonId] > 0）；media 搜索被风控返回空时
+/// 回退到普通视频搜索 `searchVideo`，此时 [seasonId] 为 **0 哨兵**
+/// （没有番剧季 id），靠 [bvid] 区分是视频条目（[isVideo]）。
 class BiliDmSubject {
   final int seasonId;
   final String subjectTitle;
   final String cover;
 
-  /// 类型标签（番剧 / 电影 / 电视剧 / 纪录片；接口未给为空串）。
+  /// 类型标签（番剧 / 电影 / 电视剧 / 纪录片；视频回退条目为「视频」；
+  /// 接口未给为空串）。
   final String typeLabel;
 
-  /// 简介行（如「全14话」/「2010-12-16上映」；接口未给为空串）。
+  /// 简介行（如「全14话」/「2010-12-16上映」；视频条目放 UP 主名；
+  /// 接口未给为空串）。
   final String indexShow;
+
+  /// 视频条目的 BV 号（`searchVideo` 回退命中时非空；番剧 / 影视为空串）。
+  final String bvid;
 
   const BiliDmSubject({
     required this.seasonId,
@@ -58,7 +67,11 @@ class BiliDmSubject {
     this.cover = '',
     this.typeLabel = '',
     this.indexShow = '',
+    this.bvid = '',
   });
+
+  /// 是否视频搜索回退得到的条目（有 bvid、无番剧季 id）。
+  bool get isVideo => bvid.trim().isNotEmpty;
 }
 
 /// 分集条目（cid 用于拉弹幕）。
@@ -80,11 +93,18 @@ class BiliDmEpisode {
 }
 
 /// 媒体键 → B 站分集 cid 的匹配记忆（prefs `bili_dm_match` 的值）。
+///
+/// 视频回退条目没有番剧季 id：[seasonId] = 0 哨兵（此时 [bvid] 非空），
+/// 序列化只在有 bvid 时才写 `bvid` 字段；旧数据（seasonId=0 且无 bvid）
+/// 仍按坏条目丢弃。
 class BiliDanmakuMatch {
   final int seasonId;
   final int episodeCid;
   final String episodeTitle;
   final String subjectTitle;
+
+  /// 视频回退条目的 BV 号（番剧 / 影视条目为空串）。
+  final String bvid;
 
   /// 记录时间（毫秒时间戳；0 = 保存时自动补当前时间）。
   final int at;
@@ -94,6 +114,7 @@ class BiliDanmakuMatch {
     required this.episodeCid,
     this.episodeTitle = '',
     this.subjectTitle = '',
+    this.bvid = '',
     this.at = 0,
   });
 
@@ -102,6 +123,7 @@ class BiliDanmakuMatch {
         'episodeCid': episodeCid,
         'episodeTitle': episodeTitle,
         'subjectTitle': subjectTitle,
+        if (bvid.trim().isNotEmpty) 'bvid': bvid.trim(),
         'at': at,
       };
 }
@@ -163,8 +185,12 @@ BiliDanmakuMatch? _parseMatchValue(dynamic raw) {
   if (map == null) return null;
   final seasonId = _asInt(map['seasonId']);
   final episodeCid = _asInt(map['episodeCid']);
-  if (seasonId == null || seasonId <= 0) return null;
+  if (seasonId == null || seasonId < 0) return null;
   if (episodeCid == null || episodeCid <= 0) return null;
+  final bvidRaw = map['bvid'];
+  final bvid = bvidRaw is String ? bvidRaw.trim() : '';
+  // seasonId=0 只对视频回退条目（带 bvid）有效；旧坏数据仍丢弃
+  if (seasonId == 0 && bvid.isEmpty) return null;
   final episodeTitle = map['episodeTitle'];
   final subjectTitle = map['subjectTitle'];
   return BiliDanmakuMatch(
@@ -172,6 +198,7 @@ BiliDanmakuMatch? _parseMatchValue(dynamic raw) {
     episodeCid: episodeCid,
     episodeTitle: episodeTitle is String ? episodeTitle.trim() : '',
     subjectTitle: subjectTitle is String ? subjectTitle.trim() : '',
+    bvid: bvid,
     at: _asInt(map['at']) ?? 0,
   );
 }
@@ -203,7 +230,10 @@ Future<bool> saveBiliDanmakuMatch(
 ) async {
   final key = mediaKey.trim();
   if (key.isEmpty) return false;
-  if (match.seasonId <= 0 || match.episodeCid <= 0) return false;
+  final bv = match.bvid.trim();
+  // 番剧/影视要求 seasonId>0；视频回退条目允许 seasonId=0 但必须有 bvid
+  if (match.seasonId < 0 || (match.seasonId == 0 && bv.isEmpty)) return false;
+  if (match.episodeCid <= 0) return false;
   try {
     final prefs = await SharedPreferences.getInstance();
     final next = <String, Map<String, dynamic>>{};
@@ -228,6 +258,7 @@ Future<bool> saveBiliDanmakuMatch(
       episodeCid: match.episodeCid,
       episodeTitle: match.episodeTitle,
       subjectTitle: match.subjectTitle,
+      bvid: bv,
       at: match.at > 0 ? match.at : DateTime.now().millisecondsSinceEpoch,
     );
     next[key] = stored.toJson();
@@ -277,7 +308,13 @@ class BiliDanmakuMatchService {
   /// 按标题搜索番剧 / 影视条目（`media_bangumi` + `media_ft` 合并）。
   ///
   /// 两个 searchType 各自独立 try-catch：单个失败不阻塞另一个；
-  /// 两个都失败才返回错误（取第一条失败原因）。结果按 seasonId 去重保序。
+  /// 两个都失败才记录第一条失败原因。结果按 seasonId 去重保序。
+  ///
+  /// **视频回退**：匿名环境 media 搜索常被风控（`v_voucher` 空结果），
+  /// 所以 media 一条都没有时再调 `searchVideo(keyword)`，把普通视频映射成
+  /// 视频条目（seasonId=0 哨兵 + bvid，typeLabel=「视频」，作者放 indexShow）。
+  /// media 有结果时**不调** video。两边都空归 `empty`；media 全失败给
+  /// media 失败原因（既有行为）。
   Future<BiliDmResult<List<BiliDmSubject>>> searchSubjects(
     String keyword,
   ) async {
@@ -288,14 +325,14 @@ class BiliDanmakuMatchService {
     final out = <BiliDmSubject>[];
     final seen = <int>{};
     BiliDmResult<List<BiliDmSubject>>? firstFailure;
-    var anyOk = false;
+    var anyMediaOk = false;
     for (final searchType in const [
       MediaSearchTypes.bangumi,
       MediaSearchTypes.film,
     ]) {
       try {
         final page = await api.searchMedia(kw, searchType: searchType);
-        anyOk = true;
+        anyMediaOk = true;
         for (final m in page.results) {
           if (m.seasonId <= 0 || m.title.isEmpty) continue;
           if (!seen.add(m.seasonId)) continue;
@@ -311,16 +348,50 @@ class BiliDanmakuMatchService {
         firstFailure ??= _failFrom<List<BiliDmSubject>>(e);
       }
     }
-    if (!anyOk && firstFailure != null) return firstFailure;
-    return BiliDmResult.ok(out);
+    if (out.isNotEmpty) {
+      return BiliDmResult.ok(out);
+    }
+    // media 空 → 回退普通视频搜索
+    BiliDmResult<List<BiliDmSubject>>? videoFailure;
+    try {
+      final page = await api.searchVideo(kw);
+      final seenBvid = <String>{};
+      for (final r in page.results) {
+        if (r.bvid.isEmpty || r.title.isEmpty) continue;
+        if (!seenBvid.add(r.bvid)) continue;
+        out.add(BiliDmSubject(
+          seasonId: 0,
+          subjectTitle: r.title,
+          cover: r.cover,
+          typeLabel: '视频',
+          indexShow: r.author,
+          bvid: r.bvid,
+        ));
+      }
+    } catch (e) {
+      videoFailure = _failFrom<List<BiliDmSubject>>(e);
+    }
+    if (out.isNotEmpty) {
+      return BiliDmResult.ok(out);
+    }
+    if (!anyMediaOk && firstFailure != null) return firstFailure;
+    if (videoFailure != null) return videoFailure;
+    return const BiliDmResult.fail(
+      BiliDmErrorKind.empty,
+      '没有搜到相关条目',
+    );
   }
 
-  /// 取某个番剧 / 影视条目（整季）的分集 → cid 列表。
+  /// 取某个番剧 / 影视条目（整季）的分集 → cid 列表；视频回退条目
+  /// （[bvid] 非空）走 `fetchVideoMeta(bvid)` 取单集 cid。
   ///
   /// 过滤 cid <= 0 的脏条目；没有可用分集归 `empty`。
   Future<BiliDmResult<List<BiliDmEpisode>>> fetchEpisodes({
     required int seasonId,
+    String bvid = '',
   }) async {
+    final bv = bvid.trim();
+    if (bv.isNotEmpty) return _fetchVideoEpisodes(bv);
     if (seasonId <= 0) {
       return const BiliDmResult.fail(
         BiliDmErrorKind.empty,
@@ -371,6 +442,43 @@ class BiliDanmakuMatchService {
         );
       }
       return BiliDmResult.ok(List<Danmaku>.unmodifiable(list));
+    } catch (e) {
+      return _failFrom(e);
+    }
+  }
+
+  /// 视频回退条目取分集：`fetchVideoMeta(bvid)` → 单集 `cid`（`data.cid`，
+  /// 缺失时退 `pages[0].cid`）+ 标题（`pages[0].part` 优先，其次视频标题）。
+  /// 失败折成可读错误，永不抛。
+  Future<BiliDmResult<List<BiliDmEpisode>>> _fetchVideoEpisodes(
+    String bvid,
+  ) async {
+    try {
+      final info = await api.fetchVideoMeta(bvid);
+      var cid = (info['cid'] as num?)?.toInt() ?? 0;
+      var pageTitle = '';
+      final pages = info['pages'];
+      if (pages is List && pages.isNotEmpty) {
+        final first = pages.first;
+        if (first is Map) {
+          if (cid <= 0) cid = (first['cid'] as num?)?.toInt() ?? 0;
+          final part = first['part'];
+          if (part is String) pageTitle = part.trim();
+        }
+      }
+      if (cid <= 0) {
+        return const BiliDmResult.fail(
+          BiliDmErrorKind.empty,
+          '这个视频没有可用的弹幕分集',
+        );
+      }
+      final videoTitle = (info['title'] as String? ?? '').trim();
+      final title = pageTitle.isNotEmpty
+          ? pageTitle
+          : (videoTitle.isNotEmpty ? videoTitle : '正片');
+      return BiliDmResult.ok(<BiliDmEpisode>[
+        BiliDmEpisode(cid: cid, title: title, index: 1),
+      ]);
     } catch (e) {
       return _failFrom(e);
     }
