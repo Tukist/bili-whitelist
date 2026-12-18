@@ -13,6 +13,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:bili_whitelist_app/api/bilibili_api.dart';
 import 'package:bili_whitelist_app/models/danmaku.dart';
+import 'package:bili_whitelist_app/models/danmaku_settings.dart';
 import 'package:bili_whitelist_app/models/media_search_result.dart';
 import 'package:bili_whitelist_app/models/search_result.dart';
 import 'package:bili_whitelist_app/services/bili_danmaku_match.dart';
@@ -60,6 +61,7 @@ SearchResult _videoResult(
   String title, {
   String author = 'UP主',
   String cover = '',
+  int playCount = 100,
 }) =>
     SearchResult(
       bvid: bvid,
@@ -67,7 +69,7 @@ SearchResult _videoResult(
       cover: cover,
       author: author,
       durationSec: 60,
-      playCount: 100,
+      playCount: playCount,
       pubDate: 0,
     );
 
@@ -686,6 +688,285 @@ void main() {
             'cid:2002', const BiliDanmakuMatch(seasonId: 0, episodeCid: 1)),
         isFalse,
       );
+    });
+  });
+
+  // ---- AG 批：自动匹配（标题归一化 / 高置信选择 / autoMatch 服务） ----
+  group('normalizeDanmakuTitle / pickBestBiliVideoForDanmaku（AG 批）', () {
+    test('标题归一化：去空白 / 全半角 / 小写 / 去装饰，保留中英文数字', () {
+      expect(normalizeDanmakuTitle('  《进击的巨人》 第1季 '), '进击的巨人');
+      expect(normalizeDanmakuTitle('进击的巨人 Season 2'), '进击的巨人');
+      expect(normalizeDanmakuTitle('【官方】某作（全集）'), '某作');
+      expect(normalizeDanmakuTitle('Re:ZERO  -Starting Life-'),
+          'rezerostartinglife');
+      expect(normalizeDanmakuTitle('ＡＢＣ１２３'), 'abc123');
+      expect(normalizeDanmakuTitle('第二期 完结'), '', reason: '全是装饰 → 空串');
+      expect(normalizeDanmakuTitle('   '), '');
+    });
+
+    test('pickBest：完全相等 / 包含且长度比够 / 长度比不够 / 无关 / 空列表', () {
+      final equal = _videoResult('BV1EQ', '进击的巨人');
+      expect(pickBestBiliVideoForDanmaku([equal], '进击的巨人'), same(equal));
+      expect(pickBestBiliVideoForDanmaku(const [], '进击的巨人'), isNull);
+
+      // 包含且长度比 5/8 = 0.625 >= 0.6（剧集号会被归一化去掉，这里用剧场版标签）
+      final contains = _videoResult('BV1INC', '进击的巨人剧场版');
+      expect(
+        pickBestBiliVideoForDanmaku([contains], '进击的巨人'),
+        same(contains),
+      );
+
+      // 长度比 5/12 ≈ 0.42 < 0.6 → 不算（宁可不配）
+      final tooLong = _videoResult('BV1LONG', '进击的巨人超大合集完整版');
+      expect(pickBestBiliVideoForDanmaku([tooLong], '进击的巨人'), isNull);
+
+      // 完全无关
+      expect(
+        pickBestBiliVideoForDanmaku(
+            [_videoResult('BV1X', '完全无关的视频')], '进击的巨人'),
+        isNull,
+      );
+
+      // 空 bvid / 空标题跳过
+      expect(
+        pickBestBiliVideoForDanmaku([_videoResult('', '进击的巨人')], '进击的巨人'),
+        isNull,
+      );
+      expect(
+        pickBestBiliVideoForDanmaku([_videoResult('BV1T', '')], '进击的巨人'),
+        isNull,
+      );
+    });
+
+    test('同分取 playCount 高的；高分（完全相等）压过低分（包含）', () {
+      final lowPlays = _videoResult('BV1LOW', '进击的巨人', playCount: 10);
+      final highPlays = _videoResult('BV1HIGH', '进击的巨人', playCount: 9000);
+      expect(
+        pickBestBiliVideoForDanmaku([lowPlays, highPlays], '进击的巨人'),
+        same(highPlays),
+      );
+      final exact = _videoResult('BV1EQ2', '进击的巨人', playCount: 1);
+      final partial = _videoResult('BV1PART', '进击的巨人剧场版', playCount: 999999);
+      expect(
+        pickBestBiliVideoForDanmaku([partial, exact], '进击的巨人'),
+        same(exact),
+      );
+    });
+  });
+
+  group('BiliDanmakuMatchService.autoMatch（AG 批）', () {
+    test('正常：searchVideo → 高置信条目 → fetchVideoMeta → fetchDanmaku',
+        () async {
+      final api = _FakeBiliApi()
+        ..videoResults = [
+          _videoResult('BV1OTHER', '完全无关的视频'),
+          _videoResult('BV1AUTO', '进击的巨人'),
+        ]
+        ..videoMetas = {
+          'BV1AUTO': {
+            'cid': 70001,
+            'title': '进击的巨人',
+            'pages': [
+              {'cid': 70001, 'part': '正片'},
+            ],
+          },
+        }
+        ..comments = {
+          70001: [_dm('自动弹幕一'), _dm('自动弹幕二')],
+        };
+      final service = BiliDanmakuMatchService(api: api);
+
+      final res = await service.autoMatch(workTitle: ' 进击的巨人 ');
+
+      expect(res.ok, isTrue);
+      expect(res.error, BiliDmErrorKind.none);
+      final m = res.data!;
+      expect(m.episodeCid, 70001);
+      expect(m.comments.map((d) => d.text), ['自动弹幕一', '自动弹幕二']);
+      expect(m.subjectTitle, '进击的巨人');
+      expect(m.episodeTitle, '正片');
+      expect(m.bvid, 'BV1AUTO');
+      expect(m.seasonId, 0);
+      expect(m.score, 1.0);
+      expect(api.videoSearchKeywords, ['进击的巨人']);
+      expect(api.videoMetaBvids, ['BV1AUTO']);
+      expect(api.danmakuCids, [70001]);
+      expect(() => m.comments.add(_dm('x')), throwsUnsupportedError);
+    });
+
+    test('多 P 视频按 episodeIndex 取 pages[i].cid 与 part；越界回退主 cid',
+        () async {
+      final api = _FakeBiliApi()
+        ..videoResults = [_videoResult('BV1MULTI', '某番 第一季')]
+        ..videoMetas = {
+          'BV1MULTI': {
+            'cid': 71001,
+            'title': '某番',
+            'pages': [
+              {'cid': 71001, 'part': '第1集'},
+              {'cid': 71002, 'part': '第2集'},
+            ],
+          },
+        }
+        ..comments = {
+          71002: [_dm('第2集弹幕')],
+        };
+      final res = await BiliDanmakuMatchService(api: api)
+          .autoMatch(workTitle: '某番', episodeIndex: 1);
+      expect(res.ok, isTrue);
+      expect(res.data!.episodeCid, 71002);
+      expect(res.data!.episodeTitle, '第2集');
+      expect(api.danmakuCids, [71002]);
+
+      final api2 = _FakeBiliApi()
+        ..videoResults = [_videoResult('BV1MULTI2', '某番')]
+        ..videoMetas = {
+          'BV1MULTI2': {
+            'cid': 72001,
+            'title': '某番',
+            'pages': [
+              {'cid': 72001, 'part': '第1集'},
+              {'cid': 72002, 'part': '第2集'},
+            ],
+          },
+        }
+        ..comments = {
+          72001: [_dm('主 cid 弹幕')],
+        };
+      final res2 = await BiliDanmakuMatchService(api: api2)
+          .autoMatch(workTitle: '某番', episodeIndex: 5);
+      expect(res2.ok, isTrue);
+      expect(res2.data!.episodeCid, 72001);
+      expect(res2.data!.episodeTitle, '某番');
+    });
+
+    test('无高置信度命中 → empty，不取 meta / 弹幕', () async {
+      final api = _FakeBiliApi()
+        ..videoResults = [
+          _videoResult('BV1UNRELATED', '完全无关的视频'),
+          _videoResult('BV1LOWRATIO', '进击的巨人超大合集完整版'),
+        ];
+      final res = await BiliDanmakuMatchService(api: api)
+          .autoMatch(workTitle: '进击的巨人');
+      expect(res.ok, isFalse);
+      expect(res.error, BiliDmErrorKind.empty);
+      expect(res.message, isNotEmpty);
+      expect(api.videoMetaBvids, isEmpty);
+      expect(api.danmakuCids, isEmpty);
+    });
+
+    test('搜索结果为空：最多搜 2 次（装饰标题第二次用归一化短标题）', () async {
+      final api = _FakeBiliApi(); // videoResults 空
+      final res = await BiliDanmakuMatchService(api: api)
+          .autoMatch(workTitle: '《进击的巨人》 第1季');
+      expect(res.ok, isFalse);
+      expect(res.error, BiliDmErrorKind.empty);
+      expect(api.videoSearchKeywords, ['《进击的巨人》 第1季', '进击的巨人']);
+
+      final api2 = _FakeBiliApi();
+      final res2 = await BiliDanmakuMatchService(api: api2)
+          .autoMatch(workTitle: '进击的巨人');
+      expect(res2.ok, isFalse);
+      expect(api2.videoSearchKeywords, ['进击的巨人'],
+          reason: '归一化结果与原名相同时不重复搜');
+    });
+
+    test('fetchDanmaku 空 / 没有 cid → empty；接口异常 → 可读错误且永不抛',
+        () async {
+      final api = _FakeBiliApi()
+        ..videoResults = [_videoResult('BV1EMPTY', '某番')]
+        ..videoMetas = {
+          'BV1EMPTY': {
+            'cid': 73001,
+            'title': '某番',
+            'pages': <Map<String, dynamic>>[],
+          },
+        };
+      final empty = await BiliDanmakuMatchService(api: api)
+          .autoMatch(workTitle: '某番');
+      expect(empty.ok, isFalse);
+      expect(empty.error, BiliDmErrorKind.empty);
+      expect(empty.message, kBiliDmNoCommentsMessage);
+
+      final apiNoCid = _FakeBiliApi()
+        ..videoResults = [_videoResult('BV1NOCID', '某番')]
+        ..videoMetas = {
+          'BV1NOCID': {'title': '某番', 'pages': <Map<String, dynamic>>[]},
+        };
+      final noCid = await BiliDanmakuMatchService(api: apiNoCid)
+          .autoMatch(workTitle: '某番');
+      expect(noCid.ok, isFalse);
+      expect(noCid.error, BiliDmErrorKind.empty);
+      expect(apiNoCid.danmakuCids, isEmpty);
+
+      // 搜索接口抛 BiliApiException → api
+      final apiErr = _FakeBiliApi()
+        ..videoSearchThrows =
+            const BiliApiException(code: -412, message: '搜索接口被风控拦截，请稍后再搜');
+      final err = await BiliDanmakuMatchService(api: apiErr)
+          .autoMatch(workTitle: '某番');
+      expect(err.ok, isFalse);
+      expect(err.error, BiliDmErrorKind.api);
+      expect(err.message, '搜索接口被风控拦截，请稍后再搜');
+
+      // fetchVideoMeta 抛 DioException → network
+      final apiMeta = _FakeBiliApi()
+        ..videoResults = [_videoResult('BV1METAERR', '某番')]
+        ..videoMetaThrows = {
+          'BV1METAERR': DioException(requestOptions: RequestOptions(path: '/x')),
+        };
+      final metaErr = await BiliDanmakuMatchService(api: apiMeta)
+          .autoMatch(workTitle: '某番');
+      expect(metaErr.ok, isFalse);
+      expect(metaErr.error, BiliDmErrorKind.network);
+
+      // fetchDanmaku 抛错 → api，不抛
+      final apiDm = _FakeBiliApi()
+        ..videoResults = [_videoResult('BV1DMERR', '某番')]
+        ..videoMetas = {
+          'BV1DMERR': {
+            'cid': 74001,
+            'title': '某番',
+            'pages': <Map<String, dynamic>>[],
+          },
+        }
+        ..commentThrows = {
+          74001: const BiliApiException(code: -400, message: '弹幕接口拒绝'),
+        };
+      final dmErr = await BiliDanmakuMatchService(api: apiDm)
+          .autoMatch(workTitle: '某番');
+      expect(dmErr.ok, isFalse);
+      expect(dmErr.error, BiliDmErrorKind.api);
+      expect(dmErr.message, '弹幕接口拒绝');
+
+      // 空标题不请求
+      final apiBlank = _FakeBiliApi();
+      final blank = await BiliDanmakuMatchService(api: apiBlank)
+          .autoMatch(workTitle: '   ');
+      expect(blank.ok, isFalse);
+      expect(blank.error, BiliDmErrorKind.empty);
+      expect(apiBlank.videoSearchKeywords, isEmpty);
+    });
+  });
+
+  group('DanmakuSettings.autoMatchDanmaku（AG 批）', () {
+    test('默认开；缺字段 / 脏值回默认开；toJson/fromJson 往返与 copyWith', () {
+      expect(const DanmakuSettings().autoMatchDanmaku, isTrue);
+      expect(DanmakuSettings.fromJson(const {}).autoMatchDanmaku, isTrue);
+      expect(
+        DanmakuSettings.fromJson(const {'autoMatchDanmaku': 'no'})
+            .autoMatchDanmaku,
+        isTrue,
+      );
+      const off = DanmakuSettings(autoMatchDanmaku: false);
+      expect(off.autoMatchDanmaku, isFalse);
+      expect(off.toJson()['autoMatchDanmaku'], isFalse);
+      final back = DanmakuSettings.fromJson(off.toJson());
+      expect(back.autoMatchDanmaku, isFalse);
+      expect(back, off);
+      expect(off.copyWith().autoMatchDanmaku, isFalse);
+      expect(off.copyWith(autoMatchDanmaku: true).autoMatchDanmaku, isTrue);
+      expect(off == const DanmakuSettings(), isFalse);
     });
   });
 }

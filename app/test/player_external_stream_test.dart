@@ -25,6 +25,7 @@ import 'package:bili_whitelist_app/cache/download_manager.dart';
 import 'package:bili_whitelist_app/models/danmaku.dart';
 import 'package:bili_whitelist_app/models/external_stream.dart';
 import 'package:bili_whitelist_app/models/media_search_result.dart';
+import 'package:bili_whitelist_app/models/search_result.dart';
 import 'package:bili_whitelist_app/models/video_rule.dart';
 import 'package:bili_whitelist_app/models/whitelist_video.dart';
 import 'package:bili_whitelist_app/pages/player_page.dart';
@@ -287,8 +288,28 @@ class _NoHttpClient implements HttpClient {
 /// 去连网，留下 10s 的 dio 超时定时器把用例挂死。
 class _FakeApi extends BiliApi {
   final List<String> searched = [];
+  final List<String> videoSearched = [];
+  final List<String> videoMetaBvids = [];
   final List<int> danmakuCids = [];
   final Map<int, List<Danmaku>> dmByCid = {};
+
+  /// 自动匹配弹幕（AG 批）用：`searchVideo` 返回的条目 / `fetchVideoMeta` 覆盖。
+  List<SearchResult> videoResults = const [];
+  final Map<String, Map<String, dynamic>> videoMetas = {};
+
+  @override
+  Future<SearchPageResult> searchVideo(
+    String keyword, {
+    int page = 1,
+    String order = 'totalrank',
+  }) async {
+    videoSearched.add(keyword);
+    return SearchPageResult(
+      results: videoResults,
+      totalCount: videoResults.length,
+      hasMore: false,
+    );
+  }
 
   @override
   Future<List<Danmaku>> fetchDanmaku(int cid) async {
@@ -351,18 +372,23 @@ class _FakeApi extends BiliApi {
   }
 
   @override
-  Future<Map<String, dynamic>> fetchVideoMeta(String bvid) async => {
-        'bvid': bvid,
-        'aid': 1,
-        'cid': 1,
-        'title': _kTitle,
-        'pic': '',
-        'duration': 0,
-        'owner': {'mid': 1, 'name': '', 'face': ''},
-        'desc': '',
-        'pubdate': 0,
-        'pages': <Map<String, dynamic>>[],
-      };
+  Future<Map<String, dynamic>> fetchVideoMeta(String bvid) async {
+    videoMetaBvids.add(bvid);
+    final custom = videoMetas[bvid];
+    if (custom != null) return custom;
+    return {
+      'bvid': bvid,
+      'aid': 1,
+      'cid': 1,
+      'title': _kTitle,
+      'pic': '',
+      'duration': 0,
+      'owner': {'mid': 1, 'name': '', 'face': ''},
+      'desc': '',
+      'pubdate': 0,
+      'pages': <Map<String, dynamic>>[],
+    };
+  }
 
   @override
   Future<Map<String, dynamic>> fetchToViewList() async => {
@@ -570,7 +596,9 @@ void main() {
         ruleService: ruleService,
         ruleDownloads: downloads,
         dandanApi: dandanApi,
-        api: api,
+        // 假 API 默认拦下 searchVideo（自动匹配弹幕）等接口，不真的联网；
+        // 外部流不该发任何真实 HTTP（http.calls 断言照旧）。
+        api: api ?? _FakeApi(),
       ),
     );
     return (tester, rec, sniff, http);
@@ -1191,6 +1219,258 @@ void main() {
           tester.widget<DanmakuOverlay>(find.byType(DanmakuOverlay));
       expect(overlay.danmaku.map((d) => d.text).toList(), ['外部流命中B站弹幕']);
       expect(http.calls, 0);
+    });
+  });
+
+  // ---- AG 批：规则源外部流起播自动匹配弹幕 ----
+  group('外部流自动匹配弹幕（AG 批）', () {
+    testWidgets('默认开启 + 无映射：自动搜标题→取 cid→挂弹幕+存映射+提示',
+        (tester) async {
+      final api = _FakeApi()
+        ..videoResults = const [
+          SearchResult(
+            bvid: 'BV1AUTODM01',
+            title: _kTitle,
+            cover: '',
+            author: 'UP主',
+            durationSec: 60,
+            playCount: 9999,
+            pubDate: 0,
+          ),
+        ]
+        ..videoMetas['BV1AUTODM01'] = {
+          'cid': 90001,
+          'title': _kTitle,
+          'pages': [
+            {'cid': 90001, 'part': '正片'},
+          ],
+        }
+        ..dmByCid[90001] = const [
+          Danmaku(
+            timeSec: 1,
+            mode: 1,
+            fontSize: 25,
+            color: 0xFFFFFFFF,
+            text: '自动匹配弹幕',
+            source: 'BiliBili',
+          ),
+        ];
+      final (_, _, _, http) = await mount(tester, api: api);
+      for (var i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+
+      expect(api.videoSearched, [_kTitle]);
+      expect(api.videoMetaBvids, ['BV1AUTODM01']);
+      expect(api.danmakuCids, [90001]);
+      expect(http.calls, 0);
+      expect(find.textContaining('已自动匹配弹幕（来自 B 站 · $_kTitle）'),
+          findsOneWidget);
+      final overlay =
+          tester.widget<DanmakuOverlay>(find.byType(DanmakuOverlay));
+      expect(overlay.danmaku.map((d) => d.text).toList(), ['自动匹配弹幕']);
+
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(kBiliDmMatchPrefsKey);
+      expect(raw, isNotNull);
+      final saved = ((jsonDecode(raw!) as Map)['ext:$_kEpisode1'] as Map);
+      expect(saved['seasonId'], 0);
+      expect(saved['episodeCid'], 90001);
+      expect(saved['subjectTitle'], _kTitle);
+      expect(saved['episodeTitle'], '正片');
+      expect(saved['bvid'], 'BV1AUTODM01');
+
+      // 再多等一会儿不会重复自动匹配（每集只尝试一次）
+      for (var i = 0; i < 6; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(api.videoSearched, [_kTitle]);
+    });
+
+    testWidgets('开关关 → 不自动搜、不挂弹幕', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        'danmaku:settings': jsonEncode({'autoMatchDanmaku': false}),
+      });
+      final api = _FakeApi()
+        ..videoResults = const [
+          SearchResult(
+            bvid: 'BV1AUTODM02',
+            title: _kTitle,
+            cover: '',
+            author: 'UP主',
+            durationSec: 60,
+            playCount: 9999,
+            pubDate: 0,
+          ),
+        ]
+        ..videoMetas['BV1AUTODM02'] = {
+          'cid': 90002,
+          'title': _kTitle,
+          'pages': [
+            {'cid': 90002, 'part': '正片'},
+          ],
+        }
+        ..dmByCid[90002] = const [
+          Danmaku(
+            timeSec: 1,
+            mode: 1,
+            fontSize: 25,
+            color: 0xFFFFFFFF,
+            text: '不该自动挂的弹幕',
+          ),
+        ];
+      await mount(tester, api: api);
+      for (var i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+
+      expect(api.videoSearched, isEmpty, reason: '关掉开关不自动搜');
+      expect(api.videoMetaBvids, isEmpty);
+      expect(api.danmakuCids, isEmpty);
+      expect(find.textContaining('已自动匹配弹幕'), findsNothing);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(kBiliDmMatchPrefsKey), isNull);
+    });
+
+    testWidgets('已有 bili_dm_match 映射 → 不自动搜，按映射命中', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        kBiliDmMatchPrefsKey: jsonEncode({
+          'ext:$_kEpisode1': {
+            'seasonId': 0,
+            'episodeCid': 5001,
+            'bvid': 'BV1OLD',
+            'subjectTitle': _kTitle,
+            'episodeTitle': '1 · 第一集',
+            'at': 1700000000000,
+          },
+        }),
+        'danmaku:settings': jsonEncode({'enabled': true}),
+      });
+      final api = _FakeApi()
+        ..videoResults = const [
+          SearchResult(
+            bvid: 'BV1SHOULDNOT',
+            title: _kTitle,
+            cover: '',
+            author: 'UP主',
+            durationSec: 60,
+            playCount: 9999,
+            pubDate: 0,
+          ),
+        ]
+        ..dmByCid[5001] = const [
+          Danmaku(
+            timeSec: 1,
+            mode: 1,
+            fontSize: 25,
+            color: 0xFFFFFFFF,
+            text: '映射命中的弹幕',
+          ),
+        ];
+      await mount(tester, api: api);
+      for (var i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+
+      expect(api.videoSearched, isEmpty, reason: '已有映射不自动搜');
+      expect(api.videoMetaBvids, isEmpty);
+      expect(api.danmakuCids, [5001]);
+      final overlay =
+          tester.widget<DanmakuOverlay>(find.byType(DanmakuOverlay));
+      expect(overlay.danmaku.map((d) => d.text).toList(), ['映射命中的弹幕']);
+      expect(find.textContaining('已自动匹配弹幕'), findsNothing);
+    });
+
+    testWidgets('切到下一集各自动匹配一次；切回来按映射命中不重复搜',
+        (tester) async {
+      final api = _FakeApi()
+        ..videoResults = const [
+          SearchResult(
+            bvid: 'BV1TWOPAGE',
+            title: _kTitle,
+            cover: '',
+            author: 'UP主',
+            durationSec: 120,
+            playCount: 9999,
+            pubDate: 0,
+          ),
+        ]
+        ..videoMetas['BV1TWOPAGE'] = {
+          'cid': 91001,
+          'title': _kTitle,
+          'pages': [
+            {'cid': 91001, 'part': '第1集'},
+            {'cid': 91002, 'part': '第2集'},
+          ],
+        }
+        ..dmByCid[91001] = const [
+          Danmaku(
+            timeSec: 1,
+            mode: 1,
+            fontSize: 25,
+            color: 0xFFFFFFFF,
+            text: '第1集自动弹幕',
+          ),
+        ]
+        ..dmByCid[91002] = const [
+          Danmaku(
+            timeSec: 1,
+            mode: 1,
+            fontSize: 25,
+            color: 0xFFFFFFFF,
+            text: '第2集自动弹幕',
+          ),
+        ];
+      await mount(tester, api: api);
+      for (var i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(api.videoSearched, [_kTitle]);
+      expect(api.danmakuCids, [91001]);
+      expect(
+        tester
+            .widget<DanmakuOverlay>(find.byType(DanmakuOverlay))
+            .danmaku
+            .map((d) => d.text),
+        ['第1集自动弹幕'],
+      );
+
+      // 切到第 2 集：按 pages[1].cid 再自动匹配一次
+      await tester.tap(find.byKey(_kSourceButton));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(const ValueKey('player-ext-episode-1')));
+      for (var i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(api.videoSearched, [_kTitle, _kTitle]);
+      expect(api.danmakuCids, [91001, 91002]);
+      expect(
+        tester
+            .widget<DanmakuOverlay>(find.byType(DanmakuOverlay))
+            .danmaku
+            .map((d) => d.text),
+        ['第2集自动弹幕'],
+      );
+
+      // 切回第 1 集：已有 ext 映射 → 不重复搜，按映射拉 91001
+      await tester.tap(find.byKey(_kSourceButton));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.tap(find.byKey(const ValueKey('player-ext-episode-0')));
+      for (var i = 0; i < 12; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(api.videoSearched, [_kTitle, _kTitle],
+          reason: '切回第 1 集命中已有映射，不重复自动搜');
+      expect(api.danmakuCids, [91001, 91002, 91001]);
+      expect(
+        tester
+            .widget<DanmakuOverlay>(find.byType(DanmakuOverlay))
+            .danmaku
+            .map((d) => d.text),
+        ['第1集自动弹幕'],
+      );
     });
   });
 }

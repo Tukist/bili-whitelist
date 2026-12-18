@@ -26,6 +26,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../api/bilibili_api.dart';
 import '../models/danmaku.dart';
+import '../models/search_result.dart';
 
 /// 匹配记忆的 SharedPreferences key：`{媒体键: {…}}`（JSON 对象）。
 const String kBiliDmMatchPrefsKey = 'bili_dm_match';
@@ -35,6 +36,136 @@ const int kBiliDmMatchMaxEntries = 300;
 
 /// 无弹幕时的统一文案。
 const String kBiliDmNoCommentsMessage = '这一集没有弹幕';
+
+/// 自动匹配弹幕的结果（AG 批：规则源外部流起播时按作品标题自动搜 B 站
+/// 普通视频，高置信度命中后取 cid 的弹幕）。
+///
+/// 只来自 `searchVideo`（视频条目：seasonId=0 + bvid），与番剧 / 影视手动
+/// 匹配区分开。
+class BiliAutoMatch {
+  /// 拉弹幕用的 cid（多 P 视频按 [episodeIndex] 取 pages 里的分 P cid）。
+  final int episodeCid;
+
+  /// 弹幕（非空，已不可变）。
+  final List<Danmaku> comments;
+
+  /// 命中的 B 站视频标题（用于提示「来自 B 站 · 标题」）。
+  final String subjectTitle;
+
+  /// 分 P / 视频标题（写进映射 `episodeTitle`）。
+  final String episodeTitle;
+
+  /// 命中的视频 BV 号（映射保存时随 seasonId=0 一起写）。
+  final String bvid;
+
+  /// 番剧季 id：自动匹配只走普通视频 → 恒为 0 哨兵。
+  final int seasonId;
+
+  /// 标题相似度（0.6~1.0，见 [biliVideoTitleScore]）。
+  final double score;
+
+  const BiliAutoMatch({
+    required this.episodeCid,
+    required this.comments,
+    required this.subjectTitle,
+    this.episodeTitle = '',
+    this.bvid = '',
+    this.seasonId = 0,
+    this.score = 0,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 标题归一化与高置信度选择（AG 批，纯函数可单测）
+// ---------------------------------------------------------------------------
+
+/// 标题归一化（用于自动匹配时比较 B 站视频标题与作品标题）：
+/// - 全角转半角（U+FF01~U+FF5E → ASCII，全角空格 → 普通空格）
+/// - 转小写
+/// - 去掉常见装饰：「第N季/期/部/话/集」「Season N」「全集」「完结」「官方」
+///   等标签与标点空白
+/// - 只保留中英文与数字（其它字符丢弃）
+///
+/// 空 / 全装饰标题返回空串（调用方视为无法匹配）。
+String normalizeDanmakuTitle(String raw) {
+  if (raw.trim().isEmpty) return '';
+  // 全角 → 半角
+  final buf = StringBuffer();
+  for (final cu in raw.codeUnits) {
+    if (cu == 0x3000) {
+      buf.writeCharCode(0x20);
+    } else if (cu >= 0xFF01 && cu <= 0xFF5E) {
+      buf.writeCharCode(cu - 0xFEE0);
+    } else {
+      buf.writeCharCode(cu);
+    }
+  }
+  var s = buf.toString().toLowerCase();
+  // 去掉常见装饰（先去掉再过滤标点空白，避免「第 1 季」中间空格漏网）
+  s = s
+      .replaceAll(
+          RegExp(r'第\s*[0-9一二三四五六七八九十百千]+\s*[季期部话集]'), ' ')
+      .replaceAll(RegExp(r'season\s*[0-9]+'), ' ')
+      .replaceAll(
+          RegExp(r'(全集|完结|官方|完整版|高清|超清|蓝光|中文字幕|中字|国语|日语|'
+              r'1080p|720p|4k|hd)'),
+          ' ');
+  // 只保留中英文数字（标点 / 空白 / 其余符号全部丢弃）
+  s = s.replaceAll(RegExp(r'[^a-z0-9\u4e00-\u9fff]'), '');
+  return s;
+}
+
+/// B 站视频标题与作品标题的相似度（0~1；低于阈值返回 0 = 不算匹配）：
+/// - 归一化后完全相等 → 1.0
+/// - 一方包含另一方且长度比（短/长）≥ [kBiliDmTitleMinLengthRatio]
+///   → 长度比（0.6~1.0）
+/// - 否则 → 0
+double biliVideoTitleScore(String videoTitle, String workTitle) {
+  final a = normalizeDanmakuTitle(videoTitle);
+  final b = normalizeDanmakuTitle(workTitle);
+  if (a.isEmpty || b.isEmpty) return 0;
+  if (a == b) return 1;
+  final shorter = a.length <= b.length ? a : b;
+  final longer = a.length <= b.length ? b : a;
+  if (!longer.contains(shorter)) return 0;
+  final ratio = shorter.length / longer.length;
+  if (ratio + 1e-9 < kBiliDmTitleMinLengthRatio) return 0;
+  return ratio;
+}
+
+/// 从 `searchVideo` 结果里挑置信度最高的一条（AG 批自动匹配用）。
+///
+/// 跳过空 bvid / 空标题；相似度低于 [kBiliDmTitleMatchMinScore] 的不算；
+/// 同分取 `playCount` 更高的（再同则保留先出现的）。都不达标 → null。
+SearchResult? pickBestBiliVideoForDanmaku(
+  List<SearchResult> results,
+  String workTitle,
+) {
+  SearchResult? best;
+  var bestScore = 0.0;
+  for (final r in results) {
+    if (r.bvid.trim().isEmpty || r.title.trim().isEmpty) continue;
+    final score = biliVideoTitleScore(r.title, workTitle);
+    if (score <= 0 || score + 1e-9 < kBiliDmTitleMatchMinScore) continue;
+    if (best == null ||
+        score > bestScore + 1e-9 ||
+        ((score - bestScore).abs() <= 1e-9 && r.playCount > best.playCount)) {
+      best = r;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+/// 自动匹配（AG 批）：标题相似度阈值 / 归一化后长度比下限。
+///
+/// 相似度口径：归一化后完全相等 = 1.0；一方包含另一方且长度比
+/// （短/长）≥ [kBiliDmTitleMinLengthRatio] → 取该比值；否则 0（不算）。
+/// 低于阈值一律不配（宁可不配，避免把弹幕配到别的作品上）。
+const double kBiliDmTitleMinLengthRatio = 0.6;
+
+/// 自动匹配的最低相似度（与 [kBiliDmTitleMinLengthRatio] 对齐）。
+const double kBiliDmTitleMatchMinScore = 0.6;
 
 // ---------------------------------------------------------------------------
 // 数据模型
@@ -445,6 +576,125 @@ class BiliDanmakuMatchService {
     } catch (e) {
       return _failFrom(e);
     }
+  }
+
+  /// 自动匹配弹幕（AG 批）：按作品标题搜 B 站**普通视频** → 高置信度才选
+  /// → 取 cid 弹幕。规则源外部流起播时调用，避免用户每次都手动匹配。
+  ///
+  /// 流程（最多 2 次搜索；**永不抛**）：
+  /// 1. `searchVideo(workTitle)`；结果为空且归一化短标题不同 → 再搜一次
+  ///    归一化短标题（去掉装饰 / 标点）；
+  /// 2. [pickBestBiliVideoForDanmaku] 选高置信度条目（低于阈值 → `empty`）；
+  /// 3. `fetchVideoMeta(bvid)` 取 cid / pages：`pages.length > 1` 且
+  ///    [episodeIndex] 合法 → 用 `pages[episodeIndex].cid`，否则主 cid；
+  /// 4. `fetchDanmaku(cid)` 取弹幕（空列表 → `empty`「这一集没有弹幕」）。
+  ///
+  /// 任一步不满足返回 `empty` / 可读错误（调用方只记日志，不打扰用户）。
+  Future<BiliDmResult<BiliAutoMatch>> autoMatch({
+    required String workTitle,
+    int episodeIndex = 0,
+  }) async {
+    final kw = workTitle.trim();
+    if (kw.isEmpty) {
+      return const BiliDmResult.fail(
+        BiliDmErrorKind.empty,
+        '作品标题为空，无法自动匹配弹幕',
+      );
+    }
+    var results = const <SearchResult>[];
+    try {
+      results = (await api.searchVideo(kw)).results;
+      if (results.isEmpty) {
+        // 第一次搜不到 → 用归一化短标题再试一次（最多 2 次查询）
+        final shortKw = normalizeDanmakuTitle(kw);
+        if (shortKw.isNotEmpty && shortKw != kw.toLowerCase()) {
+          results = (await api.searchVideo(shortKw)).results;
+        }
+      }
+    } catch (e) {
+      return _failFrom<BiliAutoMatch>(e);
+    }
+    final picked = pickBestBiliVideoForDanmaku(results, kw);
+    if (picked == null) {
+      return const BiliDmResult.fail(
+        BiliDmErrorKind.empty,
+        '没有找到高置信度的同名 B 站视频',
+      );
+    }
+    final bvid = picked.bvid.trim();
+    final score = biliVideoTitleScore(picked.title, kw);
+    Map<String, dynamic> info;
+    try {
+      info = await api.fetchVideoMeta(bvid);
+    } catch (e) {
+      return _failFrom<BiliAutoMatch>(e);
+    }
+    var cid = _asInt(info['cid']) ?? 0;
+    var episodeTitle = '';
+    final pages = info['pages'];
+    if (pages is List && pages.isNotEmpty) {
+      // 分 P 标题：episodeIndex 合法就取对应 page 的 part（单 P 即 pages[0]）
+      if (episodeIndex >= 0 && episodeIndex < pages.length) {
+        final page = pages[episodeIndex];
+        if (page is Map) {
+          final part = page['part'];
+          if (part is String) episodeTitle = part.trim();
+        }
+      }
+      // cid：多 P 且 episodeIndex 合法 → 取 pages[episodeIndex].cid；否则主 cid
+      if (pages.length > 1 &&
+          episodeIndex >= 0 &&
+          episodeIndex < pages.length) {
+        final page = pages[episodeIndex];
+        if (page is Map) {
+          final pageCid = _asInt(page['cid']) ?? 0;
+          if (pageCid > 0) cid = pageCid;
+        }
+      }
+      if (cid <= 0) {
+        final first = pages.first;
+        if (first is Map) {
+          cid = _asInt(first['cid']) ?? 0;
+          if (episodeTitle.isEmpty) {
+            final part = first['part'];
+            if (part is String) episodeTitle = part.trim();
+          }
+        }
+      }
+    }
+    if (cid <= 0) {
+      return const BiliDmResult.fail(
+        BiliDmErrorKind.empty,
+        '这个视频没有可用的弹幕分集',
+      );
+    }
+    final infoTitle = (info['title'] as String? ?? '').trim();
+    final subjectTitle =
+        picked.title.trim().isNotEmpty ? picked.title.trim() : infoTitle;
+    if (episodeTitle.isEmpty) {
+      episodeTitle = infoTitle.isNotEmpty ? infoTitle : subjectTitle;
+    }
+    List<Danmaku> comments;
+    try {
+      comments = await api.fetchDanmaku(cid);
+    } catch (e) {
+      return _failFrom<BiliAutoMatch>(e);
+    }
+    if (comments.isEmpty) {
+      return const BiliDmResult.fail(
+        BiliDmErrorKind.empty,
+        kBiliDmNoCommentsMessage,
+      );
+    }
+    return BiliDmResult.ok(BiliAutoMatch(
+      episodeCid: cid,
+      comments: List<Danmaku>.unmodifiable(comments),
+      subjectTitle: subjectTitle,
+      episodeTitle: episodeTitle,
+      bvid: bvid,
+      seasonId: 0,
+      score: score,
+    ));
   }
 
   /// 视频回退条目取分集：`fetchVideoMeta(bvid)` → 单集 `cid`（`data.cid`，

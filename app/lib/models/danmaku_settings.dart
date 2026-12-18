@@ -175,6 +175,11 @@ class DanmakuSettings {
   final bool sourceGamer;
   final bool sourceOther;
 
+  /// 规则源外部流自动匹配弹幕（AG 批，默认开）：
+  /// 播放规则源外部流且这一集没有弹幕映射时，用作品标题在 B 站搜同名
+  /// 普通视频，只有高置信度命中才取弹幕并挂上；配不准就不应用。
+  final bool autoMatchDanmaku;
+
   const DanmakuSettings({
     this.blockWords = const [],
     this.blockScroll = false,
@@ -194,6 +199,7 @@ class DanmakuSettings {
     this.sourceBili = true,
     this.sourceGamer = true,
     this.sourceOther = true,
+    this.autoMatchDanmaku = true,
   });
 
   /// 该来源当前是否允许显示（三个来源开关按 Kazumi 口径判定，大小写不敏感）。
@@ -325,6 +331,7 @@ class DanmakuSettings {
     bool? sourceBili,
     bool? sourceGamer,
     bool? sourceOther,
+    bool? autoMatchDanmaku,
   }) {
     return DanmakuSettings(
       blockWords: blockWords ?? this.blockWords,
@@ -350,6 +357,7 @@ class DanmakuSettings {
       sourceBili: sourceBili ?? this.sourceBili,
       sourceGamer: sourceGamer ?? this.sourceGamer,
       sourceOther: sourceOther ?? this.sourceOther,
+      autoMatchDanmaku: autoMatchDanmaku ?? this.autoMatchDanmaku,
     );
   }
 
@@ -387,6 +395,8 @@ class DanmakuSettings {
         'sourceBili': sourceBili,
         'sourceGamer': sourceGamer,
         'sourceOther': sourceOther,
+        // AG 批：规则源外部流自动匹配弹幕（默认开）
+        'autoMatchDanmaku': autoMatchDanmaku,
       };
 
   /// 反序列化：字段缺失/类型非法回退默认；blockWords 走 [normalizeWords]
@@ -455,6 +465,11 @@ class DanmakuSettings {
           json['sourceGamer'] is bool ? json['sourceGamer'] as bool : true,
       sourceOther:
           json['sourceOther'] is bool ? json['sourceOther'] as bool : true,
+      // 自动匹配弹幕默认**开**：老数据没有这个字段 → 行为照新功能默认；
+      // 脏值（非 bool）也回默认开。
+      autoMatchDanmaku: json['autoMatchDanmaku'] is bool
+          ? json['autoMatchDanmaku'] as bool
+          : true,
     );
   }
 
@@ -482,7 +497,8 @@ class DanmakuSettings {
         lineHeightRatio == other.lineHeightRatio &&
         sourceBili == other.sourceBili &&
         sourceGamer == other.sourceGamer &&
-        sourceOther == other.sourceOther;
+        sourceOther == other.sourceOther &&
+        autoMatchDanmaku == other.autoMatchDanmaku;
   }
 
   @override
@@ -505,6 +521,7 @@ class DanmakuSettings {
         sourceBili,
         sourceGamer,
         sourceOther,
+        autoMatchDanmaku,
       );
 
   @override
@@ -523,5 +540,6 @@ class DanmakuSettings {
       ' border=${borderWidth.toStringAsFixed(1)}'
       ' lineH=${lineHeightRatio.toStringAsFixed(2)}'
       ' source=${sourceBili ? 'B' : '·'}${sourceGamer ? 'G' : '·'}'
-          '${sourceOther ? 'O' : '·'})';
+          '${sourceOther ? 'O' : '·'}'
+      ' autoMatch=${autoMatchDanmaku ? '开' : '关'})';
 }

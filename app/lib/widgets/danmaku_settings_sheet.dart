@@ -477,6 +477,14 @@ class _DanmakuSettingsSheetState extends State<DanmakuSettingsSheet> {
         value: _s.followSpeed,
         onChanged: (v) => _set(_s.copyWith(followSpeed: v)),
       ),
+      // ---- 规则源自动匹配弹幕（AG 批）----
+      _switchTile(
+        key: const ValueKey('danmaku-auto-match'),
+        title: '自动匹配弹幕（规则源）',
+        subtitle: '用作品标题在 B 站搜同名视频取弹幕；配不准时不会应用，可手动匹配',
+        value: _s.autoMatchDanmaku,
+        onChanged: (v) => _set(_s.copyWith(autoMatchDanmaku: v)),
+      ),
       const Divider(height: 12),
       // ---- 屏蔽关键词 ----
       const Text('屏蔽关键词', style: _kSectionTitleStyle),

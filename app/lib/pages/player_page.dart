@@ -1717,6 +1717,12 @@ class _PlayerPageState extends State<PlayerPage>
   /// 当前播的是第几集（[ExternalStream.episodes] 下标；切集时更新）。
   int _extEpisodeIndex = 0;
 
+  /// 外部流是否已经发出过 `setDataSource`（AG 批：自动匹配弹幕要等起播后）。
+  bool _extPlayStarted = false;
+
+  /// 本集是否已尝试过自动匹配弹幕（AG 批；切集 / 切源后复位）。
+  bool _extAutoDanmakuTried = false;
+
   /// 外部流起播位置（毫秒；来自 `initialPositionMs` 或 [ExternalStream.positionMs]，
   /// 历史续播用；0 = 从头播）。
   int _extInitialPositionMs = 0;
@@ -2620,6 +2626,10 @@ class _PlayerPageState extends State<PlayerPage>
   /// 弹幕显示设置（屏蔽词/类型/透明度/显示区域/开关；overlay 渲染与发射
   /// 过滤用）。
   DanmakuSettings _danmakuSettings = const DanmakuSettings();
+
+  /// 弹幕设置是否已从 SharedPreferences 读过（AG 批：自动匹配要等它，
+  /// 否则用户关了「自动匹配弹幕」也会先按默认值试一次）。
+  bool _danmakuSettingsLoaded = false;
 
   /// 当前集（cid）的全量弹幕（按 timeSec 升序）；切集/关闭时清空。
   List<Danmaku> _danmaku = const [];
@@ -4118,6 +4128,9 @@ class _PlayerPageState extends State<PlayerPage>
     _videoLines = const [];
     _audioLines = const [];
     _lineCursor = -1;
+    // AG 批：起播后尝试自动匹配弹幕（异步，不阻塞播放；失败静默）。
+    _extPlayStarted = true;
+    unawaited(_maybeAutoMatchExternalDanmaku());
   }
 
   /// 重新嗅探某一集（**永不抛**，失败折成 [RuleStream.error]）。
@@ -4176,7 +4189,14 @@ class _PlayerPageState extends State<PlayerPage>
       setState(() {
         _extEpisodeIndex = index;
         _extRecoverStage = 0;
+        _extAutoDanmakuTried = false;
         _extDownloadEntry = null;
+        // 外部流的 B 站弹幕缓存按 cid 存（所有集共用同一个 cid 槽位）：
+        // 切集要清掉上一集的弹幕/热度曲线，新集由映射或自动匹配重新取。
+        _danmakuCache.remove(_currentCid);
+        _danmaku = const [];
+        _heatCurve = null;
+        _heatCurveKey = null;
       });
       unawaited(_refreshExternalDownloadState());
       await _playExternalStream(
@@ -4186,6 +4206,9 @@ class _PlayerPageState extends State<PlayerPage>
         headers: stream.headers.isEmpty ? ext.headers : stream.headers,
         positionMs: 0,
       );
+      if ((_danmakuEnabled || _heatCurveEnabled) && mounted) {
+        unawaited(_loadDanmaku());
+      }
     } catch (e) {
       if (mounted) _showFatal('切换这一集失败：$e');
     } finally {
@@ -4405,9 +4428,15 @@ class _PlayerPageState extends State<PlayerPage>
         );
         _extEpisodeIndex = index;
         _extRecoverStage = 0;
+        _extAutoDanmakuTried = false;
         _error = null;
         _completed = false;
         _extDownloadEntry = null;
+        // 切源（换集/换线路）同样清掉上一份外部流弹幕（缓存共用 cid 槽位）
+        _danmakuCache.remove(_currentCid);
+        _danmaku = const [];
+        _heatCurve = null;
+        _heatCurveKey = null;
       });
       unawaited(_refreshExternalDownloadState());
       await _playExternalStream(
@@ -4418,6 +4447,9 @@ class _PlayerPageState extends State<PlayerPage>
       );
       // 换源后原生倍速会回到 1x：按界面上的档位补一次
       await _player?.setPlaybackSpeed(_speed);
+      if ((_danmakuEnabled || _heatCurveEnabled) && mounted) {
+        unawaited(_loadDanmaku());
+      }
       if (mounted) {
         AppSnack.show(
           context,
@@ -8363,11 +8395,16 @@ class _PlayerPageState extends State<PlayerPage>
         // 开关记忆（v2.16.13）：上次开着 → 本次进播放页自动开（不用再点）
         _danmakuEnabled = s.enabled;
       });
+      _danmakuSettingsLoaded = true;
       // 记忆为开 → 自动拉当前集弹幕（切集走 _switchPage 同样按开启状态拉取）。
       // v2.61.0+：热度曲线开着也要这份数据（弹幕层关着也能只显示曲线）
       if (s.enabled || s.heatCurve) _loadDanmaku();
+      // AG 批：设置读到后再试自动匹配（外部流要等起播；关闭开关不触发）
+      unawaited(_maybeAutoMatchExternalDanmaku());
     } catch (_) {
-      // 超时/存储异常：保持默认设置（不影响播放）
+      // 超时/存储异常：保持默认设置（不影响播放）；仍按默认值试自动匹配
+      _danmakuSettingsLoaded = true;
+      unawaited(_maybeAutoMatchExternalDanmaku());
     }
   }
 
@@ -8407,6 +8444,10 @@ class _PlayerPageState extends State<PlayerPage>
           });
           // 持久化（fire-and-forget：失败静默，下次进页读不到用默认）
           DanmakuSettingsStore.instance.save(s);
+          // 面板里把「自动匹配弹幕」打开时，当前外部流立刻补试一次（AG 批）
+          if (s.autoMatchDanmaku && !old.autoMatchDanmaku) {
+            unawaited(_maybeAutoMatchExternalDanmaku());
+          }
           // 热度曲线开关变化（v2.61.0+）：关 → 立刻不画；开 → 数据已缓存就
           // 立刻画出来，没缓存就补拉一次当前集弹幕（与弹幕层共用缓存/在途去重）
           if (s.heatCurve != heatWas) {
@@ -8601,6 +8642,94 @@ class _PlayerPageState extends State<PlayerPage>
       return res.data;
     } catch (_) {
       return null;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 规则源外部流自动匹配弹幕（AG 批）
+  // -------------------------------------------------------------------------
+
+  /// 规则源外部流起播后尝试自动匹配弹幕（**异步、永不抛、不阻塞播放**）。
+  ///
+  /// 触发条件（缺一不可）：
+  /// - 当前是外部流且已经起播；
+  /// - 弹幕设置已读到，且 `autoMatchDanmaku` 开关为开；
+  /// - 这一集还没尝试过（[_extAutoDanmakuTried]，切集 / 切源复位）；
+  /// - 当前集没有已缓存的弹幕；
+  /// - prefs 里没有 `dandan:match` / `bili_dm_match` 映射（有映射交给
+  ///   [_loadDanmaku] 的既有自动命中路径，不重复搜）。
+  ///
+  /// 命中后会写 `_danmakuCache` + `_danmaku`、打开弹幕显示、保存
+  /// `bili_dm_match` 映射（媒体键 `ext:<episodeUrl>`，下次进入直接命中），
+  /// 并轻提示「已自动匹配弹幕（来自 B 站 · <视频标题>）」。失败只记日志。
+  ///
+  /// 防覆盖：任何 await 回来后都复核 mediaKey、开关与缓存（期间切集 / 手动
+  /// 匹配 / 映射命中写过弹幕就不动）。
+  Future<void> _maybeAutoMatchExternalDanmaku() async {
+    if (!mounted) return;
+    final ext = _ext;
+    if (ext == null) return;
+    if (!_danmakuSettingsLoaded || !_extPlayStarted) return;
+    if (_extAutoDanmakuTried) return;
+    if (!_danmakuSettings.autoMatchDanmaku) return;
+    final key = _dandanMediaKey;
+    final cid = _currentCid;
+    final cached = _danmakuCache[cid];
+    if (cached != null && cached.isNotEmpty) return;
+    final title = ext.title.trim();
+    if (title.isEmpty) return;
+    // 每集只自动尝试一次（切集 / 切源复位）
+    _extAutoDanmakuTried = true;
+    try {
+      // 已有映射（弹弹play 优先 / B 站匹配）→ 交给 _loadDanmaku，不自动搜
+      if (await loadDandanMatch(key) != null) {
+        debugPrint('[player_page] 外部流自动匹配跳过：已有弹弹play 映射 key=$key');
+        return;
+      }
+      if (await loadBiliDanmakuMatch(key) != null) {
+        debugPrint('[player_page] 外部流自动匹配跳过：已有 B 站匹配映射 key=$key');
+        return;
+      }
+      if (!mounted || _dandanMediaKey != key) return;
+      if (!_danmakuSettings.autoMatchDanmaku) return;
+      final res = await _biliDmMatchService.autoMatch(
+        workTitle: title,
+        episodeIndex: _extEpisodeIndex,
+      );
+      if (!mounted || _dandanMediaKey != key) return;
+      if (!_danmakuSettings.autoMatchDanmaku) return;
+      final match = res.data;
+      if (!res.ok || match == null || match.comments.isEmpty) {
+        debugPrint('[player_page] 外部流自动匹配弹幕无结果 key=$key '
+            'error=${res.error} ${res.message}');
+        return;
+      }
+      final existing = _danmakuCache[cid];
+      if (existing != null && existing.isNotEmpty) return;
+      final frozen = List<Danmaku>.unmodifiable(match.comments);
+      _danmakuCache[cid] = frozen;
+      setState(() {
+        _danmakuEnabled = true;
+        _danmaku = _displayDanmakuFor(frozen, _danmakuSettings);
+      });
+      debugPrint('[player_page] 外部流自动匹配弹幕成功 key=$key '
+          'bvid=${match.bvid} cid=${match.episodeCid} '
+          'score=${match.score.toStringAsFixed(2)} ${frozen.length} 条');
+      await saveBiliDanmakuMatch(
+        key,
+        BiliDanmakuMatch(
+          seasonId: match.seasonId,
+          episodeCid: match.episodeCid,
+          episodeTitle: match.episodeTitle,
+          subjectTitle: match.subjectTitle,
+          bvid: match.bvid,
+        ),
+      );
+      if (!mounted) return;
+      _showSnack('已自动匹配弹幕（来自 B 站 · ${match.subjectTitle}）');
+      _rebuildHeatCurve();
+    } catch (e) {
+      debugPrint('[player_page] 外部流自动匹配弹幕失败：$e');
     }
   }
 

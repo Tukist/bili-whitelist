@@ -533,7 +533,11 @@ void main() {
 
   testWidgets('外部流：源面板进全屏抽屉评论页签，默认 Bangumi 且 B站评论不可选',
       (tester) async {
-    SharedPreferences.setMockInitialValues(<String, Object>{});
+    // AG 批：外部流默认会自动搜 B 站标题匹配弹幕；这条用例只测评论源切换，
+    // 关掉自动匹配以免触发 B 站请求（保持下方 noHttp.calls == 0 的口径）。
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'danmaku:settings': jsonEncode({'autoMatchDanmaku': false}),
+    });
     DownloadManager.debugOverride(_FakeManager());
     final noHttp = _NoHttp();
     final oldOverrides = HttpOverrides.current;
