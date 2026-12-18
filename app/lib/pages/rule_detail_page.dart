@@ -21,6 +21,12 @@
 /// 记录存在且 ruleId 匹配时顶部挂 banner「上次下载中断：还剩 N 集（失败 M 集）」+
 /// 「继续下载」/「忽略」。队列结束时若有失败集，SnackBar 给「重试失败的 M 集」
 /// （[RuleDownloadQueue.retryFailed]）。
+///
+/// ## 下载整部（Z 批）
+/// 右上角「下载整部」（key `rule-download-all`）：确认后把**当前线路**全部集
+/// 按 `[0, episodes.length)` 一次排进 [RuleDownloadQueue]（复用串行 / 跳过已下载 /
+/// 失败不阻塞 / 可取消）；确认文案带上已下载数 M；全部已下载只提示不入队；
+/// 队列在跑时按钮禁用。
 library;
 
 import 'dart:async';
@@ -358,6 +364,79 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
     ));
   }
 
+  /// 「下载整部」按钮能不能点（与「批量下载」一致：加载中 / 无线路 /
+  /// 队列在跑时禁用）。
+  bool get _downloadAllEnabled {
+    final road = _currentRoad;
+    if (_loading || _roads.isEmpty || road == null) return false;
+    if (road.episodes.isEmpty) return false;
+    return !_queueSnapshot.isRunning;
+  }
+
+  /// 「下载整部」：确认后把**当前线路**的全部集一次排进队列。
+  ///
+  /// 只复用现有队列能力（串行、跳过已下载、失败不阻塞、可取消）；这里只做
+  /// 已下载数 M 的确认文案、全部已下载提示、退出选择模式与入队调用。
+  Future<void> _startDownloadAll() async {
+    final road = _currentRoad;
+    if (road == null || road.episodes.isEmpty || _queueSnapshot.isRunning) {
+      return;
+    }
+    final refs = [
+      for (final item in road.episodes) RuleEpisodeRef(name: item.name, url: item.url),
+    ];
+    final total = refs.length;
+    final downloaded = await _queue.downloadedIndices(widget.rule, refs);
+    if (!mounted) return;
+    final skipped = downloaded.length;
+    if (skipped >= total) {
+      AppSnack.show(context, '当前线路的集都已下载');
+      return;
+    }
+    final message = skipped > 0
+        ? '下载当前线路的全部 $total 集（已下载的 $skipped 集会跳过）？'
+        : '下载当前线路的全部 $total 集？';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const ValueKey('rule-download-all-dialog'),
+        title: const Text('下载整部'),
+        content: Text(message),
+        actions: [
+          TextButton(
+            key: const ValueKey('rule-download-all-cancel'),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const ValueKey('rule-download-all-confirm'),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('开始下载'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    // 弹窗期间队列可能已经开跑：再挡一次，不打断当前批次
+    if (_queueSnapshot.isRunning || _queue.isRunning) return;
+    final rule = widget.rule;
+    final title = _title;
+    setState(() {
+      // 与「批量下载」一致：先退出选择模式再入队
+      _selecting = false;
+      _selected.clear();
+      // 新批次开跑会覆盖 pending key，旧的中断提示作废
+      _pending = null;
+    });
+    unawaited(_queue.enqueueBatch(
+      rule: rule,
+      episodes: refs,
+      startIndex: 0,
+      endIndex: refs.length,
+      workTitle: title,
+    ));
+  }
+
   // ==================== 构建 ====================
 
   @override
@@ -392,6 +471,14 @@ class _RuleDetailPageState extends State<RuleDetailPage> {
                       ? null
                       : () => _enterSelecting(),
                   icon: const Icon(Icons.download_for_offline_outlined),
+                ),
+                IconButton(
+                  key: const ValueKey('rule-download-all'),
+                  tooltip: '下载整部',
+                  onPressed: _downloadAllEnabled
+                      ? () => unawaited(_startDownloadAll())
+                      : null,
+                  icon: const Icon(Icons.download),
                 ),
               ],
       ),

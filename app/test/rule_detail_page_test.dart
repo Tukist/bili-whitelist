@@ -586,4 +586,177 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  // ==================== Z 批：下载整部 ====================
+
+  group('下载整部（Z 批）', () {
+    /// 构造一份「已下载」索引（只给 getAll 读，不碰文件系统）。
+    String downloadedRaw(VideoRule rule, List<String> urls) {
+      final ruleId = ruleDownloadRuleId(rule);
+      return jsonEncode([
+        for (var i = 0; i < urls.length; i++)
+          {
+            'id': ruleDownloadEntryId(ruleId, urls[i]),
+            'ruleId': ruleId,
+            'ruleName': rule.name,
+            'workTitle': '测试番剧',
+            'episodeName': '第${i + 1}集',
+            'episodeIndex': i,
+            'kind': 'progressive',
+            'filePath': '/tmp/rule_cache/$ruleId/$i/video.mp4',
+            'sizeBytes': 1024,
+            'durationMs': 1000,
+            'savedAt': '2026-12-18T10:00:00.000',
+            'episodes': const [],
+          },
+      ]);
+    }
+
+    testWidgets('点「下载整部」→ 确认弹窗含集数 → 确认后入队当前线路全部集（360dp 不溢出）',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final queue = _FakeQueue();
+      final service = VideoRuleService(fetcher: _fetcher());
+      await _pump(tester, service: service, downloadQueue: queue, narrow: true);
+
+      await tester.tap(find.byKey(const ValueKey('rule-download-all')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.byKey(const ValueKey('rule-download-all-dialog')),
+          findsOneWidget);
+      expect(find.text('下载当前线路的全部 2 集？'), findsOneWidget);
+      expect(queue.batches, isEmpty, reason: '确认前不入队');
+      expect(tester.takeException(), isNull, reason: '360dp 不溢出');
+
+      await tester.tap(find.byKey(const ValueKey('rule-download-all-confirm')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.byKey(const ValueKey('rule-download-all-dialog')), findsNothing);
+      expect(queue.batches, hasLength(1));
+      final batch = queue.batches.single;
+      expect(batch.rule.id, _rule().id);
+      expect(batch.episodes.map((e) => e.url).toList(), [
+        'http://127.0.0.1:8080/play/1',
+        'http://127.0.0.1:8080/play/2',
+      ]);
+      expect(batch.startIndex, 0);
+      expect(batch.endIndex, 2);
+      expect(batch.selectedIndices, isNull, reason: '下载整部传整段区间，不传勾选');
+      expect(batch.workTitle, '测试番剧');
+    });
+
+    testWidgets('已下载 M 集：确认文案写明「已下载的 M 集会跳过」', (tester) async {
+      final rule = _rule();
+      SharedPreferences.setMockInitialValues({
+        RuleDownloadService.storageKey: downloadedRaw(rule, [
+          'http://127.0.0.1:8080/play/1',
+        ]),
+      });
+      final queue = _FakeQueue();
+      await _pump(tester,
+          service: VideoRuleService(fetcher: _fetcher()),
+          rule: rule,
+          downloadQueue: queue);
+      await tester.pump();
+
+      await tester.tap(find.byKey(const ValueKey('rule-download-all')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(
+        find.text('下载当前线路的全部 2 集（已下载的 1 集会跳过）？'),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('rule-download-all-confirm')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(queue.batches, hasLength(1));
+      expect(queue.batches.single.startIndex, 0);
+      expect(queue.batches.single.endIndex, 2);
+      expect(queue.batches.single.selectedIndices, isNull,
+          reason: '已下载交给队列跳过，不在这里减集');
+    });
+
+    testWidgets('全部已下载：提示「当前线路的集都已下载」，不弹确认不入队',
+        (tester) async {
+      final rule = _rule();
+      SharedPreferences.setMockInitialValues({
+        RuleDownloadService.storageKey: downloadedRaw(rule, [
+          'http://127.0.0.1:8080/play/1',
+          'http://127.0.0.1:8080/play/2',
+        ]),
+      });
+      final queue = _FakeQueue();
+      await _pump(tester,
+          service: VideoRuleService(fetcher: _fetcher()),
+          rule: rule,
+          downloadQueue: queue);
+      await tester.pump();
+
+      await tester.tap(find.byKey(const ValueKey('rule-download-all')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.text('当前线路的集都已下载'), findsOneWidget);
+      expect(find.byKey(const ValueKey('rule-download-all-dialog')), findsNothing);
+      expect(queue.batches, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('队列在跑时「下载整部」按钮禁用，跑完恢复', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final queue = _FakeQueue();
+      await _pump(tester,
+          service: VideoRuleService(fetcher: _fetcher()), downloadQueue: queue);
+
+      IconButton button() => tester
+          .widget<IconButton>(find.byKey(const ValueKey('rule-download-all')));
+      expect(button().onPressed, isNotNull);
+
+      queue.push(const RuleDownloadQueueSnapshot(
+        isRunning: true,
+        ruleId: 'rule_1',
+        workTitle: '测试番剧',
+        total: 2,
+        currentPosition: 1,
+        currentIndex: 0,
+        currentName: '第1集',
+      ));
+      await tester.pump();
+      expect(button().onPressed, isNull);
+
+      queue.push(const RuleDownloadQueueSnapshot(
+        ruleId: 'rule_1',
+        workTitle: '测试番剧',
+        total: 2,
+        doneCount: 2,
+        succeeded: 2,
+      ));
+      await tester.pump();
+      expect(button().onPressed, isNotNull);
+    });
+
+    testWidgets('确认弹窗点「取消」：不调用入队', (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final queue = _FakeQueue();
+      await _pump(tester,
+          service: VideoRuleService(fetcher: _fetcher()), downloadQueue: queue);
+
+      await tester.tap(find.byKey(const ValueKey('rule-download-all')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.byKey(const ValueKey('rule-download-all-dialog')),
+          findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('rule-download-all-cancel')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      expect(find.byKey(const ValueKey('rule-download-all-dialog')), findsNothing);
+      expect(queue.batches, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+  });
 }

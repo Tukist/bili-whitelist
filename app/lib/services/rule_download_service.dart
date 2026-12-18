@@ -1494,6 +1494,32 @@ class RuleDownloadQueue {
     _listeners.remove(listener);
   }
 
+  /// 这批集里已经下载过的下标（只读索引，不入队；详情页「下载整部」确认文案
+  /// 统计 M 用）。索引读不出来 / 没下载过 → 空集合。
+  Future<Set<int>> downloadedIndices(
+    VideoRule rule,
+    List<RuleEpisodeRef> episodes,
+  ) async {
+    final existing = <String>{};
+    try {
+      for (final e in await _downloads.getAll()) {
+        existing.add(e.id);
+      }
+    } catch (_) {
+      return const <int>{};
+    }
+    if (existing.isEmpty) return const <int>{};
+    final ruleId = ruleDownloadRuleId(rule);
+    final out = <int>{};
+    for (var i = 0; i < episodes.length; i++) {
+      if (existing.contains(
+          ruleDownloadEntryId(ruleId, episodes[i].url))) {
+        out.add(i);
+      }
+    }
+    return out;
+  }
+
   /// 取消当前的批量下载：当前集会被中断并清掉临时目录，剩下的集不再处理。
   void cancel() {
     _cancelRequested = true;

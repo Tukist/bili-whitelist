@@ -420,6 +420,13 @@ dart run app/tools/build_video_rules.dart --index <url> --limit 50 --out <路径
     `rule-pending-banner`「上次下载中断：还剩 N 集（失败 M 集）」+「继续下载」
     (`rule-pending-resume`) /「忽略」(`rule-pending-dismiss`)，**不自动恢复**；
     队列从运行 → 结束且 `failed > 0` 时 SnackBar「重试失败的 M 集」→ `retryFailed()`。
+- **下载整部（Z 批）**：`rule_detail_page.dart` 右上角「下载整部」（key
+  `rule-download-all`，队列在跑时禁用）→ 确认弹窗「下载当前线路的全部 N 集
+  （已下载的 M 集会跳过）？」（M 由 `RuleDownloadQueue.downloadedIndices(rule,
+  episodes)` 只读索引统计，M=0 不带括号）→ 确认后
+  `enqueueBatch(startIndex: 0, endIndex: episodes.length)` 下当前线路全部集（复用
+  串行 / 跳过已下载 / 失败不阻塞 / 可取消）；全部已下载只提示「当前线路的集都已下载」
+  不弹确认不入队；确认时先退出选择模式。
 - **嗅探多候选 + `play.prefer` 选流（Y 批）**：
   - 原生 `sniff(url, headers, timeoutMs, collectMs?)` 首次命中后继续等
     `collectMs`（默认 800ms，clamp 0–3000；**计入总 timeout，不叠加**）收集其它
