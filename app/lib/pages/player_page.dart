@@ -1876,8 +1876,13 @@ class _PlayerPageState extends State<PlayerPage>
   _FullscreenDrawerTab _drawerTab = _FullscreenDrawerTab.comments;
 
   /// 评论页签是否已经访问过：懒建 CommentListView（开选集页签时不白白发评论
-  /// 请求），访问过之后用 IndexedStack 保留列表状态，来回切页签不重拉。
+  /// 请求），访问过之后用 PageView 保留页面状态，来回切页签不重拉。
   bool _drawerCommentsVisited = false;
+
+  /// 抽屉内容区 PageView 控制器（选集 = 0 / 评论 = 1）。
+  /// 每次打开抽屉按目标页签重建（见 [_openFullscreenDrawer]），让首帧就停在
+  /// 对应页，避免先闪一帧选集再跳到评论。
+  PageController _drawerPageCtl = PageController();
 
   late final AnimationController _drawerCtl = AnimationController(
     vsync: this,
@@ -3111,6 +3116,7 @@ class _PlayerPageState extends State<PlayerPage>
     _infoBlockCtl.dispose();
     _drawerCtl.removeStatusListener(_onDrawerCtlStatus);
     _drawerCtl.dispose();
+    _drawerPageCtl.dispose();
     // 拖动预览：释放 LRU 里的雪碧图（原生像素内存）+ 让在途请求作废
     _videoShot?.dispose();
     _player?.dispose();
@@ -11631,13 +11637,33 @@ class _PlayerPageState extends State<PlayerPage>
   /// 而是从右侧滑入同一个抽屉。视频**继续播放不暂停**。
   void _openFullscreenDrawer(_FullscreenDrawerTab tab) {
     if (!mounted || !_fullscreen) return;
+    // 抽屉已开着：等同于切页签（走 PageView 动画）。
+    if (_drawerOpen) {
+      _selectDrawerTab(tab);
+      return;
+    }
     debugPrint('[player_page] 打开全屏右侧抽屉 tab=${tab.name}');
+    // 关闭动画已播完：旧 PageView 不在树里，按目标页重建控制器（无客户端可
+    // 安全 dispose），让 PageView 首帧就停在目标页签。
+    if (_drawerCtl.isDismissed) {
+      _drawerPageCtl.dispose();
+      _drawerPageCtl = PageController(initialPage: tab.index);
+    }
     setState(() {
       _drawerTab = tab;
       _drawerCommentsVisited = tab == _FullscreenDrawerTab.comments;
       _drawerOpen = true;
     });
     _drawerCtl.forward();
+    // 兜底：关闭动画还没播完时又点开（复用旧控制器）→ 帧后把 PageView 对齐
+    // 到目标页签；正常重建时 page 已等于 tab.index，不会触发。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_drawerOpen) return;
+      final ctl = _drawerPageCtl;
+      if (ctl.hasClients && (ctl.page ?? 0).round() != _drawerTab.index) {
+        ctl.jumpToPage(_drawerTab.index);
+      }
+    });
   }
 
   /// 关闭全屏右侧抽屉（250ms 滑出，播完才移出树；控制层回到原样）。
@@ -11648,7 +11674,8 @@ class _PlayerPageState extends State<PlayerPage>
     _drawerCtl.reverse();
   }
 
-  /// 切换抽屉页签（「选集 / 评论」）。第一次切到评论才构建 CommentListView。
+  /// 切换抽屉页签（「选集 / 评论」）。第一次切到评论才构建 CommentListView；
+  /// 点顶栏标签走 PageView 动画切页。
   void _selectDrawerTab(_FullscreenDrawerTab tab) {
     if (_drawerTab == tab &&
         (tab != _FullscreenDrawerTab.comments || _drawerCommentsVisited)) {
@@ -11656,6 +11683,26 @@ class _PlayerPageState extends State<PlayerPage>
     }
     setState(() {
       _drawerTab = tab;
+      if (tab == _FullscreenDrawerTab.comments) _drawerCommentsVisited = true;
+    });
+    final ctl = _drawerPageCtl;
+    if (ctl.hasClients && (ctl.page ?? 0).round() != tab.index) {
+      ctl.animateToPage(tab.index, duration: kDurBase, curve: kCurveOut);
+    }
+  }
+
+  /// PageView 滑到某页（手势或动画触发）→ 与 [_drawerTab] 双向同步。
+  void _onDrawerPageChanged(int index) {
+    final tab = index == 0
+        ? _FullscreenDrawerTab.episodes
+        : _FullscreenDrawerTab.comments;
+    if (_drawerTab == tab &&
+        (tab != _FullscreenDrawerTab.comments || _drawerCommentsVisited)) {
+      return;
+    }
+    setState(() {
+      _drawerTab = tab;
+      // 滑到评论页才算「访问过」→ 首次左滑进来才构建 CommentListView 发请求。
       if (tab == _FullscreenDrawerTab.comments) _drawerCommentsVisited = true;
     });
   }
@@ -11714,8 +11761,15 @@ class _PlayerPageState extends State<PlayerPage>
                     children: [
                       _buildDrawerHeader(context),
                       Expanded(
-                        child: IndexedStack(
-                          index: _drawerTab.index,
+                        // 选集 / 评论两页，支持抽屉内左右滑切页签（向左滑 →
+                        // 评论，向右滑 → 选集）；到边界不再越界，也不会关抽屉。
+                        // 默认 allowImplicitScrolling=false：不预建相邻页；评论页
+                        // 还用 _drawerCommentsVisited 门控，未访问时只放占位，
+                        // 打开选集不会构建 CommentListView / 发评论请求。
+                        child: PageView(
+                          key: const ValueKey('player-drawer-pager'),
+                          controller: _drawerPageCtl,
+                          onPageChanged: _onDrawerPageChanged,
                           children: [
                             _buildDrawerEpisodes(context),
                             _drawerCommentsVisited
@@ -11870,7 +11924,8 @@ class _PlayerPageState extends State<PlayerPage>
   }
 
   /// 抽屉「评论」页签：复用 [CommentListView]（不复制评论实现）。
-  /// 与内嵌评论区同一套能力（区头计数 / 横滑切排序 / 写操作总开关）。
+  /// 与内嵌评论区同一套能力（区头计数 / 排序词条 / 写操作总开关）；横向滑动
+  /// 交给外层 PageView 切页签，故关掉列表自己的整片横滑切排序（词条仍可点）。
   Widget _buildDrawerComments() {
     return ListenableBuilder(
       listenable: UiPrefsStore.instance,
@@ -11880,6 +11935,7 @@ class _PlayerPageState extends State<PlayerPage>
         showCountHeader: true,
         onOpenVideo: openVideoInNewPlayer,
         enableSortSwipe: true,
+        enableSortSwipeGesture: false,
         enableCompose: UiPrefsStore.instance.writeActionsEnabled,
       ),
     );

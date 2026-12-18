@@ -5,7 +5,8 @@
 // - 抽屉尺寸：宽 = min(0.9w, clamp(w/3, 320, 420))、贴右、占满高；
 // - 点左侧遮罩（视频区）关闭抽屉；
 // - 全屏「更多」→「选集」→ 打开同一抽屉并切到选集页签；
-// - 抽屉页签可切换（选集 ↔ 评论）；
+// 抽屉页签切换（选集 ↔ 评论）与左右滑动切页签（PageView）——含边界不越界、
+// 抽屉外滑动不切页签、评论页懒建保持；
 // - 抽屉打开期间播放未暂停（假 player 记录的 pause 调用为空）；
 // - 系统返回键：先关抽屉（仍留在全屏），再按一次才退全屏；
 // - 非全屏布局不变（退出全屏后内嵌评论区仍在，且没有抽屉）。
@@ -36,6 +37,9 @@ const Key _kEpisode1 = ValueKey('player-drawer-episode-1');
 const Key _kMoreBtn = ValueKey('player-more-button');
 const Key _kMoreEpisodes = ValueKey('player-more-episodes');
 const Key _kCommentsBtn = ValueKey('player-comments-button');
+
+/// 假 HTTP 里 `/x/v2/reply/main` 被请求的次数（验证懒建：开选集不拉评论）。
+int _replyRequests = 0;
 
 WhitelistVideo _video() => const WhitelistVideo(
       bvid: _kBvid,
@@ -109,6 +113,7 @@ Map<String, dynamic> _router(Uri uri) {
     };
   }
   if (path.endsWith('/x/v2/reply/main')) {
+    _replyRequests++;
     return {
       'code': 0,
       'data': {
@@ -296,12 +301,21 @@ class _FakeHttpHeaders implements HttpHeaders {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
+/// 等抽屉 PageView 的切页动画/手势回弹彻底停稳（点标签走 animateToPage 200ms、
+/// 手势走 PageScrollPhysics 弹簧）。不用 pumpAndSettle：播放页有周期计时器。
+Future<void> _settleDrawerPage(WidgetTester tester) async {
+  for (var i = 0; i < 10; i++) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   testWidgets('全屏右侧抽屉：评论/选集页签、遮罩关闭、返回键先关抽屉、播放不暂停',
       (tester) async {
     SharedPreferences.setMockInitialValues({});
+    _replyRequests = 0;
     final oldOverrides = HttpOverrides.current;
     HttpOverrides.global = _FakeHttpOverrides();
     addTearDown(() => HttpOverrides.global = oldOverrides);
@@ -423,6 +437,8 @@ void main() {
     // ⑤ 抽屉顶栏页签切换：选集 → 评论 → 选集
     await tester.tap(find.byKey(_kTabComments));
     await tester.pump();
+    // 点标签走 PageView.animateToPage（200ms）：推进到停稳再断言
+    await _settleDrawerPage(tester);
     for (var i = 0; i < 20; i++) {
       await tester.pump(const Duration(milliseconds: 50));
       if (find.text('抽屉里的评论正文').evaluate().isNotEmpty) break;
@@ -431,9 +447,105 @@ void main() {
     expect(find.byKey(_kEpisode0), findsNothing);
     await tester.tap(find.byKey(_kTabEpisodes));
     await tester.pump();
+    // 同上：等 animateToPage 完成后选集页才挂回树
+    await _settleDrawerPage(tester);
     expect(find.byKey(_kEpisode0), findsOneWidget, reason: '切回选集页签');
     expect(playerCalls.contains('pause'), isFalse,
         reason: '切换页签期间播放未暂停');
+
+    // ⑤b 抽屉内容区左右滑切页签：选集列表上左滑 → 评论，评论页右滑 → 选集
+    final episodesList = find.byKey(const ValueKey('player-drawer-episodes'));
+    expect(episodesList, findsOneWidget);
+    await tester.drag(episodesList, const Offset(-220, 0));
+    await tester.pump();
+    await _settleDrawerPage(tester);
+    for (var i = 0; i < 20; i++) {
+      await tester.pump(const Duration(milliseconds: 50));
+      if (find.text('抽屉里的评论正文').evaluate().isNotEmpty) break;
+    }
+    expect(find.byKey(_kDrawer), findsOneWidget);
+    expect(
+      find.descendant(
+          of: find.byKey(_kDrawer), matching: find.byType(CommentListView)),
+      findsOneWidget,
+      reason: '抽屉内容区左滑切到评论页签',
+    );
+    expect(find.text('抽屉里的评论正文'), findsOneWidget);
+    expect(find.byKey(_kEpisode0), findsNothing, reason: '已滑离选集页');
+
+    // 评论页内右滑 → 回到选集
+    await tester.drag(find.byType(CommentListView), const Offset(220, 0));
+    await tester.pump();
+    await _settleDrawerPage(tester);
+    expect(find.byKey(_kEpisode0), findsOneWidget, reason: '评论页右滑回到选集');
+    expect(find.text('抽屉里的评论正文'), findsNothing,
+        reason: '已滑离评论页');
+    expect(find.byKey(_kDrawer), findsOneWidget);
+
+    // ⑤c 边界不越界、不关抽屉：选集首页右滑 / 评论末页左滑
+    await tester.dragFrom(const Offset(520, 240), const Offset(220, 0));
+    await tester.pump();
+    await _settleDrawerPage(tester);
+    expect(find.byKey(_kDrawer), findsOneWidget,
+        reason: '选集页右滑到边界不关闭抽屉');
+    expect(find.byKey(_kEpisode0), findsOneWidget,
+        reason: '选集页右滑到边界仍停在选集');
+    expect(find.text('抽屉里的评论正文'), findsNothing);
+
+    // 先左滑到评论页，再在评论页继续左滑（末页边界）→ 仍停在评论、抽屉不关
+    await tester.drag(episodesList, const Offset(-220, 0));
+    await tester.pump();
+    await _settleDrawerPage(tester);
+    expect(find.byType(CommentListView), findsOneWidget);
+    await tester.dragFrom(const Offset(760, 240), const Offset(-220, 0));
+    await tester.pump();
+    await _settleDrawerPage(tester);
+    expect(find.byKey(_kDrawer), findsOneWidget,
+        reason: '评论页左滑到边界不关闭抽屉');
+    expect(find.byType(CommentListView), findsOneWidget,
+        reason: '评论页左滑到边界仍停在评论');
+    expect(find.text('已切到「最新」'), findsNothing,
+        reason: '抽屉 PageView 接管横滑，边界左滑不会误触评论排序切换');
+
+    // ⑤d 抽屉外（左侧遮罩 / 视频区）横滑不切页签、也不关抽屉
+    await tester.dragFrom(const Offset(180, 200), const Offset(-140, 0));
+    await tester.pump();
+    await _settleDrawerPage(tester);
+    expect(find.byKey(_kDrawer), findsOneWidget,
+        reason: '抽屉外横滑不关闭抽屉');
+    expect(find.byType(CommentListView), findsOneWidget,
+        reason: '抽屉外左滑不把评论页切走');
+    await tester.dragFrom(const Offset(80, 200), const Offset(140, 0));
+    await tester.pump();
+    await _settleDrawerPage(tester);
+    expect(find.byType(CommentListView), findsOneWidget,
+        reason: '抽屉外右滑不切页签');
+
+    // ⑤e 懒建保持：关闭抽屉后从「更多 → 选集」重开，评论未访问 →
+    // 不构建 CommentListView、不发评论请求
+    await tester.tapAt(const Offset(20, 200));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byKey(_kDrawer), findsNothing, reason: '点遮罩关闭抽屉');
+    _replyRequests = 0;
+    await tester.tap(find.byKey(_kMoreBtn));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.byKey(_kMoreEpisodes));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byKey(_kDrawer), findsOneWidget);
+    expect(find.byKey(_kEpisode0), findsOneWidget);
+    expect(
+      find.descendant(
+          of: find.byKey(_kDrawer), matching: find.byType(CommentListView)),
+      findsNothing,
+      reason: '未访问评论页签时打开选集不构建 CommentListView（懒建）',
+    );
+    expect(_replyRequests, 0, reason: '打开选集不拉评论请求');
+    expect(find.text('抽屉里的评论正文'), findsNothing);
+    expect(playerCalls.contains('pause'), isFalse);
 
     // ⑥ 返回键：先关抽屉（仍留在全屏），再按一次才退全屏
     await tester.binding.handlePopRoute();

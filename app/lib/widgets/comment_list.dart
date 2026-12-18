@@ -306,6 +306,12 @@ class CommentListView extends StatefulWidget {
   /// 切错了再滑回来即可，不会误发写请求）。
   final bool enableSortSwipe;
 
+  /// 是否响应**整片横滑**切排序（默认 true，仅 [enableSortSwipe] 为 true 时
+  /// 有意义）。外层容器（如播放页全屏抽屉的 PageView）自己接管横向滑动手势
+  /// 时可传 false：区头「热门 | 最新」词条仍保留可点，但不再旁听指针事件，
+  /// 避免一次横滑同时切页签又切排序。
+  final bool enableSortSwipeGesture;
+
   /// 初始排序，仅当 [enableSortSwipe] 为 true 时有意义：
   /// **3 = 按热度（默认，B 站网页端「最热」）/ 2 = 按最新**。
   ///
@@ -360,6 +366,7 @@ class CommentListView extends StatefulWidget {
     this.countHeaderKey,
     this.api,
     this.enableSortSwipe = false,
+    this.enableSortSwipeGesture = true,
     this.sortMode = kCommentSortHot,
     this.enableCompose = false,
   });
@@ -1381,7 +1388,9 @@ class _CommentListViewState extends State<CommentListView> {
   /// 父级在两种 widget 类型之间切换 → 元素被卸载重建 → 滚动位置与列表状态
   /// （已展开的楼中楼等）全丢。
   Widget _wrapSortSwipe(Widget child) {
-    if (!widget.enableSortSwipe) return child;
+    if (!widget.enableSortSwipe || !widget.enableSortSwipeGesture) {
+      return child;
+    }
     final hint = _sortHint;
     return Listener(
       onPointerDown: _onSortPointerDown,
