@@ -492,6 +492,8 @@ void main() {
       expect(page.video.cid, 164041745);
       expect(page.video.pages, hasLength(1));
       expect(page.video.pages!.single.cid, 164041745);
+      expect(page.progressScope, '164041745',
+          reason: '进度作用域按 cid 隔离（同 bvid 多 P 不共用）');
       // 读弹幕只读那一个 URI
       expect(service.readTextUris, ['content://x/96093419/c_164041745/danmaku.xml']);
 
@@ -529,10 +531,60 @@ void main() {
       final page = tester.widget<PlayerPage>(find.byType(PlayerPage));
       expect(page.video.cid, 299371290);
       expect(page.localMedia!.videoUri, contains('c_299371290'));
+      expect(page.progressScope, '299371290',
+          reason: '第二集的进度作用域用自己的 cid，不吃 P1 的进度');
 
       await tester.pump(const Duration(milliseconds: 600));
       await tester.pump(const Duration(milliseconds: 300));
       expect(rec.last?['videoUrl'], contains('c_299371290'));
+    });
+
+    testWidgets('多 P（同 bvid）：P1 与 P2 打开得到的 progressScope 不同',
+        (tester) async {
+      final rec = _PlayerRec();
+      _mockPlayerChannel(tester, rec);
+      final store = _FakeStore(
+        treeUri: 'tree://x',
+        lastScan: CachedBiliScan(
+          treeUri: 'tree://x',
+          dirName: 'amoTV',
+          entries: _twoParts(),
+          truncated: false,
+        ),
+      );
+      await _pumpPage(tester, service: _FakeService(), store: store);
+
+      // 点 P1（cid 164041745）
+      await tester.tap(
+          find.byKey(const ValueKey('bili-cache-part#c_164041745')));
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      final scopeP1 = tester
+          .widget<PlayerPage>(find.byType(PlayerPage))
+          .progressScope;
+
+      // 退回去点 P2（cid 299371290）
+      Navigator.of(tester.element(find.byType(PlayerPage))).pop();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(find.byType(PlayerPage), findsNothing);
+
+      await tester.tap(
+          find.byKey(const ValueKey('bili-cache-part#c_299371290')));
+      await tester.pump();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      final pageP2 = tester.widget<PlayerPage>(find.byType(PlayerPage));
+      final scopeP2 = pageP2.progressScope;
+
+      expect(scopeP1, '164041745');
+      expect(scopeP2, '299371290');
+      expect(scopeP1, isNot(scopeP2),
+          reason: '同一 bvid 的两个缓存分 P 不能共用进度作用域');
+
+      await tester.pump(const Duration(milliseconds: 600));
+      await tester.pump(const Duration(milliseconds: 300));
     });
   });
 

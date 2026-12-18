@@ -90,4 +90,30 @@ void main() {
 
     expect(store.getProgress('BV1a', 0), isNull);
   });
+
+  // 作用域键（PlayerPage 把 bvid 换成 `bvid#scope` 后传进来）：
+  // key 格式不变（仍是 `playback_progress:<bvid>_<pageIndex>`），
+  // 同一 bvid 的不同 scope 互不干扰。
+  test('带作用域的 bvid（bvid#scope）：同 scope 命中、别的 scope 读不到', () async {
+    SharedPreferences.setMockInitialValues({});
+    final store = await PlaybackProgress.load();
+
+    await store.saveProgress('BV1a#111', 0, 1000);
+    await store.saveProgress('BV1a#222', 0, 2000);
+
+    expect(store.getProgress('BV1a#111', 0), 1000);
+    expect(store.getProgress('BV1a#222', 0), 2000);
+    // 不带作用域的旧键读不到带作用域写进去的值
+    expect(store.getProgress('BV1a', 0), isNull);
+
+    // 底层 key 仍是 playback_progress:<bvid>_<pageIndex>
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString('playback_progress:BV1a#111_0'), isNotNull);
+    expect(prefs.getString('playback_progress:BV1a#222_0'), isNotNull);
+
+    // 清一个 scope 不影响另一个
+    await store.clearProgress('BV1a#111', 0);
+    expect(store.getProgress('BV1a#111', 0), isNull);
+    expect(store.getProgress('BV1a#222', 0), 2000);
+  });
 }

@@ -64,9 +64,17 @@ class _PlayerRec {
   final List<Map<Object?, Object?>> dataSources = [];
   Map<Object?, Object?>? get last =>
       dataSources.isEmpty ? null : dataSources.last;
+
+  /// `getPosition` 的返回值（退出保存进度时用）。
+  int positionMs = 0;
+
+  /// `seekTo` 收到的位置（断言「恢复了 / 没恢复进度」）。
+  final List<int> seeks = [];
 }
 
-void _mockPlayerChannel(WidgetTester tester, _PlayerRec rec) {
+/// 返回值：推一条原生事件（如 `onCompleted`）给播放页。
+void Function(String event, {int positionMs}) _mockPlayerChannel(
+    WidgetTester tester, _PlayerRec rec) {
   const textureId = 21;
   MockStreamHandlerEventSink? sink;
   tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -76,7 +84,11 @@ void _mockPlayerChannel(WidgetTester tester, _PlayerRec rec) {
         case 'create':
           return textureId;
         case 'getPosition':
-          return 0;
+          return rec.positionMs;
+        case 'seekTo':
+          final map = call.arguments as Map;
+          rec.seeks.add((map['positionMs'] as num).toInt());
+          return null;
         case 'setDataSource':
           final map = call.arguments as Map;
           rec.dataSources.add(map.cast<Object?, Object?>());
@@ -121,6 +133,14 @@ void _mockPlayerChannel(WidgetTester tester, _PlayerRec rec) {
       .setMockMethodCallHandler(
           const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
           null));
+
+  return (String event, {int positionMs = 0}) {
+    sink?.success({
+      'event': event,
+      'textureId': textureId,
+      'positionMs': positionMs,
+    });
+  };
 }
 
 Future<void> _pumpPlayer(
@@ -296,5 +316,127 @@ void main() {
     for (final ds in rec.dataSources) {
       expect(ds['videoUrl'].toString(), isNot(startsWith('content:')));
     }
+  });
+
+  // 进度作用域（本地缓存多 P 隔离）：key 仍是
+  // `playback_progress:<bvid>_<pageIndex>`，带 scope 时 bvid 换成 `bvid#scope`。
+  group('进度作用域（progressScope）', () {
+    const kScopedA = 'playback_progress:BV1cE411V7G1#164041745_0';
+    const kPlain = 'playback_progress:BV1cE411V7G1_0';
+
+    testWidgets('退出保存：写到 bvid#scope 键，不写共享的裸 bvid 键',
+        (tester) async {
+      final rec = _PlayerRec()..positionMs = 42000;
+      _mockPlayerChannel(tester, rec);
+
+      await _pumpPlayer(
+        tester,
+        PlayerPage(
+          video: _video(),
+          initialPageIndex: 0,
+          api: _FakeApi(),
+          progressScope: '164041745',
+          localMedia: const LocalMedia(
+            videoUri: _kVideoUri,
+            audioUri: _kAudioUri,
+          ),
+        ),
+      );
+      // 退出页面：dispose 里 fire-and-forget 存进度
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(milliseconds: 100));
+
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(kScopedA);
+      expect(raw, isNotNull, reason: '带 scope 存到 bvid#scope 键');
+      expect((jsonDecode(raw!) as Map)['positionMs'], 42000);
+      expect(prefs.getString(kPlain), isNull,
+          reason: '不能再写共享的裸 bvid 键（否则别的 P 会读到）');
+    });
+
+    testWidgets('恢复进度：同 scope 命中；另一 scope 读不到 P1 的位置',
+        (tester) async {
+      // P1（cid 164041745）记了 40s
+      SharedPreferences.setMockInitialValues({
+        kScopedA: jsonEncode({'positionMs': 40000}),
+      });
+      final recA = _PlayerRec();
+      _mockPlayerChannel(tester, recA);
+      await _pumpPlayer(
+        tester,
+        PlayerPage(
+          video: _video(),
+          initialPageIndex: 0,
+          api: _FakeApi(),
+          progressScope: '164041745',
+          localMedia: const LocalMedia(videoUri: _kVideoUri),
+        ),
+      );
+      expect(recA.seeks, contains(40000), reason: '同一集重进要续播');
+
+      // 换 P2（cid 299371290）打开：同一份 prefs 里只有 P1 的记录
+      SharedPreferences.setMockInitialValues({
+        kScopedA: jsonEncode({'positionMs': 40000}),
+      });
+      final recB = _PlayerRec();
+      _mockPlayerChannel(tester, recB);
+      await _pumpPlayer(
+        tester,
+        PlayerPage(
+          video: _video(),
+          initialPageIndex: 0,
+          api: _FakeApi(),
+          progressScope: '299371290',
+          localMedia: const LocalMedia(videoUri: _kVideoUri),
+        ),
+      );
+      expect(recB.seeks, isNot(contains(40000)),
+          reason: 'P2 不能继承 P1 的进度（应从 0 开始）');
+    });
+
+    testWidgets('不带 scope：行为不变（仍读写裸 bvid 键）', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        kPlain: jsonEncode({'positionMs': 40000}),
+      });
+      final rec = _PlayerRec();
+      _mockPlayerChannel(tester, rec);
+      await _pumpPlayer(
+        tester,
+        PlayerPage(
+          video: _video(),
+          initialPageIndex: 0,
+          api: _FakeApi(),
+          localMedia: const LocalMedia(videoUri: _kVideoUri),
+        ),
+      );
+      expect(rec.seeks, contains(40000), reason: '无 scope 时照旧读旧键');
+    });
+
+    testWidgets('看完清进度：只清该 scope 的键，不动其它键', (tester) async {
+      SharedPreferences.setMockInitialValues({
+        kScopedA: jsonEncode({'positionMs': 40000}),
+        kPlain: jsonEncode({'positionMs': 30000}),
+      });
+      final rec = _PlayerRec();
+      final emit = _mockPlayerChannel(tester, rec);
+      await _pumpPlayer(
+        tester,
+        PlayerPage(
+          video: _video(),
+          initialPageIndex: 0,
+          api: _FakeApi(),
+          progressScope: '164041745',
+          localMedia: const LocalMedia(videoUri: _kVideoUri),
+        ),
+      );
+      emit('onCompleted');
+      await tester.pump(const Duration(milliseconds: 100));
+
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(kScopedA), isNull,
+          reason: '看完清掉当前 scope 的进度');
+      expect(prefs.getString(kPlain), isNotNull,
+          reason: '裸 bvid 键（网络播放 / 其它入口）不受影响');
+    });
   });
 }

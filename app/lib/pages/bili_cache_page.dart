@@ -538,7 +538,8 @@ class _BiliCachePageState extends State<BiliCachePage> {
     // 单元素 pages：**把 cid 钉死**。播放页进页时会发一次 view 请求补分 P
     // 列表，`_applyViewPages` 只在 `_video.pages == null` 时才补——带一条
     // pages 就彻底堵住「点第 2 集却按 P1 的 cid 取弹幕/写历史」这条串号路径。
-    // 代价：多 P 共用 (bvid, 0) 的进度记录（离线缓存页那条契约的同款取舍）。
+    // 进度也按 cid 隔离（progressScope）：同 bvid 的多个缓存分 P 各自一条
+    // `playback_progress:<bvid>#<cid>_0`，不再共用 (bvid, 0) 的位置。
     final durationSec = entry.durationSec;
     final part = entry.part.isNotEmpty ? entry.part : entry.title;
     final video = WhitelistVideo(
@@ -561,6 +562,8 @@ class _BiliCachePageState extends State<BiliCachePage> {
           // 显式 0：不走「上次看到第几 P」记忆（本地条目就一集，记忆是网络
           // 分 P 的概念，混进来只会让键对不上）
           initialPageIndex: 0,
+          // 进度按 cid 分键：同 bvid 的 P1 / P2 不再共用一条进度记录
+          progressScope: entry.cid > 0 ? '${entry.cid}' : entry.dirName,
           localMedia: LocalMedia(
             videoUri: entry.videoUri,
             audioUri: entry.audioUri,

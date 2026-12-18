@@ -1591,6 +1591,14 @@ class PlayerPage extends StatefulWidget {
   /// 传的都是 null。
   final LocalMedia? localMedia;
 
+  /// 播放进度记忆的作用域（可选；本地缓存页多 P 隔离用）。
+  ///
+  /// 非 null 时 [PlaybackProgress] 的读 / 写 / 清一律把 bvid 换成
+  /// `<bvid>#<progressScope>`（key 格式仍是
+  /// `playback_progress:<bvid>_<pageIndex>`），同一 bvid 下多个本地缓存分 P
+  /// 各记各的；null 时原样用 bvid，既有入口行为一个字节都不变。
+  final String? progressScope;
+
   /// 外部流（N2，第三方视频规则源用）。
   ///
   /// 非空时播放页**整段跳过 B 站取流**：直接 `setDataSource` 播
@@ -1640,6 +1648,7 @@ class PlayerPage extends StatefulWidget {
     this.api,
     this.playViewFetcher,
     this.localMedia,
+    this.progressScope,
     this.externalStream,
     this.ruleService,
     this.ruleDownloads,
@@ -2938,6 +2947,14 @@ class _PlayerPageState extends State<PlayerPage>
   // 播放进度记忆（本地 shared_preferences，按 bvid+pageIndex 分别记忆）
   PlaybackProgress? _progressStore;
 
+  /// 写进 [PlaybackProgress] 的 bvid（本地缓存多 P 隔离）：带
+  /// [PlayerPage.progressScope] 时拼成 `bvid#scope`，key 格式不变；
+  /// 不带作用域时原样返回 bvid。
+  String _progressBvid(String bvid) {
+    final scope = widget.progressScope;
+    return scope == null ? bvid : '$bvid#$scope';
+  }
+
   /// 本会话已发过"远程补查"的 `<bvid>_<pageIndex>`（v2.59.0）。
   ///
   /// 去重是硬要求：同一个播放页里来回切集/重试会反复走 [_primeRemoteProgress]，
@@ -3673,7 +3690,7 @@ class _PlayerPageState extends State<PlayerPage>
     player.getPosition().then((pos) {
       if (pos > 0) {
         if (store != null && !completed) {
-          store.saveProgress(video.bvid, pageIndex, pos);
+          store.saveProgress(_progressBvid(video.bvid), pageIndex, pos);
         }
         unawaited(_writeHistory(
           pos,
@@ -5398,7 +5415,8 @@ class _PlayerPageState extends State<PlayerPage>
         }
       } else {
         if (store != null) {
-          await store.saveProgress(_video.bvid, _currentPageIndex, pos);
+          await store.saveProgress(
+              _progressBvid(_video.bvid), _currentPageIndex, pos);
         }
         await _writeHistory(
           pos,
@@ -6313,9 +6331,9 @@ class _PlayerPageState extends State<PlayerPage>
     final durationMs = _durationMs;
     final pos = await player.getPosition();
     if (pos <= 0) return;
-    await store.saveProgress(video.bvid, pageIndex, pos);
+    await store.saveProgress(_progressBvid(video.bvid), pageIndex, pos);
     debugPrint('[player_page] 保存进度 '
-        '${video.bvid}#$pageIndex $pos ms');
+        '${_progressBvid(video.bvid)}#$pageIndex $pos ms');
     // 与进度保存同节奏写历史（_tick 每 10s / 暂停 / 快进快退 / dispose 触发）
     await _writeHistory(
       pos,
@@ -6559,9 +6577,9 @@ class _PlayerPageState extends State<PlayerPage>
     if (_isExternalStream) return;
     final store = _progressStore;
     if (store == null) return;
-    await store.clearProgress(_video.bvid, _currentPageIndex);
+    await store.clearProgress(_progressBvid(_video.bvid), _currentPageIndex);
     debugPrint('[player_page] 清除进度 '
-        '${_video.bvid}#$_currentPageIndex');
+        '${_progressBvid(_video.bvid)}#$_currentPageIndex');
   }
 
   // -------------------------------------------------------------------------
@@ -6592,11 +6610,12 @@ class _PlayerPageState extends State<PlayerPage>
         ? pages[pageIndex].cid
         : _video.cid;
     if (bvid.isEmpty || cid <= 0) return;
-    if (store.getProgress(bvid, pageIndex) != null) {
+    final scopedBvid = _progressBvid(bvid);
+    if (store.getProgress(scopedBvid, pageIndex) != null) {
       debugPrint('[player_page] 本机已有进度记忆，不查远程 $bvid#$pageIndex');
       return;
     }
-    final key = '${bvid}_$pageIndex';
+    final key = '${scopedBvid}_$pageIndex';
     if (!_remoteProgressQueried.add(key)) return;
     debugPrint('[player_page] 补查远程进度 $bvid#$pageIndex cid=$cid');
     _remoteProgress = RemoteProgressLookup(key, _fetchRemoteProgressMs(cid));
@@ -6628,7 +6647,7 @@ class _PlayerPageState extends State<PlayerPage>
   /// 用旧集的位置 seek 新集就是"跳到莫名其妙的进度条位置"。
   Future<int?> _remoteProgressForCurrent(int durationMs, Duration maxWait) async {
     final pending = _remoteProgress;
-    final key = '${_video.bvid}_$_currentPageIndex';
+    final key = '${_progressBvid(_video.bvid)}_$_currentPageIndex';
     if (pending == null || pending.key != key) return null;
     int? remote;
     try {
@@ -6637,7 +6656,9 @@ class _PlayerPageState extends State<PlayerPage>
       return null;
     }
     if (!mounted) return null;
-    if ('${_video.bvid}_$_currentPageIndex' != key) return null; // 期间切集了
+    if ('${_progressBvid(_video.bvid)}_$_currentPageIndex' != key) {
+      return null; // 期间切集了
+    }
     return usableRemoteProgressMs(remoteMs: remote, durationMs: durationMs);
   }
 
@@ -6676,7 +6697,8 @@ class _PlayerPageState extends State<PlayerPage>
     }
     final store = _progressStore;
     if (store == null) return;
-    var saved = store.getProgress(_video.bvid, _currentPageIndex);
+    var saved =
+        store.getProgress(_progressBvid(_video.bvid), _currentPageIndex);
     if (saved == null) {
       // 本机没有这一集的记录 → 用远程补查的结果（通常早就回来了）。
       // 只等 kRemoteProgressMaxWait：网络慢的时候宁可从头播，也不让
