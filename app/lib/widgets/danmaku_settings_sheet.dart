@@ -1,5 +1,6 @@
 /// 弹幕设置面板（BottomSheet 内容，W 批重构为「外观 / 播放」两分区）：
-/// - **外观**：显示区域、透明度、字号、描边粗细、滚动穿越时长、弹幕行高；
+/// - **外观**：显示区域、透明度、字号、字重、彩色弹幕开关、描边粗细、
+///   滚动穿越时长、顶/底停留时长、弹幕行高；
 /// - **播放**：屏蔽类型（滚动/顶部/底部）、合并相同弹幕、跟随倍速、
 ///   屏蔽关键词（含 `/正则/` 提示）、时间校准（±180s + 恢复同步）、热度曲线。
 ///
@@ -26,6 +27,27 @@ const TextStyle _kValueStyle = TextStyle(
 
 /// 说明小字样式。
 const TextStyle _kHintStyle = TextStyle(color: kPlayerRule, fontSize: 11);
+
+/// 字重档位中文名（下标 0~8 对应 w100..w900）。
+const List<String> _kFontWeightNames = [
+  '极细', '特细', '细体', '正常', '中等', '半粗', '粗体', '特粗', '黑体',
+];
+
+/// 字重展示文案：「档位名 w数字」（先吸附到合法百位档，如「半粗 w600」）。
+String _fontWeightLabel(int weight) {
+  final w = DanmakuSettings.normalizeFontWeight(weight);
+  final idx =
+      ((w - kDanmakuFontWeightMin) ~/ kDanmakuFontWeightStep).clamp(0, 8);
+  return '${_kFontWeightNames[idx]} w$w';
+}
+
+/// 字重设置值 → Flutter FontWeight（w100..w900）。
+FontWeight _fontWeightOf(int weight) {
+  final w = DanmakuSettings.normalizeFontWeight(weight);
+  return FontWeight.values[((w - kDanmakuFontWeightMin) ~/
+          kDanmakuFontWeightStep)
+      .clamp(0, FontWeight.values.length - 1)];
+}
 
 /// 时间偏移展示文案：0 → 已同步；正数 → 延后 MM:SS；负数 → 提前 MM:SS。
 String _offsetLabel(double sec) {
@@ -267,11 +289,18 @@ class _DanmakuSettingsSheetState extends State<DanmakuSettingsSheet> {
               color: const Color(0xFF3A3A3F),
               borderRadius: BorderRadius.circular(8),
             ),
-            child: const Text('示例弹幕：这就是 100% 的样子',
-                style: TextStyle(
-                    color: kPlayerOn,
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600)),
+            // 预览同步字重与彩色开关（AI 批）：彩色关 → 示例改用白色；
+            // 字重按设置档位显形（透明度的 Opacity 包裹保持不变）。
+            child: Text(
+              '示例弹幕：这就是 100% 的样子',
+              style: TextStyle(
+                color: _s.colorEnabled
+                    ? kPlayerOn
+                    : const Color(0xFFFFFFFF),
+                fontSize: 15,
+                fontWeight: _fontWeightOf(_s.fontWeight),
+              ),
+            ),
           ),
         ),
       ),
@@ -330,6 +359,40 @@ class _DanmakuSettingsSheetState extends State<DanmakuSettingsSheet> {
           '固定字号 = 所有弹幕统一大小，设置自动保存',
           style: _kHintStyle),
       const Divider(height: 20),
+      // ---- 字重（AI 批）----
+      Row(
+        children: [
+          const Text('字重', style: _kSectionTitleStyle),
+          const Spacer(),
+          Text(_fontWeightLabel(_s.fontWeight), style: _kValueStyle),
+        ],
+      ),
+      _slider(
+        key: const ValueKey('danmaku-font-weight'),
+        value: _s.fontWeight.toDouble(),
+        min: kDanmakuFontWeightMin.toDouble(),
+        max: kDanmakuFontWeightMax.toDouble(),
+        divisions:
+            (kDanmakuFontWeightMax - kDanmakuFontWeightMin) ~/
+                kDanmakuFontWeightStep,
+        label: _fontWeightLabel(_s.fontWeight),
+        onChanged: (v) =>
+            _set(_s.copyWith(fontWeight: (v / kDanmakuFontWeightStep).round() *
+                kDanmakuFontWeightStep)),
+      ),
+      const SizedBox(height: 2),
+      const Text('弹幕文字粗细（w100~w900，默认半粗 w600，步进一档），设置自动保存',
+          style: _kHintStyle),
+      const Divider(height: 20),
+      // ---- 彩色弹幕开关（AI 批）----
+      _switchTile(
+        key: const ValueKey('danmaku-color-enabled'),
+        title: '彩色弹幕',
+        subtitle: '关闭后所有弹幕统一显示为白色（默认开启）',
+        value: _s.colorEnabled,
+        onChanged: (v) => _set(_s.copyWith(colorEnabled: v)),
+      ),
+      const Divider(height: 20),
       // ---- 描边粗细（W 批）----
       Row(
         children: [
@@ -377,6 +440,31 @@ class _DanmakuSettingsSheetState extends State<DanmakuSettingsSheet> {
       const SizedBox(height: 2),
       const Text('滚动弹幕从右飞进到完全离开屏幕的总时长（2~8 秒，默认 4 秒），'
           '设置自动保存',
+          style: _kHintStyle),
+      const Divider(height: 20),
+      // ---- 顶/底弹幕停留时长（AI 批）----
+      Row(
+        children: [
+          const Text('顶/底停留时长', style: _kSectionTitleStyle),
+          const Spacer(),
+          Text('${_s.staySec.toStringAsFixed(1)} 秒', style: _kValueStyle),
+        ],
+      ),
+      _slider(
+        key: const ValueKey('danmaku-stay-sec'),
+        value: _s.staySec,
+        min: kDanmakuStaySecMin,
+        max: kDanmakuStaySecMax,
+        divisions: ((kDanmakuStaySecMax - kDanmakuStaySecMin) /
+                kDanmakuStaySecStep)
+            .round(),
+        label: '${_s.staySec.toStringAsFixed(1)} 秒',
+        onChanged: (v) => _set(
+            _s.copyWith(staySec: (v * 2).round() / 2.0)),
+      ),
+      const SizedBox(height: 2),
+      const Text('顶部/底部弹幕在屏上原地停留的总时长（1~6 秒，默认 3.5 秒）；'
+          '上面的穿越时长只管滚动弹幕，设置自动保存',
           style: _kHintStyle),
       const Divider(height: 20),
       // ---- 弹幕行高（W 批）----

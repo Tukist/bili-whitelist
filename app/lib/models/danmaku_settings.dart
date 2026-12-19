@@ -5,6 +5,10 @@
 /// - [shouldBlock]：发射前过滤判定（命中任一屏蔽词 或 所属类型被屏蔽 → 不显示）
 /// - [opacity]：全局绘制透明度系数（0.2~1.0），CustomPaint 绘制时乘到颜色 alpha
 /// - [displayAreaPercent]：弹幕显示区域（10~100，10 步进，100=默认全屏带）
+/// - [lineHeightRatio]：弹幕行高系数（0~3，默认 1.6 = 原 17px×1.6）
+/// - AI 批样式细化：字重 [fontWeight]（100~900，默认 600 = 原 w600）/ 彩色弹幕
+///   开关 [colorEnabled]（默认 true = 按弹幕自带 color）/ 顶底停留时长
+///   [staySec]（1.0~6.0，默认 3.5 = 原 kDanmakuStaySec）
 /// - 序列化 toJson/fromJson 供 [DanmakuSettingsStore] 持久化（损坏容错回默认）
 library;
 
@@ -59,6 +63,24 @@ const double kDanmakuLineHeightRatioMin = 0.0;
 const double kDanmakuLineHeightRatioMax = 3.0;
 const double kDanmakuLineHeightRatioStep = 0.1;
 const double kDanmakuLineHeightRatioDefault = 1.6;
+
+/// 弹幕字重（AI 批）：100~900，步进 100，默认 600（= 原写死的
+/// `FontWeight.w600`，默认设置下渲染逐值一致）。滑杆 8 档，脏值吸附到档位。
+const int kDanmakuFontWeightMin = 100;
+const int kDanmakuFontWeightMax = 900;
+const int kDanmakuFontWeightStep = 100;
+const int kDanmakuFontWeightDefault = 600;
+
+/// 彩色弹幕开关（AI 批）：默认 true = 按弹幕自带 color 渲染（原行为）；
+/// false = 所有弹幕统一显示为白色 `0xFFFFFFFF`。
+const bool kDanmakuColorEnabledDefault = true;
+
+/// 顶部/底部弹幕停留时长（秒，AI 批）：1.0~6.0，步进 0.5，默认 3.5
+/// （= danmaku_overlay 的 `kDanmakuStaySec`，默认逐值一致）。
+const double kDanmakuStaySecMin = 1.0;
+const double kDanmakuStaySecMax = 6.0;
+const double kDanmakuStaySecStep = 0.5;
+const double kDanmakuStaySecDefault = 3.5;
 
 /// 正则屏蔽词的模式长度上限（`/.../` 内层超过该长度按字面量匹配）。
 const int kDanmakuBlockRegexMaxLen = 64;
@@ -162,6 +184,16 @@ class DanmakuSettings {
   /// 弹幕行高系数（0~3，默认 1.6 = 原普通字号 17px × 1.6）。
   final double lineHeightRatio;
 
+  /// 弹幕字重（AI 批）：100~900（步进 100），默认 600 = 原写死的 w600。
+  final int fontWeight;
+
+  /// 彩色弹幕（AI 批）：true（默认）= 按弹幕自带 color 渲染；false = 统一白色。
+  final bool colorEnabled;
+
+  /// 顶部/底部弹幕停留时长（秒，AI 批）：1.0~6.0，默认 3.5（= 原
+  /// `kDanmakuStaySec`）；滚动弹幕仍用 [travelSec]。
+  final double staySec;
+
   /// 弹幕来源开关（v2.97.0，三个默认全开；口径照 Kazumi
   /// `player_item.dart` 的 `_isDanmakuSourceEnabled`）：
   /// - [sourceBili]：来源字段含 `BiliBili`
@@ -196,6 +228,9 @@ class DanmakuSettings {
     this.travelSec = kDanmakuTravelSecDefault,
     this.borderWidth = kDanmakuBorderWidthDefault,
     this.lineHeightRatio = kDanmakuLineHeightRatioDefault,
+    this.fontWeight = kDanmakuFontWeightDefault,
+    this.colorEnabled = kDanmakuColorEnabledDefault,
+    this.staySec = kDanmakuStaySecDefault,
     this.sourceBili = true,
     this.sourceGamer = true,
     this.sourceOther = true,
@@ -257,6 +292,24 @@ class DanmakuSettings {
         raw.clamp(kDanmakuLineHeightRatioMin, kDanmakuLineHeightRatioMax)
             .toDouble();
     return (clamped * 100).round() / 100.0;
+  }
+
+  /// 字重归一化：吸附到最近的 100 档位并 clamp 到 100~900
+  /// （脏值如 0/77/9999 都收敛到合法档位；缺省字段在 fromJson 回默认 600）。
+  static int normalizeFontWeight(int raw) {
+    final snapped =
+        ((raw + kDanmakuFontWeightStep ~/ 2) ~/ kDanmakuFontWeightStep) *
+            kDanmakuFontWeightStep;
+    return snapped.clamp(kDanmakuFontWeightMin, kDanmakuFontWeightMax);
+  }
+
+  /// 顶/底弹幕停留时长归一化：非有限值 → 默认 3.5；其余 clamp 到 1.0~6.0
+  /// （保留 1 位小数；UI 滑杆步进 0.5，脏数据也能收敛到合法范围）。
+  static double normalizeStaySec(double raw) {
+    if (raw.isNaN || raw.isInfinite) return kDanmakuStaySecDefault;
+    final clamped =
+        raw.clamp(kDanmakuStaySecMin, kDanmakuStaySecMax).toDouble();
+    return (clamped * 10).round() / 10.0;
   }
 
   /// 构造时的入参约束依赖调用方传入已清洗的词；本方法提供标准清洗入口
@@ -328,6 +381,9 @@ class DanmakuSettings {
     double? travelSec,
     double? borderWidth,
     double? lineHeightRatio,
+    int? fontWeight,
+    bool? colorEnabled,
+    double? staySec,
     bool? sourceBili,
     bool? sourceGamer,
     bool? sourceOther,
@@ -354,6 +410,9 @@ class DanmakuSettings {
       borderWidth: normalizeBorderWidth(borderWidth ?? this.borderWidth),
       lineHeightRatio:
           normalizeLineHeightRatio(lineHeightRatio ?? this.lineHeightRatio),
+      fontWeight: normalizeFontWeight(fontWeight ?? this.fontWeight),
+      colorEnabled: colorEnabled ?? this.colorEnabled,
+      staySec: normalizeStaySec(staySec ?? this.staySec),
       sourceBili: sourceBili ?? this.sourceBili,
       sourceGamer: sourceGamer ?? this.sourceGamer,
       sourceOther: sourceOther ?? this.sourceOther,
@@ -391,6 +450,10 @@ class DanmakuSettings {
         'travelSec': travelSec,
         'borderWidth': borderWidth,
         'lineHeightRatio': lineHeightRatio,
+        // AI 批：字重（默认 600）/ 彩色弹幕（默认开）/ 顶底停留时长（默认 3.5s）
+        'fontWeight': fontWeight,
+        'colorEnabled': colorEnabled,
+        'staySec': staySec,
         // v2.97.0：三个弹幕来源开关（默认全开）
         'sourceBili': sourceBili,
         'sourceGamer': sourceGamer,
@@ -458,6 +521,23 @@ class DanmakuSettings {
             ? (json['lineHeightRatio'] as num).toDouble()
             : kDanmakuLineHeightRatioDefault,
       ),
+      // AI 批：缺字段（老数据）→ 默认 600（原写死 w600，渲染逐值一致）；
+      // 脏值（非数字）回默认 600，数字越界/非档位吸附到 100~900 的百位档。
+      fontWeight: json['fontWeight'] is num
+          ? normalizeFontWeight((json['fontWeight'] as num).toInt())
+          : kDanmakuFontWeightDefault,
+      // 彩色弹幕默认**开**（同 heatCurve/source*：老数据缺字段 → 原按 d.color
+      // 渲染的行为不变；脏值非 bool 也回默认开）。
+      colorEnabled: json['colorEnabled'] is bool
+          ? json['colorEnabled'] as bool
+          : kDanmakuColorEnabledDefault,
+      // 顶/底停留时长默认 3.5s（= 原 kDanmakuStaySec）；缺字段/脏值回默认，
+      // 数字越界 clamp 到 1.0~6.0。
+      staySec: normalizeStaySec(
+        json['staySec'] is num
+            ? (json['staySec'] as num).toDouble()
+            : kDanmakuStaySecDefault,
+      ),
       // 来源开关默认**开**：老数据没有这三个字段 → 行为与以前一致
       // （不过滤任何来源）；脏值（非 bool）也回默认开。
       sourceBili: json['sourceBili'] is bool ? json['sourceBili'] as bool : true,
@@ -495,6 +575,9 @@ class DanmakuSettings {
         travelSec == other.travelSec &&
         borderWidth == other.borderWidth &&
         lineHeightRatio == other.lineHeightRatio &&
+        fontWeight == other.fontWeight &&
+        colorEnabled == other.colorEnabled &&
+        staySec == other.staySec &&
         sourceBili == other.sourceBili &&
         sourceGamer == other.sourceGamer &&
         sourceOther == other.sourceOther &&
@@ -502,7 +585,7 @@ class DanmakuSettings {
   }
 
   @override
-  int get hashCode => Object.hash(
+  int get hashCode => Object.hashAll([
         Object.hashAll(blockWords),
         blockScroll,
         blockTop,
@@ -518,11 +601,14 @@ class DanmakuSettings {
         travelSec,
         borderWidth,
         lineHeightRatio,
+        fontWeight,
+        colorEnabled,
+        staySec,
         sourceBili,
         sourceGamer,
         sourceOther,
         autoMatchDanmaku,
-      );
+      ]);
 
   @override
   String toString() =>
@@ -539,6 +625,9 @@ class DanmakuSettings {
       ' travel=${travelSec.toStringAsFixed(1)}s'
       ' border=${borderWidth.toStringAsFixed(1)}'
       ' lineH=${lineHeightRatio.toStringAsFixed(2)}'
+      ' weight=w$fontWeight'
+      ' color=${colorEnabled ? '开' : '白'}'
+      ' stay=${staySec.toStringAsFixed(1)}s'
       ' source=${sourceBili ? 'B' : '·'}${sourceGamer ? 'G' : '·'}'
           '${sourceOther ? 'O' : '·'}'
       ' autoMatch=${autoMatchDanmaku ? '开' : '关'})';

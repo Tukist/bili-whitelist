@@ -1478,6 +1478,255 @@ enum _FullscreenDrawerTab {
   comments,
 }
 
+/// 页签 ↔ `PageView` 页下标（全屏抽屉与非全屏选集弹层共用同一套页序）：
+/// 评论 = 0（首页）、选集 = 1（末页）。
+///
+/// 页序刻意放成 `[评论, 选集]`：用户要的「选集页面右滑出评论区」在手势上
+/// 就是「在选集页（第 1 页）向右滑回第 0 页」——评论放到首页后两个方向
+/// 都能滑：选集页右滑 → 评论，评论页左滑 → 选集。
+int _drawerPageOf(_FullscreenDrawerTab tab) =>
+    tab == _FullscreenDrawerTab.comments ? 0 : 1;
+
+/// 页下标 → 页签（[_drawerPageOf] 的逆映射）。
+_FullscreenDrawerTab _drawerTabOfPage(int page) =>
+    page == 0 ? _FullscreenDrawerTab.comments : _FullscreenDrawerTab.episodes;
+
+/// 抽屉 / 弹层顶栏的单个页签（全屏抽屉与非全屏选集弹层共用同一套样式）：
+/// 当前页签用主墨浅底（palette.inkWash）+ 主墨文字，未选中用三级墨。
+class _DrawerTabButton extends StatelessWidget {
+  const _DrawerTabButton({
+    required this.buttonKey,
+    required this.label,
+    required this.active,
+    required this.onTap,
+  });
+
+  final Key buttonKey;
+  final String label;
+  final bool active;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = context.palette;
+    return Semantics(
+      button: true,
+      selected: active,
+      child: InkWell(
+        key: buttonKey,
+        borderRadius: BorderRadius.circular(kRadiusMd),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(
+              horizontal: kSpace12, vertical: kSpace8),
+          decoration: BoxDecoration(
+            color: active ? palette.inkWash : null,
+            borderRadius: BorderRadius.circular(kRadiusMd),
+          ),
+          child: Text(
+            label,
+            style: kTypeTitleS.copyWith(
+              color: active ? palette.inkText : kInkGray50,
+              fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 非全屏（竖屏 / 横屏置顶）「选集」底部弹层：顶部页签 + 双页 PageView。
+///
+/// 页序与全屏抽屉一致（`[评论, 选集]`），默认停在选集页（下标 1），在选集页
+/// 向右滑即到评论页；评论页未访问前只放占位（懒建，不构建 CommentListView /
+/// 不发评论请求）。评论来源选择、当前页签、PageController 都是弹层自己的
+/// 状态，关闭即销毁，不污染全屏抽屉的抽屉状态。
+class _EpisodeSheet extends StatefulWidget {
+  const _EpisodeSheet({
+    required this.pages,
+    required this.currentPageIndex,
+    required this.isExternalStream,
+    required this.fmtDuration,
+    required this.buildComments,
+  });
+
+  final List<PageInfo> pages;
+  final int currentPageIndex;
+  final bool isExternalStream;
+  final String Function(int seconds) fmtDuration;
+
+  /// 评论页构建回调：传入（当前来源、切来源回调）→ 播放页的
+  /// `_buildDrawerComments`，与非全屏选集弹层共用同一份评论 UI。
+  final Widget Function(
+    _DrawerCommentSource source,
+    ValueChanged<_DrawerCommentSource> onSourceChanged,
+  ) buildComments;
+
+  @override
+  State<_EpisodeSheet> createState() => _EpisodeSheetState();
+}
+
+class _EpisodeSheetState extends State<_EpisodeSheet> {
+  late final PageController _pageCtl = PageController(
+    initialPage: _drawerPageOf(_FullscreenDrawerTab.episodes),
+  );
+  _FullscreenDrawerTab _tab = _FullscreenDrawerTab.episodes;
+  bool _commentsVisited = false;
+  _DrawerCommentSource? _commentSourceChoice;
+
+  _DrawerCommentSource get _commentSource => widget.isExternalStream
+      ? _DrawerCommentSource.bgm
+      : (_commentSourceChoice ?? _DrawerCommentSource.bili);
+
+  @override
+  void dispose() {
+    _pageCtl.dispose();
+    super.dispose();
+  }
+
+  void _selectTab(_FullscreenDrawerTab tab) {
+    if (_tab == tab &&
+        (tab != _FullscreenDrawerTab.comments || _commentsVisited)) {
+      return;
+    }
+    setState(() {
+      _tab = tab;
+      if (tab == _FullscreenDrawerTab.comments) _commentsVisited = true;
+    });
+    final page = _drawerPageOf(tab);
+    if (_pageCtl.hasClients && (_pageCtl.page ?? 0).round() != page) {
+      _pageCtl.animateToPage(page, duration: kDurBase, curve: kCurveOut);
+    }
+  }
+
+  void _onPageChanged(int index) {
+    final tab = _drawerTabOfPage(index);
+    if (_tab == tab &&
+        (tab != _FullscreenDrawerTab.comments || _commentsVisited)) {
+      return;
+    }
+    setState(() {
+      _tab = tab;
+      if (tab == _FullscreenDrawerTab.comments) _commentsVisited = true;
+    });
+  }
+
+  /// 选集页：序号 + 集名 + 时长、当前集高亮，点选关闭弹层并回传下标。
+  Widget _buildEpisodes(BuildContext context) {
+    final pages = widget.pages;
+    return ListView.builder(
+      key: const ValueKey('player-episode-sheet-episodes'),
+      itemCount: pages.length,
+      itemBuilder: (context, i) {
+        final p = pages[i];
+        final isCurrent = i == widget.currentPageIndex;
+        final TextStyle titleStyle = TextStyle(
+          color: isCurrent ? kPlayerOn : kPlayerOff,
+          fontSize: 15,
+          fontWeight: isCurrent ? FontWeight.bold : FontWeight.normal,
+        );
+        return ListTile(
+          key: ValueKey('player-episode-sheet-episode-$i'),
+          dense: true,
+          leading: Text('${i + 1}', style: titleStyle),
+          title: Text(
+            p.part.isEmpty ? '第 ${i + 1} 集' : p.part,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: titleStyle,
+          ),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(widget.fmtDuration(p.duration),
+                  style: const TextStyle(color: kPlayerOnDim, fontSize: 13)),
+              const SizedBox(width: 8),
+              if (isCurrent)
+                const Icon(Icons.check, color: kPlayerOn, size: 18)
+              else
+                const SizedBox(width: 18),
+            ],
+          ),
+          onTap: () => Navigator.of(context).pop(i),
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final screen = MediaQuery.sizeOf(context);
+    return SizedBox(
+      key: const ValueKey('player-episode-sheet'),
+      height: screen.height * 0.65,
+      child: SafeArea(
+        top: false,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              padding: const EdgeInsets.fromLTRB(
+                  kSpace12, kSpace8, kSpace4, kSpace8),
+              decoration: BoxDecoration(
+                border: Border(bottom: BorderSide(color: kRule)),
+              ),
+              child: Row(
+                children: [
+                  _DrawerTabButton(
+                    buttonKey:
+                        const ValueKey('player-episode-sheet-tab-comments'),
+                    label: '评论',
+                    active: _tab == _FullscreenDrawerTab.comments,
+                    onTap: () => _selectTab(_FullscreenDrawerTab.comments),
+                  ),
+                  const SizedBox(width: kSpace8),
+                  _DrawerTabButton(
+                    buttonKey:
+                        const ValueKey('player-episode-sheet-tab-episodes'),
+                    label: '选集',
+                    active: _tab == _FullscreenDrawerTab.episodes,
+                    onTap: () => _selectTab(_FullscreenDrawerTab.episodes),
+                  ),
+                  const Spacer(),
+                  IconButton(
+                    key: const ValueKey('player-episode-sheet-close'),
+                    tooltip: '关闭',
+                    icon: const Icon(Icons.close),
+                    color: kInkGray70,
+                    constraints:
+                        const BoxConstraints(minWidth: 44, minHeight: 44),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              // 页序 [评论, 选集]：选集页右滑即到评论（与全屏抽屉同一套映射）。
+              // 评论页由 _commentsVisited 门控，未滑到之前只放占位。
+              child: PageView(
+                key: const ValueKey('player-episode-sheet-pager'),
+                controller: _pageCtl,
+                onPageChanged: _onPageChanged,
+                children: [
+                  _commentsVisited
+                      ? widget.buildComments(
+                          _commentSource,
+                          (next) =>
+                              setState(() => _commentSourceChoice = next),
+                        )
+                      : const SizedBox.shrink(),
+                  _buildEpisodes(context),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 /// 全屏抽屉「评论」页签的评论区来源（v2.98.0，AC 批）。
 ///
 /// 「B站评论」= 现有 [CommentListView]（不动）；「Bangumi 评论」=
@@ -1948,7 +2197,7 @@ class _PlayerPageState extends State<PlayerPage>
       ? _DrawerCommentSource.bgm
       : (_drawerCommentSourceChoice ?? _DrawerCommentSource.bili);
 
-  /// 抽屉内容区 PageView 控制器（选集 = 0 / 评论 = 1）。
+  /// 抽屉内容区 PageView 控制器（评论 = 0 / 选集 = 1，见 [_drawerPageOf]）。
   /// 每次打开抽屉按目标页签重建（见 [_openFullscreenDrawer]），让首帧就停在
   /// 对应页，避免先闪一帧选集再跳到评论。
   PageController _drawerPageCtl = PageController();
@@ -10326,8 +10575,11 @@ class _PlayerPageState extends State<PlayerPage>
     }
   }
 
-  /// 弹出选集 BottomSheet：每行「序号 + part 标题 + 时长」，当前集高亮；
-  /// 选中 → 关弹窗 → 切换选集重播。
+  /// 弹出非全屏（竖屏 / 横屏置顶）选集 BottomSheet：高约屏高 65%，顶栏
+  /// 「评论 / 选集」页签 + 双页 PageView（页序 `[评论, 选集]`，见
+  /// [_drawerPageOf]）。默认停在选集页（下标 1），选集页**右滑**即到评论页；
+  /// 评论页复用 [_buildDrawerComments] 并懒建。选集项点选 → 关弹窗 → 切换
+  /// 选集重播（与原行为一致）；弹层自己的状态关闭即销毁，不影响全屏抽屉。
   Future<void> _showEpisodeSheet() async {
     final pages = _pages;
     if (pages == null || pages.length < 2) return;
@@ -10335,62 +10587,16 @@ class _PlayerPageState extends State<PlayerPage>
         '[player_page] show episode sheet, current=${_currentPageIndex + 1}');
     final selected = await showModalBottomSheet<int>(
       context: context,
+      isScrollControlled: true,
       backgroundColor: const Color(0xFF202023),
-      builder: (sheetContext) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const Padding(
-              padding: EdgeInsets.only(top: 14, bottom: 6),
-              child: Text('选集',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: kPlayerOnDim, fontSize: 13)),
-            ),
-            // Flexible + shrinkWrap：分 P 较多时在弹窗约束内滚动
-            Flexible(
-              child: ListView.builder(
-                shrinkWrap: true,
-                itemCount: pages.length,
-                itemBuilder: (context, i) {
-                  final p = pages[i];
-                  final isCurrent = i == _currentPageIndex;
-                  final TextStyle titleStyle = TextStyle(
-                    color: isCurrent ? kPlayerOn : kPlayerOff,
-                    fontSize: 15,
-                    fontWeight:
-                        isCurrent ? FontWeight.bold : FontWeight.normal,
-                  );
-                  return ListTile(
-                    dense: true,
-                    leading: Text('${i + 1}', style: titleStyle),
-                    title: Text(
-                      p.part.isEmpty ? '第 ${i + 1} 集' : p.part,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: titleStyle,
-                    ),
-                    trailing: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(_fmtPageDuration(p.duration),
-                            style: const TextStyle(
-                                color: kPlayerOnDim, fontSize: 13)),
-                        const SizedBox(width: 8),
-                        if (isCurrent)
-                          const Icon(Icons.check,
-                              color: kPlayerOn, size: 18)
-                        else
-                          const SizedBox(width: 18),
-                      ],
-                    ),
-                    onTap: () => Navigator.of(sheetContext).pop(i),
-                  );
-                },
-              ),
-            ),
-            const SizedBox(height: 8),
-          ],
+      builder: (sheetContext) => _EpisodeSheet(
+        pages: pages,
+        currentPageIndex: _currentPageIndex,
+        isExternalStream: _isExternalStream,
+        fmtDuration: _fmtPageDuration,
+        buildComments: (source, onSourceChanged) => _buildDrawerComments(
+          source: source,
+          onSourceChanged: onSourceChanged,
         ),
       ),
     );
@@ -12125,7 +12331,7 @@ class _PlayerPageState extends State<PlayerPage>
     // 安全 dispose），让 PageView 首帧就停在目标页签。
     if (_drawerCtl.isDismissed) {
       _drawerPageCtl.dispose();
-      _drawerPageCtl = PageController(initialPage: tab.index);
+      _drawerPageCtl = PageController(initialPage: _drawerPageOf(tab));
     }
     setState(() {
       _drawerTab = tab;
@@ -12134,12 +12340,13 @@ class _PlayerPageState extends State<PlayerPage>
     });
     _drawerCtl.forward();
     // 兜底：关闭动画还没播完时又点开（复用旧控制器）→ 帧后把 PageView 对齐
-    // 到目标页签；正常重建时 page 已等于 tab.index，不会触发。
+    // 到目标页签；正常重建时 page 已等于目标页，不会触发。
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_drawerOpen) return;
       final ctl = _drawerPageCtl;
-      if (ctl.hasClients && (ctl.page ?? 0).round() != _drawerTab.index) {
-        ctl.jumpToPage(_drawerTab.index);
+      final page = _drawerPageOf(_drawerTab);
+      if (ctl.hasClients && (ctl.page ?? 0).round() != page) {
+        ctl.jumpToPage(page);
       }
     });
   }
@@ -12164,23 +12371,22 @@ class _PlayerPageState extends State<PlayerPage>
       if (tab == _FullscreenDrawerTab.comments) _drawerCommentsVisited = true;
     });
     final ctl = _drawerPageCtl;
-    if (ctl.hasClients && (ctl.page ?? 0).round() != tab.index) {
-      ctl.animateToPage(tab.index, duration: kDurBase, curve: kCurveOut);
+    final page = _drawerPageOf(tab);
+    if (ctl.hasClients && (ctl.page ?? 0).round() != page) {
+      ctl.animateToPage(page, duration: kDurBase, curve: kCurveOut);
     }
   }
 
   /// PageView 滑到某页（手势或动画触发）→ 与 [_drawerTab] 双向同步。
   void _onDrawerPageChanged(int index) {
-    final tab = index == 0
-        ? _FullscreenDrawerTab.episodes
-        : _FullscreenDrawerTab.comments;
+    final tab = _drawerTabOfPage(index);
     if (_drawerTab == tab &&
         (tab != _FullscreenDrawerTab.comments || _drawerCommentsVisited)) {
       return;
     }
     setState(() {
       _drawerTab = tab;
-      // 滑到评论页才算「访问过」→ 首次左滑进来才构建 CommentListView 发请求。
+      // 滑到评论页才算「访问过」→ 首次滑进来才构建 CommentListView 发请求。
       if (tab == _FullscreenDrawerTab.comments) _drawerCommentsVisited = true;
     });
   }
@@ -12239,8 +12445,8 @@ class _PlayerPageState extends State<PlayerPage>
                     children: [
                       _buildDrawerHeader(context),
                       Expanded(
-                        // 选集 / 评论两页，支持抽屉内左右滑切页签（向左滑 →
-                        // 评论，向右滑 → 选集）；到边界不再越界，也不会关抽屉。
+                        // 页序 [评论, 选集]（下标见 _drawerPageOf）：选集页**右滑**
+                        // → 评论、评论页左滑 → 选集；到边界不再越界，也不会关抽屉。
                         // 默认 allowImplicitScrolling=false：不预建相邻页；评论页
                         // 还用 _drawerCommentsVisited 门控，未访问时只放占位，
                         // 打开选集不会构建 CommentListView / 发评论请求。
@@ -12249,10 +12455,10 @@ class _PlayerPageState extends State<PlayerPage>
                           controller: _drawerPageCtl,
                           onPageChanged: _onDrawerPageChanged,
                           children: [
-                            _buildDrawerEpisodes(context),
                             _drawerCommentsVisited
                                 ? _buildDrawerComments()
                                 : const SizedBox.shrink(),
+                            _buildDrawerEpisodes(context),
                           ],
                         ),
                       ),
@@ -12278,14 +12484,12 @@ class _PlayerPageState extends State<PlayerPage>
       child: Row(
         children: [
           _buildDrawerTabButton(
-            context,
             key: const ValueKey('player-drawer-tab-episodes'),
             label: '选集',
             tab: _FullscreenDrawerTab.episodes,
           ),
           const SizedBox(width: kSpace8),
           _buildDrawerTabButton(
-            context,
             key: const ValueKey('player-drawer-tab-comments'),
             label: '评论',
             tab: _FullscreenDrawerTab.comments,
@@ -12304,38 +12508,17 @@ class _PlayerPageState extends State<PlayerPage>
     );
   }
 
-  /// 单个抽屉页签（当前页签用主墨浅底 + 主墨文字，未选中用三级墨）。
-  Widget _buildDrawerTabButton(
-    BuildContext context, {
+  /// 单个抽屉页签（样式在 [_DrawerTabButton]，与非全屏选集弹层共用）。
+  Widget _buildDrawerTabButton({
     required Key key,
     required String label,
     required _FullscreenDrawerTab tab,
   }) {
-    final active = _drawerTab == tab;
-    final palette = context.palette;
-    return Semantics(
-      button: true,
-      selected: active,
-      child: InkWell(
-        key: key,
-        borderRadius: BorderRadius.circular(kRadiusMd),
-        onTap: () => _selectDrawerTab(tab),
-        child: Container(
-          padding: const EdgeInsets.symmetric(
-              horizontal: kSpace12, vertical: kSpace8),
-          decoration: BoxDecoration(
-            color: active ? palette.inkWash : null,
-            borderRadius: BorderRadius.circular(kRadiusMd),
-          ),
-          child: Text(
-            label,
-            style: kTypeTitleS.copyWith(
-              color: active ? palette.inkText : kInkGray50,
-              fontWeight: active ? FontWeight.w600 : FontWeight.w400,
-            ),
-          ),
-        ),
-      ),
+    return _DrawerTabButton(
+      buttonKey: key,
+      label: label,
+      active: _drawerTab == tab,
+      onTap: () => _selectDrawerTab(tab),
     );
   }
 
@@ -12409,11 +12592,27 @@ class _PlayerPageState extends State<PlayerPage>
   /// - 「Bangumi 评论」→ [BangumiCommentsView]（Bangumi 匿名接口 + 手动匹配，
   ///   见 services/bgm_api.dart）；
   /// - 外部流没有 B 站 cid：默认 Bangumi，「B站评论」选项置灰不可选。
-  Widget _buildDrawerComments() {
-    final source = _drawerCommentSource;
+  ///
+  /// 非全屏选集弹层的评论页也复用这里：传入 [source] / [onSourceChanged]
+  /// 走弹层自己的来源状态；不传则读写全屏抽屉的 `_drawerCommentSourceChoice`。
+  Widget _buildDrawerComments({
+    _DrawerCommentSource? source,
+    ValueChanged<_DrawerCommentSource>? onSourceChanged,
+  }) {
+    final effectiveSource = source ?? _drawerCommentSource;
     final external = _isExternalStream;
     final mediaKey = _dandanMediaKey;
     final keyword = (external ? _ext!.title : _video.title).trim();
+    void changeSource(_DrawerCommentSource next) {
+      if (next == _DrawerCommentSource.bili && external) return;
+      if (next == effectiveSource) return;
+      if (onSourceChanged != null) {
+        onSourceChanged(next);
+      } else {
+        setState(() => _drawerCommentSourceChoice = next);
+      }
+    }
+
     return Column(
       key: const ValueKey('player-drawer-comments-column'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -12439,18 +12638,15 @@ class _PlayerPageState extends State<PlayerPage>
                 label: Text('Bangumi 评论'),
               ),
             ],
-            selected: <_DrawerCommentSource>{source},
+            selected: <_DrawerCommentSource>{effectiveSource},
             onSelectionChanged: (selection) {
               if (selection.isEmpty) return;
-              final next = selection.first;
-              if (next == _DrawerCommentSource.bili && external) return;
-              if (_drawerCommentSourceChoice == next) return;
-              setState(() => _drawerCommentSourceChoice = next);
+              changeSource(selection.first);
             },
           ),
         ),
         Expanded(
-          child: source == _DrawerCommentSource.bgm
+          child: effectiveSource == _DrawerCommentSource.bgm
               ? BangumiCommentsView(
                   key: ValueKey('drawer-bgm-comments-$mediaKey'),
                   mediaKey: mediaKey,

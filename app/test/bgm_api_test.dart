@@ -413,4 +413,65 @@ void main() {
       expect(res.error, BgmErrorKind.network);
     });
   });
+
+  group('searchSubjectsLarge API（AJ2 批）', () {
+    test('responseGroup=large / max_results=3 / UA；解析评分 / 排名 / 集数 / 日期 / 封面',
+        () async {
+      final adapter = _Adapter((o) => _jsonBytes({
+            'list': [
+              {
+                'id': 55770,
+                'name': '進撃の巨人',
+                'name_cn': '进击的巨人',
+                'rating': {'score': 8.2, 'total': 32448},
+                'rank': 113,
+                'eps': 25,
+                'air_date': '2013-04-07',
+                'images': {'large': '//lain.bgm.tv/pic/cover/l/abc.jpg'},
+              },
+            ],
+          }));
+      final api = _apiWith(adapter);
+      final res = await api.searchSubjectsLarge('进击的巨人');
+      expect(res.ok, isTrue);
+      final s = res.data!.single;
+      expect(s.id, 55770);
+      expect(s.score, 8.2);
+      expect(s.rank, 113);
+      expect(s.eps, 25);
+      expect(s.airDate, '2013-04-07');
+      expect(s.cover, 'https://lain.bgm.tv/pic/cover/l/abc.jpg');
+
+      final req = adapter.requests.single;
+      expect(req.uri.path,
+          '/search/subject/${Uri.encodeComponent('进击的巨人')}');
+      expect(req.uri.queryParameters['type'], '2');
+      expect(req.uri.queryParameters['responseGroup'], 'large');
+      expect(req.uri.queryParameters['max_results'], '3');
+      expect(_uaOf(req), kBgmUserAgent);
+    });
+
+    test('空关键词不发请求；空列表 / 404 → notFound；坏 JSON → parse', () async {
+      final adapter = _Adapter((o) => _jsonBytes({'list': <Object>[]}));
+      final api = _apiWith(adapter);
+      final emptyKw = await api.searchSubjectsLarge('  ');
+      expect(emptyKw.ok, isTrue);
+      expect(emptyKw.data, isEmpty);
+      expect(adapter.requests, isEmpty);
+
+      final none = await api.searchSubjectsLarge('不存在的番');
+      expect(none.ok, isFalse);
+      expect(none.error, BgmErrorKind.notFound);
+
+      final nf = await _apiWith(
+              _Adapter((o) => _jsonBytes({}, status: 404)))
+          .searchSubjectsLarge('x');
+      expect(nf.error, BgmErrorKind.notFound);
+
+      final bad = await _apiWith(_Adapter((o) => _badJson()))
+          .searchSubjectsLarge('x');
+      expect(bad.error, BgmErrorKind.parse);
+      expect(bad.message, kBgmParseErrorMessage);
+    });
+  });
 }

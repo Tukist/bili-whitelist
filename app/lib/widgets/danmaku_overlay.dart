@@ -70,7 +70,9 @@ import '../models/danmaku_settings.dart';
 /// 这里保留默认值，默认设置下行为与改动前逐值一致。
 const double kDanmakuTravelSec = 4.0;
 
-/// 顶部/底部弹幕停留时长（秒）。
+/// 顶部/底部弹幕停留时长默认值（秒）。AI 批起用户可在设置面板调
+/// [DanmakuSettings.staySec]（1~6s，默认 3.5 = 本常量），保留此常量作为默认值
+/// 锚点（既有测试与默认设置下渲染逐值一致）。
 const double kDanmakuStaySec = 3.5;
 
 /// 顶部/底部弹幕淡入时长（秒）。
@@ -126,6 +128,17 @@ double danmakuPlaybackScale(double playbackSpeed) {
   return playbackSpeed
       .clamp(kDanmakuSpeedScaleMin, kDanmakuSpeedScaleMax)
       .toDouble();
+}
+
+/// 把设置里的字重（100~900）换算为 Flutter [FontWeight]（w100..w900，下标
+/// 0~8）。先按 [DanmakuSettings.normalizeFontWeight] 吸附到合法档位再取下标，
+/// 脏值也不会越界；默认 600 → [FontWeight.w600]（与旧实现写死值一致）。
+FontWeight danmakuFontWeightOf(int raw) {
+  final idx = ((DanmakuSettings.normalizeFontWeight(raw) -
+              kDanmakuFontWeightMin) ~/
+          kDanmakuFontWeightStep)
+      .clamp(0, FontWeight.values.length - 1);
+  return FontWeight.values[idx];
 }
 
 /// 发射游标对齐纯函数：在**按 [Danmaku.timeSec] 升序**的 [list] 中找首个
@@ -371,7 +384,9 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
     // 倍速变化：不清屏，只更新顶/底行停留时长口径（新发射的弹幕按新倍速；
     // 轨道分配器复用同一实例，已占用行的剩余时间自然按旧口径走完）。
     if (oldWidget.playbackSpeed != widget.playbackSpeed) {
-      _lanes?.staySec = kDanmakuStaySec / _speedScale;
+      // 停留时长口径 = 设置值（默认 kDanmakuStaySec=3.5）÷ 倍速系数（AI 批起
+      // 可由用户调 1~6s；默认设置下与原 kDanmakuStaySec / scale 逐值一致）。
+      _lanes?.staySec = widget.settings.staySec / _speedScale;
     }
     // 切集/换数据：父层换新 List 实例 → 清屏并按当前播放位置重排游标
     // （位置为 0 时等价于旧行为「从头发射」；中段恢复进度则跳过已播段）。
@@ -394,14 +409,28 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
         debugPrint('[danmaku] 显示区域 ${oldWidget.settings.displayAreaPercent}%'
             ' -> ${widget.settings.displayAreaPercent}%，标记重算布局');
       }
+      // 字重变化同样标记重算布局（AI 批）：字重影响文本宽度 → 滚动穿越距离
+      // 与轨道追尾判定随之变化，按新设置重排一次更稳妥（与字号/行高同口径）。
       if (oldWidget.settings.fontSize != widget.settings.fontSize ||
           oldWidget.settings.lineHeightRatio !=
-              widget.settings.lineHeightRatio) {
+              widget.settings.lineHeightRatio ||
+          oldWidget.settings.fontWeight != widget.settings.fontWeight) {
         _needRelayout = true;
-        debugPrint('[danmaku] 字号/行高 '
+        debugPrint('[danmaku] 字号/行高/字重 '
             '${oldWidget.settings.fontSize}/${oldWidget.settings.lineHeightRatio}'
-            ' -> ${widget.settings.fontSize}/${widget.settings.lineHeightRatio}，'
-            '标记重算布局');
+            '/w${oldWidget.settings.fontWeight}'
+            ' -> ${widget.settings.fontSize}/${widget.settings.lineHeightRatio}'
+            '/w${widget.settings.fontWeight}，标记重算布局');
+      }
+      // 顶/底停留时长变化（AI 批）：轨道分配器复用同一实例，必须同步更新
+      // 它的 staySec（否则新发射的顶/底弹幕仍按旧停留占行/计淡出）；在飞
+      // 弹幕已被下方 _reset() 清空，新发射按新时长走。默认值不变时无影响。
+      // 彩色开关变化同样由下方 _reset() 清屏，之后新发射的弹幕按新颜色绘制
+      // （已发射的弹幕 TextPainter 已缓存颜色，逐条改色不现实 → 清屏重载）。
+      if (oldWidget.settings.staySec != widget.settings.staySec) {
+        _lanes?.staySec = widget.settings.staySec / _speedScale;
+        debugPrint('[danmaku] 顶/底停留时长 ${oldWidget.settings.staySec}s'
+            ' -> ${widget.settings.staySec}s（倍速系数 $_speedScale）');
       }
       _reset();
       _lastPosMs = widget.positionMs;
@@ -471,7 +500,9 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
       scrollLanes: scrollLanes,
       topLanes: _topLaneCount,
       bottomLanes: _bottomLaneCount,
-      staySec: kDanmakuStaySec / _speedScale,
+      // 顶/底停留时长取设置值（AI 批；默认 3.5 = kDanmakuStaySec），除以倍速
+      // 系数做倍速联动。
+      staySec: widget.settings.staySec / _speedScale,
     );
     // 布局日志：区域 + 轨道数 + 纵向范围（供模拟器实测断言「区域 N% →
     // 所有弹幕 y 落在 0 ~ 屏高×N/100 内；滚动轨道占满可用带」）。
@@ -624,6 +655,40 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
             double.nan,
       ];
 
+  /// 测试探针：当前活跃弹幕实际字重（AI 批字重设置生效断言）。
+  @visibleForTesting
+  List<FontWeight?> get debugActiveFontWeights => [
+        for (final a in _active)
+          if (a.painter.text is TextSpan)
+            (a.painter.text! as TextSpan).style?.fontWeight
+          else
+            null,
+      ];
+
+  /// 测试探针：当前活跃弹幕实际绘制颜色（AI 批彩色开关断言）。
+  @visibleForTesting
+  List<Color?> get debugActiveColors => [
+        for (final a in _active)
+          if (a.painter.text is TextSpan)
+            (a.painter.text! as TextSpan).style?.color
+          else
+            null,
+      ];
+
+  /// 测试探针：当前活跃弹幕的总停留时长（秒，已按倍速缩放；滚动弹幕为
+  /// 默认占位值 3.5 未使用）+ 剩余停留秒数（AI 批停留时长断言）。
+  @visibleForTesting
+  List<double> get debugActiveStaySecs =>
+      [for (final a in _active) a.staySec];
+
+  @visibleForTesting
+  List<double> get debugActiveLifeLefts =>
+      [for (final a in _active) a.lifeLeft];
+
+  /// 测试探针：轨道分配器当前登记的停留时长（秒，含倍速缩放）。
+  @visibleForTesting
+  double get debugLanesStaySec => _lanes?.staySec ?? double.nan;
+
   /// 测试探针：第一条活跃弹幕阴影描边偏移量（W 批描边粗细生效断言）。
   @visibleForTesting
   double get debugActiveShadowDx {
@@ -707,13 +772,21 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
         : danmakuDisplayFontSize(d.fontSize).toDouble();
     // 描边粗细：四向阴影偏移量 = borderWidth；默认 1.0 与旧四向阴影逐值一致。
     final bw = widget.settings.borderWidth;
+    // 字重（AI 批）：设置 100~900 → FontWeight.values 下标 0~8（w100..w900）；
+    // 默认 600 → w600，与旧实现写死的 FontWeight.w600 逐值一致。
+    final fontWeight = danmakuFontWeightOf(widget.settings.fontWeight);
+    // 彩色弹幕（AI 批）：默认按弹幕自带 color 渲染；关闭后统一白色
+    // （0xFFFFFFFF，与旧实现默认白色弹幕观感一致）。
+    final textColor = widget.settings.colorEnabled
+        ? Color(d.color)
+        : const Color(0xFFFFFFFF);
     final painter = TextPainter(
       text: TextSpan(
         text: d.text,
         style: TextStyle(
           fontSize: fontSize,
-          color: Color(d.color),
-          fontWeight: FontWeight.w600,
+          color: textColor,
+          fontWeight: fontWeight,
           // 黑色阴影描边：白/亮弹幕在浅色画面也可读
           shadows: [
             ui.Shadow(color: Colors.black, offset: ui.Offset(bw, bw)),
@@ -727,7 +800,9 @@ class _DanmakuOverlayState extends State<DanmakuOverlay>
     )..layout();
     final textW = painter.width;
     final scale = _speedScale;
-    final staySec = kDanmakuStaySec / scale;
+    // 顶/底停留时长（AI 批）：取设置值（默认 3.5 = kDanmakuStaySec）÷ 倍速
+    // 系数；滚动弹幕不用它（仍用设置 travelSec 换算速度）。
+    final staySec = widget.settings.staySec / scale;
 
     _ActiveDanmaku? placed;
     if (d.isBottom) {

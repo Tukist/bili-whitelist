@@ -79,17 +79,36 @@ const int kBgmMatchMaxEntries = 300;
 // ---------------------------------------------------------------------------
 
 /// 搜索命中的条目的一个条目（番剧 / 动画）。
+///
+/// 评分 / 排名 / 集数 / 播出日期只在 `responseGroup=large` 时有值（旧
+/// `responseGroup=small` 解析时全为缺省 null / 空串，构造兼容旧调用）。
 class BgmSubject {
   final int id;
   final String name;
   final String nameCn;
   final String cover;
 
+  /// `rating.score`（如 8.2；缺省 / 脏值 null）。
+  final double? score;
+
+  /// 排名（`rank`；缺省 / ≤0 为 null）。
+  final int? rank;
+
+  /// 集数（`eps`，缺失时取 `eps_count`；缺省 / ≤0 为 null）。
+  final int? eps;
+
+  /// 播出日期（`air_date` 原文，如 `2013-04-07`；缺省空串）。
+  final String airDate;
+
   const BgmSubject({
     required this.id,
     required this.name,
     this.nameCn = '',
     this.cover = '',
+    this.score,
+    this.rank,
+    this.eps,
+    this.airDate = '',
   });
 
   /// 展示名：优先中文名，其次原名，都没有给占位。
@@ -310,11 +329,27 @@ List<BgmSubject> parseBgmSearch(String json) {
         }
       }
     }
+    // large 响应组才有的字段（small 缺省 → null / 空串；脏值一律当缺省）。
+    double? score;
+    final rating = _asMap(map['rating']);
+    if (rating != null) {
+      final s = _asDouble(rating['score']);
+      if (s != null && s.isFinite && s > 0) score = s;
+    }
+    final rankRaw = _asInt(map['rank']);
+    final rank = (rankRaw != null && rankRaw > 0) ? rankRaw : null;
+    final epsRaw = _asInt(map['eps']) ?? _asInt(map['eps_count']);
+    final eps = (epsRaw != null && epsRaw > 0) ? epsRaw : null;
+    final airDate = _asString(map['air_date']).trim();
     out.add(BgmSubject(
       id: id,
       name: name,
       nameCn: nameCn,
       cover: normalizeBgmImageUrl(cover),
+      score: score,
+      rank: rank,
+      eps: eps,
+      airDate: airDate,
     ));
   }
   return out;
@@ -610,6 +645,43 @@ class BgmApi {
       'type': '2',
       'responseGroup': 'small',
       'max_results': '10',
+    });
+    final textRes = await _getText(
+      uri,
+      notFoundMessage: kBgmSearchNoResultMessage,
+    );
+    if (!textRes.ok) return BgmResult.fail(textRes.error, textRes.message);
+    final List<BgmSubject> list;
+    try {
+      list = parseBgmSearch(textRes.data!);
+    } catch (_) {
+      return const BgmResult.fail(BgmErrorKind.parse, kBgmParseErrorMessage);
+    }
+    if (list.isEmpty) {
+      return const BgmResult.fail(
+        BgmErrorKind.notFound,
+        kBgmSearchNoResultMessage,
+      );
+    }
+    return BgmResult.ok(List<BgmSubject>.unmodifiable(list));
+  }
+
+  /// 搜番剧条目（large 响应组）：`responseGroup=large`，`max_results=3`。
+  ///
+  /// 与 [searchSubjects] 的区别只是响应组：large 带评分 / 排名 / 集数 /
+  /// 播出日期（规则搜索结果补元数据用）；错误分类与 [searchSubjects] 一致。
+  /// - 关键词为空 → 不发请求，返回 `ok([])`；
+  /// - 没有结果（空列表 / 404）→ `notFound`；
+  /// - 结构不符 → `parse`；网络 / 超时 → `network`。永不抛。
+  Future<BgmResult<List<BgmSubject>>> searchSubjectsLarge(String keyword) async {
+    final kw = keyword.trim();
+    if (kw.isEmpty) return const BgmResult.ok(<BgmSubject>[]);
+    final uri = Uri.parse(
+      '$kBgmApiBaseUrl/search/subject/${Uri.encodeComponent(kw)}',
+    ).replace(queryParameters: const <String, String>{
+      'type': '2',
+      'responseGroup': 'large',
+      'max_results': '3',
     });
     final textRes = await _getText(
       uri,

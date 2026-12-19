@@ -16,6 +16,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../models/video_rule.dart';
+import '../services/rule_meta_service.dart';
 import '../services/search_history_store.dart';
 import '../services/video_rule_bundle.dart';
 import '../services/video_rule_health_service.dart';
@@ -26,6 +27,7 @@ import '../theme/app_palette.dart';
 import '../theme/app_tokens.dart';
 import '../widgets/app_snack.dart';
 import '../widgets/app_state_view.dart';
+import '../widgets/cover_image.dart';
 import 'rule_detail_page.dart';
 import 'video_rule_page.dart';
 
@@ -48,6 +50,9 @@ class RuleSearchPage extends StatefulWidget {
   /// 测试注入：规则健康检查服务（只读 prefs 显示上次检查结果）。
   final VideoRuleHealthService? healthService;
 
+  /// 测试注入：Bangumi 元数据服务（封面 / 评分；默认真实实例）。
+  final RuleMetaService? metaService;
+
   const RuleSearchPage({
     super.key,
     this.ruleStore,
@@ -55,6 +60,7 @@ class RuleSearchPage extends StatefulWidget {
     this.service,
     this.indexService,
     this.healthService,
+    this.metaService,
   });
 
   @override
@@ -79,6 +85,9 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
   /// 规则健康结果（ruleId → 上次检查结果；V 批：分组标题旁显示）。
   Map<String, VideoRuleHealth> _health = const {};
 
+  /// 搜索结果标题（归一化）→ Bangumi 元数据（封面 / 评分等；渐进到达）。
+  Map<String, RuleSearchMeta> _meta = const {};
+
   /// 搜索代次：回来时对不上就整批丢掉（取消 / 重新搜 / 离开页面）。
   int _token = 0;
 
@@ -90,11 +99,14 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
       widget.indexService ?? _defaultIndexService;
   VideoRuleHealthService get _healthService =>
       widget.healthService ?? _defaultHealthService;
+  RuleMetaService get _metaService =>
+      widget.metaService ?? _defaultMetaService;
 
   late final VideoRuleIndexService _defaultIndexService =
       VideoRuleIndexService();
   late final VideoRuleHealthService _defaultHealthService =
       VideoRuleHealthService();
+  late final RuleMetaService _defaultMetaService = RuleMetaService();
 
   @override
   void initState() {
@@ -107,6 +119,7 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
   @override
   void dispose() {
     _token++; // 页面走了：还在飞的搜索回来时 token 对不上，结果丢弃
+    _meta = const {}; // 旧的元数据回调也按 token 丢弃
     _query.dispose();
     super.dispose();
   }
@@ -161,6 +174,7 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
       _loading = true;
       _groups = null;
       _keyword = keyword;
+      _meta = const {};
     });
     _query.text = keyword;
     unawaited(_remember(keyword));
@@ -176,7 +190,9 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
       setState(() {
         _groups = groups;
         _loading = false;
+        _meta = const {};
       });
+      unawaited(_enrichMeta(groups, token));
     } catch (e) {
       if (!mounted || token != _token) return;
       setState(() {
@@ -196,7 +212,49 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
   /// 取消本轮搜索（结果回来时 token 不匹配，会被丢弃）。
   void _cancelSearch() {
     _token++;
-    setState(() => _loading = false);
+    setState(() {
+      _loading = false;
+      _meta = const {};
+    });
+  }
+
+  /// 收集本轮结果里要去 Bangumi 补元数据的标题：归一化去重保序，
+  /// 最多 [ _kMetaMaxTitles ] 个（避免一屏 60 条就发 60 个请求）。
+  List<String> _metaTitles(List<RuleSearchGroup> groups) {
+    final out = <String>[];
+    final seen = <String>{};
+    for (final group in groups) {
+      for (final item in group.items) {
+        final raw = item.name.trim();
+        final norm = normalizeMetaTitle(raw);
+        if (norm.isEmpty || !seen.add(norm)) continue;
+        out.add(raw);
+        if (out.length >= _kMetaMaxTitles) return out;
+      }
+    }
+    return out;
+  }
+
+  /// 异步补元数据（每条到达即刷新）；新搜索 / 取消 / 离开后旧回调按
+  /// token 丢弃；失败静默（列表照常显示）。
+  Future<void> _enrichMeta(List<RuleSearchGroup> groups, int token) async {
+    final titles = _metaTitles(groups);
+    if (titles.isEmpty) return;
+    try {
+      await _metaService.enrichTitles(
+        titles,
+        concurrency: 2,
+        isCancelled: () => token != _token ? 'stale' : null,
+        onResult: (norm, meta) {
+          if (!mounted || token != _token) return;
+          setState(() {
+            _meta = <String, RuleSearchMeta>{..._meta, norm: meta};
+          });
+        },
+      );
+    } catch (_) {
+      // 元数据是附加信息：失败静默，结果列表照常显示
+    }
   }
 
   Future<void> _openRules() async {
@@ -551,6 +609,9 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
 
   Widget _itemTile(BuildContext context, VideoRule rule, RuleSearchItem item) {
     final host = Uri.tryParse(item.url)?.host ?? '';
+    final meta = _meta[normalizeMetaTitle(item.name)];
+    final cover = meta?.cover.trim() ?? '';
+    final metaLine = meta == null ? '' : _ruleMetaInfoLine(meta);
     return InkWell(
       onTap: () => _openDetail(rule, item),
       child: Padding(
@@ -561,16 +622,19 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            // 封面占位：与书源搜索结果同款 48×64 + kRadiusSm 圆角
+            // 封面：有 Bangumi 封面用 CoverImage（带防盗链头），没有保持
+            // 48×64 + kRadiusSm 的占位框
             ClipRRect(
               borderRadius: BorderRadius.circular(kRadiusSm),
-              child: Container(
-                width: 48,
-                height: 64,
-                color: kPaperCool,
-                child: Icon(Icons.movie_outlined,
-                    size: 20, color: context.palette.inkText),
-              ),
+              child: cover.isNotEmpty
+                  ? CoverImage(cover: cover, width: 48, height: 64)
+                  : Container(
+                      width: 48,
+                      height: 64,
+                      color: kPaperCool,
+                      child: Icon(Icons.movie_outlined,
+                          size: 20, color: context.palette.inkText),
+                    ),
             ),
             const SizedBox(width: kSpace12),
             Expanded(
@@ -583,7 +647,15 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
                     overflow: TextOverflow.ellipsis,
                     style: kTypeTitleS.copyWith(color: kInkBlack),
                   ),
-                  if (host.isNotEmpty) ...[
+                  if (metaLine.isNotEmpty) ...[
+                    const SizedBox(height: kSpace4),
+                    Text(
+                      metaLine,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: kTypeBodyS.copyWith(color: kSuccess),
+                    ),
+                  ] else if (host.isNotEmpty) ...[
                     const SizedBox(height: kSpace4),
                     Text(
                       host,
@@ -602,6 +674,29 @@ class _RuleSearchPageState extends State<RuleSearchPage> {
       ),
     );
   }
+}
+
+/// 一轮搜索最多补多少条元数据（按结果出现顺序取前 N 个去重标题）。
+const int _kMetaMaxTitles = 40;
+
+/// 元数据副信息行：「★ 8.2 · 全25话 · 2013-04」（只拼存在的字段：评分保留
+/// 1 位小数、集数 > 0、播出日期取前 7 位 YYYY-MM）；一个都没有返回空串
+/// （调用方回退显示 host）。
+String _ruleMetaInfoLine(RuleSearchMeta meta) {
+  final parts = <String>[];
+  final score = meta.score;
+  if (score != null && score.isFinite && score > 0) {
+    parts.add('★ ${score.toStringAsFixed(1)}');
+  }
+  final eps = meta.eps;
+  if (eps != null && eps > 0) {
+    parts.add('全$eps话');
+  }
+  final air = meta.airDate.trim();
+  if (air.isNotEmpty) {
+    parts.add(air.length >= 7 ? air.substring(0, 7) : air);
+  }
+  return parts.join(' · ');
 }
 
 /// 搜索状态 → 一句中文（分组标题与状态行共用）。
